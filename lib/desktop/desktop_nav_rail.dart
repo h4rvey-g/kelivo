@@ -17,6 +17,7 @@ import '../shared/widgets/sidebar_entry_labels.dart';
 import 'desktop_context_menu.dart';
 import 'desktop_sidebar_customization.dart';
 import 'desktop_tab.dart';
+import 'macos_window_drag_area.dart';
 
 /// A compact left rail for desktop with avatar, primary actions, and bottom system toggles.
 class DesktopNavRail extends StatelessWidget {
@@ -64,7 +65,13 @@ class DesktopNavRail extends StatelessWidget {
             primary: false,
             child: Column(
               children: [
-                SizedBox(height: Platform.isMacOS ? 36 : 8),
+                if (Platform.isMacOS)
+                  const SizedBox(
+                    height: 36,
+                    child: MacosWindowDragArea(child: SizedBox.expand()),
+                  )
+                else
+                  const SizedBox(height: 8),
                 _UserAvatarButton(),
                 const SizedBox(height: 12),
                 _CircleAction(

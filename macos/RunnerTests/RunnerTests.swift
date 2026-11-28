@@ -164,6 +164,10 @@ class RunnerTests: XCTestCase {
     )
     XCTAssertFalse(window.isMovableByWindowBackground)
     XCTAssertTrue(window.isMovable)
+    let content = try XCTUnwrap(window.contentViewController?.view)
+    for view in content.subviews where view.frame == content.bounds {
+      XCTAssertFalse(view.mouseDownCanMoveWindow, "\(type(of: view))")
+    }
   }
 
 }

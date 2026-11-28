@@ -574,6 +574,8 @@ class MainFlutterWindow: NSWindow {
     }
     backupFolderAccess = BackupFolderAccessChannel(messenger: flutterViewController.engine.binaryMessenger)
     RegisterGeneratedPlugins(registry: flutterViewController)
+    // Plugins add full-size views (desktop_drop's DropTarget) above Flutter.
+    flutterViewController.view.subviews.forEach(WindowDragGuard.disable)
     let glassRegistrar = flutterViewController.registrar(forPlugin: "BrowserGlass")
     glassRegistrar.register(
       BrowserGlassViewFactory(messenger: glassRegistrar.messenger),
@@ -772,6 +774,44 @@ class MainFlutterWindow: NSWindow {
       self?.recoverRimeTextInputContext() ?? false
     }
     installTransientPasteMonitor()
+  }
+}
+
+/// In the title bar strip the window moves on a mouse-down unless the view
+/// under it implements mouseDown: and returns NO from mouseDownCanMoveWindow.
+/// desktop_drop's full-size DropTarget implements neither, so selecting text in
+/// the sidebar search field dragged the window. DragToMoveArea still moves it
+/// through performDrag.
+enum WindowDragGuard {
+  static func disable(_ view: NSView) {
+    guard let base = object_getClass(view),
+          let getter = class_getInstanceMethod(
+            NSView.self, #selector(getter: NSView.mouseDownCanMoveWindow)),
+          let down = class_getInstanceMethod(
+            NSView.self, #selector(NSResponder.mouseDown(with:)))
+    else { return }
+    let name = "KelivoNoWindowDrag_" + NSStringFromClass(base)
+      .map { $0.isLetter || $0.isNumber ? String($0) : "_" }.joined()
+    // A per-instance subclass wins even if a plugin adds these methods later.
+    var subclass: AnyClass? = NSClassFromString(name)
+    if subclass == nil, let created = objc_allocateClassPair(base, name, 0) {
+      let never: @convention(block) (NSView) -> Bool = { _ in false }
+      class_addMethod(
+        created, method_getName(getter), imp_implementationWithBlock(never),
+        method_getTypeEncoding(getter))
+      typealias MouseDown = @convention(c) (NSView, Selector, NSEvent) -> Void
+      let forward: @convention(block) (NSView, NSEvent) -> Void = { view, event in
+        let selector = method_getName(down)
+        let inherited = class_getMethodImplementation(base, selector)
+        unsafeBitCast(inherited, to: MouseDown.self)(view, selector, event)
+      }
+      class_addMethod(
+        created, method_getName(down), imp_implementationWithBlock(forward),
+        method_getTypeEncoding(down))
+      objc_registerClassPair(created)
+      subclass = created
+    }
+    if let subclass { object_setClass(view, subclass) }
   }
 }
 
