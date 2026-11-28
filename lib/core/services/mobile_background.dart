@@ -32,6 +32,7 @@ class _BackgroundTask {
     required this.scheduled,
     this.scheduledNotify = true,
     this.scheduledPreview = true,
+    this.keepAliveOnly = false,
   });
 
   final String id;
@@ -41,6 +42,7 @@ class _BackgroundTask {
   final DateTime startedAt;
   final bool scheduled;
   final bool scheduledNotify, scheduledPreview;
+  final bool keepAliveOnly;
   BackgroundTaskPhase phase = BackgroundTaskPhase.requesting;
   String toolName = '';
   int tokens = 0;
@@ -70,6 +72,7 @@ class MobileBackgroundCoordinator extends ChangeNotifier
   MobileBackgroundStatus status = const MobileBackgroundStatus();
   String? lastError;
   AppLocalizations? _l10n;
+  int? _overlayProgressColor;
   bool _initialized = false;
   bool _foreground = true;
   bool get isForeground => _foreground;
@@ -106,21 +109,32 @@ class MobileBackgroundCoordinator extends ChangeNotifier
   /// Read them after loading, without requiring another widget rebuild.
   Future<void> configureFromSettings(
     SettingsProvider settings,
-    AppLocalizations l10n,
-  ) async {
+    AppLocalizations l10n, {
+    Color? overlayProgressColor,
+  }) async {
     await settings.loaded;
-    await configure(settings.mobileBackground, l10n);
+    await configure(
+      settings.mobileBackground,
+      l10n,
+      overlayProgressColor: overlayProgressColor,
+    );
   }
 
   Future<void> configure(
     MobileBackgroundSettings settings,
-    AppLocalizations l10n,
-  ) async {
+    AppLocalizations l10n, {
+    Color? overlayProgressColor,
+  }) async {
+    // Settings-only updates retain the latest resolved Flutter theme color.
+    final progressColor =
+        overlayProgressColor?.toARGB32() ?? _overlayProgressColor;
     final changed =
         jsonEncode(_settings.toJson()) != jsonEncode(settings.toJson()) ||
-        _l10n?.localeName != l10n.localeName;
+        _l10n?.localeName != l10n.localeName ||
+        _overlayProgressColor != progressColor;
     _settings = settings;
     _l10n = l10n;
+    _overlayProgressColor = progressColor;
     await initialize();
     if (changed) {
       if (platform == TargetPlatform.iOS &&
@@ -140,6 +154,7 @@ class MobileBackgroundCoordinator extends ChangeNotifier
     bool scheduled = false,
     bool scheduledNotify = true,
     bool scheduledPreview = true,
+    bool keepAliveOnly = false,
   }) async {
     if (!supported || _tasks.containsKey(id)) return;
     _tasks[id] = _BackgroundTask(
@@ -151,6 +166,7 @@ class MobileBackgroundCoordinator extends ChangeNotifier
       scheduled: scheduled,
       scheduledNotify: scheduledNotify,
       scheduledPreview: scheduledPreview,
+      keepAliveOnly: keepAliveOnly,
     );
     await initialize();
     await _sync();
@@ -184,16 +200,19 @@ class MobileBackgroundCoordinator extends ChangeNotifier
     if (task.interrupted) outcome = BackgroundTaskOutcome.interrupted;
     _cancelUpdateTimer();
     final snapshot = _snapshot(
-      terminal: {
-        ..._taskMap(task),
-        'outcome': outcome.name,
-        'detail': _outcomeText(outcome),
-        'finishedAt': DateTime.now().millisecondsSinceEpoch,
-      },
+      terminal: task.keepAliveOnly
+          ? null
+          : {
+              ..._taskMap(task),
+              'outcome': outcome.name,
+              'detail': _outcomeText(outcome),
+              'finishedAt': DateTime.now().millisecondsSinceEpoch,
+            },
     );
     await _enqueue(() async {
       final l10n = _l10n;
-      if (resultPersisted &&
+      if (!task.keepAliveOnly &&
+          resultPersisted &&
           (task.scheduled
               ? task.scheduledNotify
               : _settings.notificationsEnabled) &&
@@ -269,6 +288,7 @@ class MobileBackgroundCoordinator extends ChangeNotifier
     'settings': {
       ..._settings.toJson(),
       'completionSeconds': _settings.completionVisibility.seconds,
+      'overlayProgressColor': _overlayProgressColor,
     },
     'tasks': _tasks.values.map(_taskMap).toList(),
     'terminal': terminal,

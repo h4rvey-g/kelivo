@@ -1,5 +1,15 @@
+import 'providers/openai/native_compaction.dart';
+import 'providers/openai/responses_request.dart';
+import '../../models/native_compaction.dart';
+import 'native_compaction_context.dart';
+import 'generation/model_request_attempts.dart';
+import '../../models/compress_context_options.dart'
+    show isCompressionCapacityError;
+import 'request_history_context.dart';
 import 'request_image_context.dart';
+import 'request_timeout.dart';
 import '../auth/provider_oauth_service.dart';
+import '../auth/codex_turn_state.dart';
 import 'dart:async';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:dio/dio.dart';
@@ -17,14 +27,15 @@ import 'stream/stream_chunk_handler.dart';
 
 import '../../models/auto_retry_options.dart';
 import '../../models/reasoning_request.dart';
+import '../model_override_payload_parser.dart';
 import '../model_spec/model_spec_resolver.dart';
+import 'builtin_tools.dart';
 import 'chat_api_helpers.dart';
 import 'provider_request_headers.dart';
 import 'providers/claude_official.dart';
 import 'providers/google_gemini.dart';
 import 'providers/google_vertex.dart';
 import 'providers/openai_chat_completions.dart';
-import 'providers/openai_images.dart';
 import 'providers/openai_responses.dart';
 import 'providers/zhipu_layout_parsing.dart';
 import 'retry_policy.dart';
@@ -37,7 +48,117 @@ export 'generation/text_generation_result.dart';
 export 'generation/tool_loop_runner.dart';
 export 'stream/stream_chunk_emit.dart';
 
+/// Controls which built-in tools are available to a generation request.
+enum BuiltInToolMode { configured, searchOnly, none }
+
 class ChatApiService {
+  static Future<Map<String, dynamic>> prepareNativeCompactionBody({
+    required ProviderConfig config,
+    required String modelId,
+    required List<Map<String, dynamic>> messages,
+    List<Map<String, dynamic>>? tools,
+    RequestImageContext? imageContext,
+    bool stream = false,
+  }) {
+    Future<Map<String, dynamic>> build() async {
+      final body = await buildOpenAIResponsesBody(
+        nativeResponsesConfig(config),
+        modelId,
+        RequestHistoryContext.identify(messages),
+        tools: tools,
+        stream: stream,
+      );
+      return await imageContext?.project(body, preserveSources: true) ?? body;
+    }
+
+    return imageContext?.runFuture(build) ?? build();
+  }
+
+  static Future<NativeCompactionResult> compactHistory({
+    required ProviderConfig config,
+    required String modelId,
+    required List<Map<String, dynamic>> messages,
+    required String requestId,
+    required String conversationId,
+    List<Map<String, dynamic>>? tools,
+    RequestImageContext? imageContext,
+    Map<String, String>? extraHeaders,
+    bool Function()? isCancelled,
+    Duration? requestTimeout,
+    NativeUserRetention retention = NativeUserRetention.auto,
+  }) async {
+    final token = CancelToken();
+    _activeCancelTokens.remove(requestId)?.cancel('replaced');
+    _activeCancelTokens[requestId] = token;
+    final timeout = cancelOnRequestTimeout(
+      token,
+      requestTimeout ?? const Duration(minutes: 5),
+    );
+    http.Client? client;
+    void check() {
+      checkRequestTimeout(token);
+      if (token.isCancelled || (isCancelled?.call() ?? false)) {
+        throw StateError('cancelled');
+      }
+    }
+
+    try {
+      check();
+      config = await Future.any<ProviderConfig>([
+        ProviderOAuthService.instance.resolve(config),
+        _whenCancelled(token).then((_) => throw StateError('cancelled')),
+      ]);
+      check();
+      validateNativeCompactionScope(messages, config);
+      config = nativeResponsesConfig(config);
+      final projected = await prepareNativeCompactionBody(
+        config: config,
+        modelId: modelId,
+        messages: messages,
+        tools: tools,
+        imageContext: imageContext,
+        stream: config.oauthProvider == OAuthProvider.chatgpt,
+      );
+      check();
+      client = ProviderOAuthService.instance.authenticatedClient(
+        providerHttpClient(
+          config,
+          cancelToken: token,
+          logMode: HttpLogMode.disabled,
+        ),
+        config,
+        cancelToken: token,
+      );
+      final authenticatedClient = client;
+      Future<NativeCompactionResult> sendCompact() => requestNativeCompaction(
+        authenticatedClient,
+        config,
+        modelId,
+        projected,
+        retention: retention,
+        extraHeaders: providerSessionHeaders(
+          config,
+          conversationId: conversationId,
+          extraHeaders: extraHeaders,
+        ),
+        conversationId: conversationId,
+      );
+      final result =
+          await (imageContext?.runFuture(sendCompact) ?? sendCompact());
+      check();
+      return result;
+    } catch (_) {
+      checkRequestTimeout(token);
+      rethrow;
+    } finally {
+      timeout?.cancel();
+      client?.close();
+      if (identical(_activeCancelTokens[requestId], token)) {
+        _activeCancelTokens.remove(requestId);
+      }
+    }
+  }
+
   static final Map<String, CancelToken> _activeCancelTokens =
       <String, CancelToken>{};
 
@@ -48,18 +169,6 @@ class ChatApiService {
   @visibleForTesting
   static String normalizeClaudeImageMimeForTest(String mime) =>
       normalizeClaudeImageMime(mime);
-
-  static bool supportsOpenAIImagesApiRouting(
-    ProviderConfig config,
-    String modelId,
-  ) {
-    final kind = ProviderConfig.classify(
-      config.id,
-      explicitType: config.providerType,
-    );
-    return kind == ProviderKind.openai &&
-        shouldUseOpenAIImagesApi(config, modelId);
-  }
 
   static void cancelRequest(String requestId) {
     final key = requestId.trim();
@@ -221,6 +330,27 @@ class ChatApiService {
     );
   }
 
+  static ProviderConfig _withoutBuiltInTools(
+    ProviderConfig config,
+    String modelId,
+  ) {
+    final override = ModelOverridePayloadParser.modelOverride(
+      config.modelOverrides,
+      modelId,
+    );
+    return config.copyWith(
+      // The filtered, merged body is passed through extraBody for this request.
+      customBody: const [],
+      modelOverrides: {
+        ...config.modelOverrides,
+        modelId: {...override, 'builtInTools': const <String>[]}
+          ..remove('tools') // Older model overrides store tool switches here.
+          ..remove('webSearch')
+          ..remove('body'),
+      },
+    );
+  }
+
   static Stream<StreamChunk> sendMessageStream({
     required ProviderConfig config,
     required String modelId,
@@ -237,15 +367,18 @@ class ChatApiService {
     bool stream = true,
     String? requestId,
     String? conversationId,
-    bool allowImagesApiRouting = true,
+    String? serviceTier,
     bool ocrActive = false,
-    bool builtInSearchOnly = false,
+    BuiltInToolMode builtInToolMode = BuiltInToolMode.configured,
     bool skipImageParsing = false,
     bool parseMarkdownImageLinks = true,
     // Disallow media, tools and body overrides for detached text generation.
     bool textOnly = false,
     AutoRetryOptions? retryOverride,
     RequestImageContext? imageContext,
+    RequestHistoryContext? historyContext,
+    Duration? requestTimeout,
+    void Function()? onRequestDispatched,
   }) async* {
     final sessionToken = CancelToken();
     final toolCancellation = ToolCallCancellation(
@@ -260,6 +393,7 @@ class ChatApiService {
       } catch (_) {}
       _activeCancelTokens[rid] = sessionToken;
     }
+    final timeout = cancelOnRequestTimeout(sessionToken, requestTimeout);
     try {
       config = await Future.any<ProviderConfig>([
         ProviderOAuthService.instance.resolve(config),
@@ -269,36 +403,53 @@ class ChatApiService {
           ),
         ),
       ]);
+      checkRequestTimeout(sessionToken);
       if (sessionToken.isCancelled) return;
-      if (textOnly) config = _textOnlyConfig(config, modelId);
+      if (textOnly) {
+        config = _textOnlyConfig(config, modelId);
+      } else if (builtInToolMode == BuiltInToolMode.none) {
+        final body = customBody(config, modelId, assistantBody: extraBody);
+        BuiltInToolsHelper.removeToolOverrides(body, config);
+        extraBody = body;
+        config = _withoutBuiltInTools(config, modelId);
+      }
       if (config.oauthProvider == OAuthProvider.chatgpt) stream = true;
       config = config.forModelProtocol(modelId);
+      final nativeHistory = hasNativeCompaction(messages);
+      final nativeTransport =
+          nativeHistory || historyContext?.nativeCompression == true;
+      if (nativeTransport) {
+        validateNativeCompactionScope(messages, config);
+        config = nativeResponsesConfig(config);
+      }
       final options = retryOverride ?? AutoRetryConfig.current;
       final sessionHeaders = providerSessionHeaders(
         config,
         conversationId: conversationId,
         extraHeaders: extraHeaders,
       );
+      final codexTurnState = config.oauthProvider == OAuthProvider.chatgpt
+          ? CodexTurnState()
+          : null;
       final kind = ProviderConfig.classify(
         config.id,
         explicitType: config.providerType,
       );
-      final useOpenAIImagesApi =
-          !textOnly &&
-          kind == ProviderKind.openai &&
-          allowImagesApiRouting &&
-          shouldUseOpenAIImagesApi(config, modelId);
       final useZhipuLayoutParsing =
-          !textOnly && shouldUseZhipuLayoutParsing(config, modelId);
-      final unicodeSafeMessages = _sanitizeMessages(messages);
+          !nativeTransport &&
+          imageContext?.omitImages != true &&
+          !textOnly &&
+          shouldUseZhipuLayoutParsing(config, modelId);
+      final unicodeSafeMessages = _sanitizeMessages(
+        historyContext == null
+            ? messages
+            : RequestHistoryContext.identify(messages),
+      );
       final spec = _stripSpecForRequest(
         spec: ModelSpecResolver.instance.spec(config, modelId),
         keepImages:
             !textOnly &&
-            (skipImageParsing ||
-                ocrActive ||
-                useOpenAIImagesApi ||
-                useZhipuLayoutParsing),
+            (skipImageParsing || ocrActive || useZhipuLayoutParsing),
       );
       final safeMessages = await stripUnsupportedMediaFromMessages(
         spec.supportsImageInput
@@ -316,19 +467,20 @@ class ChatApiService {
           .spec(config, modelId)
           .output
           .contains(Modality.image);
-      final retryNetworkErrors =
-          !useOpenAIImagesApi && !useZhipuLayoutParsing && !imageOutput;
+      final retryNetworkErrors = !useZhipuLayoutParsing && !imageOutput;
       final emitRetryUi = options.enabled && options.maxRetries > 0;
       Stream<StreamChunk> retryRound(Stream<StreamChunk> Function() sendRound) {
         return retryingStream<StreamChunk>(
           options: options,
           isCancelled: () => sessionToken.isCancelled,
           cancelled: _whenCancelled(sessionToken),
-          shouldRetry: (error) => shouldRetryError(
-            error,
-            options,
-            retryOnNetworkError: retryNetworkErrors ? null : false,
-          ),
+          shouldRetry: (error) =>
+              !isCompressionCapacityError(error) &&
+              shouldRetryError(
+                error,
+                options,
+                retryOnNetworkError: retryNetworkErrors ? null : false,
+              ),
           retryEvent: emitRetryUi
               ? (attempt, delay, error) => RetryPending(
                   attempt: attempt + 1,
@@ -341,13 +493,25 @@ class ChatApiService {
           attemptStartEvent: emitRetryUi
               ? () => const RetryAttemptStart()
               : null,
-          attempt: (_) => carrySplitSurrogates(sendRound()),
+          attempt: (_) => carrySplitSurrogates(
+            historyContext == null
+                ? sendRound()
+                : historyContext.recoverOverflow(sendRound),
+          ),
         );
       }
 
       Stream<StreamChunk> inImageContext(
         Stream<StreamChunk> Function() action,
-      ) => imageContext == null ? action() : imageContext.run(action);
+      ) {
+        Stream<StreamChunk> withImages() => imageContext == null
+            ? RequestImageContext.without(action)
+            : imageContext.run(action);
+        return historyContext == null
+            ? RequestHistoryContext.without(withImages)
+            : historyContext.run(withImages);
+      }
+
       yield* retryRound(
         () => inImageContext(
           () => toolCancellation.runStream(
@@ -368,21 +532,32 @@ class ChatApiService {
                     ),
               extraHeaders: sessionHeaders,
               extraBody: textOnly ? null : extraBody,
+              serviceTier: textOnly ? null : serviceTier,
               conversationId: conversationId,
               stream: stream,
-              builtInSearchOnly: builtInSearchOnly,
+              builtInSearchOnly: builtInToolMode == BuiltInToolMode.searchOnly,
               skipImageParsing:
                   textOnly || skipImageParsing || !parseMarkdownImageLinks,
               kind: kind,
-              useOpenAIImagesApi: useOpenAIImagesApi,
               useZhipuLayoutParsing: useZhipuLayoutParsing,
               sessionToken: sessionToken,
+              onRequestDispatched: onRequestDispatched,
+              codexTurnState: codexTurnState,
               retryRound: retryRound,
             ),
           ),
         ),
-      );
+      ).handleError((Object error, StackTrace stack) {
+        // Errors forwarded by yield* do not enter the surrounding catch.
+        checkRequestTimeout(sessionToken);
+        Error.throwWithStackTrace(error, stack);
+      });
+      checkRequestTimeout(sessionToken);
+    } catch (_) {
+      checkRequestTimeout(sessionToken);
+      rethrow;
     } finally {
+      timeout?.cancel();
       if (rid.isNotEmpty) {
         final cur = _activeCancelTokens[rid];
         if (identical(cur, sessionToken)) {
@@ -428,6 +603,7 @@ class ChatApiService {
   static Stream<StreamChunk> _sendOnce({
     required ProviderConfig config,
     String? conversationId,
+    String? serviceTier,
     required String modelId,
     required List<Map<String, dynamic>> messages,
     List<String>? userImagePaths,
@@ -443,9 +619,10 @@ class ChatApiService {
     required bool builtInSearchOnly,
     required bool skipImageParsing,
     required ProviderKind kind,
-    required bool useOpenAIImagesApi,
     required bool useZhipuLayoutParsing,
     required CancelToken sessionToken,
+    required void Function()? onRequestDispatched,
+    required CodexTurnState? codexTurnState,
     required StreamRoundRunner retryRound,
   }) async* {
     if (sessionToken.isCancelled) {
@@ -454,8 +631,31 @@ class ChatApiService {
     final cancelToken = CancelToken();
     _bridgeCancel(sessionToken, cancelToken);
     final client = ProviderOAuthService.instance.authenticatedClient(
-      providerHttpClient(config, cancelToken: cancelToken),
+      ModelRequestAttempts.wrap(
+        providerHttpClient(
+          config,
+          cancelToken: cancelToken,
+          onRequestDispatched: onRequestDispatched == null
+              ? null
+              : (request) {
+                  // Claude can upload code-execution attachments before the
+                  // first Messages request. Only count the model attempt.
+                  final claudeUpload =
+                      kind == ProviderKind.claude &&
+                      request.url.pathSegments.lastOrNull == 'files' &&
+                      request.headers['content-type']?.startsWith(
+                            'multipart/form-data',
+                          ) ==
+                          true;
+                  if (request.method == 'POST' && !claudeUpload) {
+                    onRequestDispatched();
+                  }
+                },
+        ),
+      ),
       config,
+      codexTurnState: codexTurnState,
+      cancelToken: cancelToken,
     );
     try {
       if (useZhipuLayoutParsing) {
@@ -468,23 +668,14 @@ class ChatApiService {
           extraHeaders: extraHeaders,
         );
       } else if (kind == ProviderKind.openai) {
-        if (useOpenAIImagesApi) {
-          yield* sendOpenAIImagesStream(
-            client,
-            config,
-            modelId,
-            messages,
-            userImagePaths: userImagePaths,
-            extraHeaders: extraHeaders,
-            extraBody: extraBody,
-          );
-        } else if (config.useResponseApi == true) {
+        if (config.useResponseApi == true) {
           yield* sendOpenAIResponsesStream(
             client,
             config,
             modelId,
             messages,
             conversationId: conversationId,
+            serviceTier: serviceTier,
             userImagePaths: userImagePaths,
             reasoning: reasoning,
             temperature: temperature,
@@ -506,6 +697,7 @@ class ChatApiService {
             modelId,
             messages,
             conversationId: conversationId,
+            serviceTier: serviceTier,
             userImagePaths: userImagePaths,
             reasoning: reasoning,
             temperature: temperature,
@@ -625,15 +817,15 @@ class ChatApiService {
     Map<String, dynamic>? extraBody,
     String? requestId,
     String? conversationId,
-    bool allowImagesApiRouting = true,
     bool ocrActive = false,
-    bool builtInSearchOnly = false,
+    BuiltInToolMode builtInToolMode = BuiltInToolMode.configured,
     bool skipImageParsing = false,
     bool parseMarkdownImageLinks = true,
     bool textOnly = false,
     AutoRetryOptions? retryOverride,
     void Function(RetryPending? pending)? onRetry,
     void Function(Usage update)? onUsage,
+    Duration? requestTimeout,
   }) async {
     final handler = StreamChunkHandler(
       onRetry: onRetry == null ? null : (pending) => onRetry(pending),
@@ -654,17 +846,18 @@ class ChatApiService {
       stream: false,
       requestId: requestId,
       conversationId: conversationId,
-      allowImagesApiRouting: allowImagesApiRouting,
       ocrActive: ocrActive,
-      builtInSearchOnly: builtInSearchOnly,
+      builtInToolMode: builtInToolMode,
       skipImageParsing: skipImageParsing,
       parseMarkdownImageLinks: parseMarkdownImageLinks,
       textOnly: textOnly,
       retryOverride: retryOverride,
+      requestTimeout: requestTimeout,
     )) {
       if (chunk is RetryAttemptStart) {
         onRetry?.call(null);
       }
+      if (textOnly && chunk is Usage && chunk.estimated) continue;
       handler.handle(chunk);
       if (chunk is Usage) onUsage?.call(chunk);
     }
@@ -694,9 +887,8 @@ class ChatApiService {
       reasoning: reasoning,
       // Utility calls only ever want search; never image generation or a
       // code interpreter.
-      builtInSearchOnly: true,
+      builtInToolMode: BuiltInToolMode.searchOnly,
       skipImageParsing: skipImageParsing,
-      allowImagesApiRouting: !skipImageParsing,
     );
     return result.text;
   }

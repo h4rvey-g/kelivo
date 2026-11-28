@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
 
 import '../../../core/models/chat_message.dart';
+import '../../../core/models/translation_language.dart';
 import '../../../core/providers/assistant_provider.dart';
 import '../../../core/providers/settings_provider.dart';
 import '../../../core/services/api/chat_api_service.dart';
@@ -11,7 +12,10 @@ import '../../../core/services/chat/chat_service.dart';
 import '../../settings/widgets/language_select_sheet.dart';
 
 typedef TranslationLanguageSelector =
-    Future<LanguageOption?> Function(BuildContext context);
+    Future<LanguageOption?> Function(
+      BuildContext context,
+      List<LanguageOption> languages,
+    );
 typedef TranslationLanguageResolver =
     LanguageOption Function(Locale locale, {String? preferredCode});
 
@@ -44,6 +48,11 @@ class TranslationResult {
   bool get isCleared => type == TranslationResultType.cleared;
   bool get isCancelled => type == TranslationResultType.cancelled;
 }
+
+Future<LanguageOption?> _showLanguageSelector(
+  BuildContext context,
+  List<LanguageOption> languages,
+) => showLanguageSelector(context, languages: languages);
 
 /// True when [runToken] is still the in-flight translation for this message.
 @visibleForTesting
@@ -83,7 +92,7 @@ class TranslationService {
   TranslationService({
     required this.chatService,
     required this._getContext,
-    this._languageSelector = showLanguageSelector,
+    this._languageSelector = _showLanguageSelector,
     this._languageResolver = defaultTranslationLanguage,
   });
 
@@ -117,7 +126,10 @@ class TranslationService {
             Localizations.localeOf(context),
             preferredCode: settings.oneTapMessageTranslationTargetLang,
           )
-        : await _languageSelector(context);
+        : await _languageSelector(
+            context,
+            settings.visibleTranslationLanguages,
+          );
     if (language == null) {
       return TranslationResult(type: TranslationResultType.cancelled);
     }

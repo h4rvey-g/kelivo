@@ -353,7 +353,7 @@ void main() {
     final scroll = tester.state<ScrollableState>(
       find
           .descendant(
-            of: find.byType(ListView),
+            of: find.byKey(const ValueKey('markstream-virtualized-code')),
             matching: find.byType(Scrollable),
           )
           .first,

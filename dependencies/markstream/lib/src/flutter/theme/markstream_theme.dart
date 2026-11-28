@@ -195,6 +195,7 @@ final class InlineCodeTheme extends _ThemeTokens {
   const InlineCodeTheme({
     required this.opticalCenter,
     required this.text,
+    this.inheritBodyColor = false,
     required this.padding,
     required this.radius,
     required this.backgroundColor,
@@ -202,6 +203,9 @@ final class InlineCodeTheme extends _ThemeTokens {
   });
   final double opticalCenter;
   final TextStyle text;
+
+  /// Use the enclosing surface's body text color, including inside painted blocks.
+  final bool inheritBodyColor;
   final EdgeInsetsGeometry padding;
   final double radius;
   final Color backgroundColor;
@@ -209,6 +213,7 @@ final class InlineCodeTheme extends _ThemeTokens {
   InlineCodeTheme copyWith({
     double? opticalCenter,
     TextStyle? text,
+    bool? inheritBodyColor,
     EdgeInsetsGeometry? padding,
     double? radius,
     Color? backgroundColor,
@@ -216,15 +221,23 @@ final class InlineCodeTheme extends _ThemeTokens {
   }) => InlineCodeTheme(
     opticalCenter: opticalCenter ?? this.opticalCenter,
     text: text ?? this.text,
+    inheritBodyColor: inheritBodyColor ?? this.inheritBodyColor,
     padding: padding ?? this.padding,
     radius: radius ?? this.radius,
     backgroundColor: backgroundColor ?? this.backgroundColor,
     borderColor: borderColor ?? this.borderColor,
   );
+
+  InlineCodeTheme _resolveBodyColor(Color color) =>
+      inheritBodyColor && text.color != color
+      ? copyWith(text: text.copyWith(color: color))
+      : this;
+
   @override
   List<Object?> get _values => [
     opticalCenter,
     text,
+    inheritBodyColor,
     padding,
     radius,
     backgroundColor,
@@ -235,49 +248,53 @@ final class InlineCodeTheme extends _ThemeTokens {
 final class CodeBlockTheme extends _ThemeTokens {
   const CodeBlockTheme({
     required this.text,
-    required this.label,
+    required this.chrome,
     required this.margin,
-    required this.headerPadding,
+    required this.bodyPadding,
+    required this.titlePadding,
+    required this.actionSpacing,
     required this.radius,
     required this.borderColor,
     required this.backgroundColor,
-    required this.headerBackgroundColor,
     required this.collapseDuration,
     required this.fadeHeight,
     required this.virtualizedHeight,
   });
   final TextStyle text;
-  final TextStyle label;
+  final MarkstreamChromeTheme chrome;
   final EdgeInsetsGeometry margin;
-  final EdgeInsetsGeometry headerPadding;
+  final EdgeInsetsGeometry bodyPadding;
+  final EdgeInsetsGeometry titlePadding;
+  final double actionSpacing;
   final double radius;
   final Color borderColor;
   final Color backgroundColor;
-  final Color headerBackgroundColor;
   final Duration collapseDuration;
   final double fadeHeight;
   final double virtualizedHeight;
   CodeBlockTheme copyWith({
     TextStyle? text,
-    TextStyle? label,
+    MarkstreamChromeTheme? chrome,
     EdgeInsetsGeometry? margin,
-    EdgeInsetsGeometry? headerPadding,
+    EdgeInsetsGeometry? bodyPadding,
+    EdgeInsetsGeometry? titlePadding,
+    double? actionSpacing,
     double? radius,
     Color? borderColor,
     Color? backgroundColor,
-    Color? headerBackgroundColor,
     Duration? collapseDuration,
     double? fadeHeight,
     double? virtualizedHeight,
   }) => CodeBlockTheme(
     text: text ?? this.text,
-    label: label ?? this.label,
+    chrome: chrome ?? this.chrome,
     margin: margin ?? this.margin,
-    headerPadding: headerPadding ?? this.headerPadding,
+    bodyPadding: bodyPadding ?? this.bodyPadding,
+    titlePadding: titlePadding ?? this.titlePadding,
+    actionSpacing: actionSpacing ?? this.actionSpacing,
     radius: radius ?? this.radius,
     borderColor: borderColor ?? this.borderColor,
     backgroundColor: backgroundColor ?? this.backgroundColor,
-    headerBackgroundColor: headerBackgroundColor ?? this.headerBackgroundColor,
     collapseDuration: collapseDuration ?? this.collapseDuration,
     fadeHeight: fadeHeight ?? this.fadeHeight,
     virtualizedHeight: virtualizedHeight ?? this.virtualizedHeight,
@@ -285,13 +302,14 @@ final class CodeBlockTheme extends _ThemeTokens {
   @override
   List<Object?> get _values => [
     text,
-    label,
+    chrome,
     margin,
-    headerPadding,
+    bodyPadding,
+    titlePadding,
+    actionSpacing,
     radius,
     borderColor,
     backgroundColor,
-    headerBackgroundColor,
     collapseDuration,
     fadeHeight,
     virtualizedHeight,
@@ -403,11 +421,7 @@ final class MarkdownTableTheme extends _ThemeTokens {
     required this.compactRadius,
     required this.wideRadius,
     required this.toolbarHeight,
-    required this.singleColumnMinWidth,
-    required this.singleColumnMaxWidth,
-    required this.columnMinWidth,
-    required this.columnMaxWidth,
-    required this.visibleColumns,
+    required this.columnWrapWidth,
   });
   final Color outerBorderColor;
   final TextStyle heading;
@@ -420,11 +434,7 @@ final class MarkdownTableTheme extends _ThemeTokens {
   final double compactRadius;
   final double wideRadius;
   final double toolbarHeight;
-  final double singleColumnMinWidth;
-  final double singleColumnMaxWidth;
-  final double columnMinWidth;
-  final double columnMaxWidth;
-  final double visibleColumns;
+  final double columnWrapWidth;
   MarkdownTableTheme copyWith({
     Color? outerBorderColor,
     TextStyle? heading,
@@ -437,11 +447,7 @@ final class MarkdownTableTheme extends _ThemeTokens {
     double? compactRadius,
     double? wideRadius,
     double? toolbarHeight,
-    double? singleColumnMinWidth,
-    double? singleColumnMaxWidth,
-    double? columnMinWidth,
-    double? columnMaxWidth,
-    double? visibleColumns,
+    double? columnWrapWidth,
   }) => MarkdownTableTheme(
     outerBorderColor: outerBorderColor ?? this.outerBorderColor,
     heading: heading ?? this.heading,
@@ -454,11 +460,7 @@ final class MarkdownTableTheme extends _ThemeTokens {
     compactRadius: compactRadius ?? this.compactRadius,
     wideRadius: wideRadius ?? this.wideRadius,
     toolbarHeight: toolbarHeight ?? this.toolbarHeight,
-    singleColumnMinWidth: singleColumnMinWidth ?? this.singleColumnMinWidth,
-    singleColumnMaxWidth: singleColumnMaxWidth ?? this.singleColumnMaxWidth,
-    columnMinWidth: columnMinWidth ?? this.columnMinWidth,
-    columnMaxWidth: columnMaxWidth ?? this.columnMaxWidth,
-    visibleColumns: visibleColumns ?? this.visibleColumns,
+    columnWrapWidth: columnWrapWidth ?? this.columnWrapWidth,
   );
   @override
   List<Object?> get _values => [
@@ -473,11 +475,7 @@ final class MarkdownTableTheme extends _ThemeTokens {
     compactRadius,
     wideRadius,
     toolbarHeight,
-    singleColumnMinWidth,
-    singleColumnMaxWidth,
-    columnMinWidth,
-    columnMaxWidth,
-    visibleColumns,
+    columnWrapWidth,
   ];
 }
 
@@ -546,14 +544,15 @@ final class MarkstreamTheme extends _ThemeTokens {
     required this.colors,
     required this.brightness,
     required this.body,
+    required this.monospace,
     required this.strongWeight,
     this.fontWeightResolver = _identityFontWeight,
     required List<TextStyle> headings,
     required this.headingPadding,
     required this.blockSpacing,
     required this.link,
-    required this.inlineCode,
-    required this.keyboard,
+    required InlineCodeTheme inlineCode,
+    required InlineCodeTheme keyboard,
     required this.code,
     required this.quote,
     required this.listMarkerPadding,
@@ -568,12 +567,17 @@ final class MarkstreamTheme extends _ThemeTokens {
     required this.details,
     required this.fillAlphas,
   }) : assert(headings.length == 6),
+       inlineCode = inlineCode._resolveBodyColor(body.color ?? colors.ink),
+       keyboard = keyboard._resolveBodyColor(body.color ?? colors.ink),
        headings = List.unmodifiable(headings);
   final MarkstreamBackdrop backdrop;
   final MarkstreamChromeTheme chrome;
   final MarkstreamColors colors;
   final Brightness brightness;
   final TextStyle body;
+
+  /// Baseline monospace text, independent of fenced code block styling.
+  final TextStyle monospace;
   final FontWeight strongWeight;
 
   /// Resolves raw font weights from theme defaults and inline HTML.
@@ -633,6 +637,7 @@ final class MarkstreamTheme extends _ThemeTokens {
     MarkstreamColors? colors,
     Brightness? brightness,
     TextStyle? body,
+    TextStyle? monospace,
     FontWeight? strongWeight,
     FontWeight Function(FontWeight)? fontWeightResolver,
     List<TextStyle>? headings,
@@ -660,6 +665,7 @@ final class MarkstreamTheme extends _ThemeTokens {
     colors: colors ?? this.colors,
     brightness: brightness ?? this.brightness,
     body: body ?? this.body,
+    monospace: monospace ?? this.monospace,
     strongWeight: strongWeight ?? this.strongWeight,
     fontWeightResolver: fontWeightResolver ?? this.fontWeightResolver,
     headings: headings ?? this.headings,
@@ -689,6 +695,7 @@ final class MarkstreamTheme extends _ThemeTokens {
     colors,
     brightness,
     body,
+    monospace,
     strongWeight,
     fontWeightResolver,
     ...headings,
@@ -714,11 +721,13 @@ final class MarkstreamTheme extends _ThemeTokens {
 
   /// Defaults match Kelivo's Markdown geometry. Apps supply font families,
   /// platform-adjusted weights and an optional base style here.
+  /// [blockBackgroundColor] overrides the shared fill for painted blocks.
   factory MarkstreamTheme.fromColorScheme(
     ColorScheme colors, {
     TextStyle? bodyStyle,
     MarkstreamBackdrop backdrop = MarkstreamBackdrop.plain,
     double maskStrength = 1,
+    Color? blockBackgroundColor,
     String codeFontFamily = 'monospace',
     bool desktop = false,
     FontWeight Function(FontWeight) fontWeightResolver = _identityFontWeight,
@@ -764,18 +773,20 @@ final class MarkstreamTheme extends _ThemeTokens {
         backdrop == MarkstreamBackdrop.frostedBubble ||
         backdrop == MarkstreamBackdrop.solidBubble;
     final lowMask = 1 - maskStrength.clamp(0.0, 1.0);
-    final fillBlock = switch (backdrop) {
-      MarkstreamBackdrop.plain => opaque,
-      MarkstreamBackdrop.wallpaper => surface.withValues(
-        alpha: (dark ? .74 : .80) + .10 * lowMask,
-      ),
-      MarkstreamBackdrop.frostedBubble => surface.withValues(
-        alpha: dark ? .36 : .42,
-      ),
-      MarkstreamBackdrop.solidBubble => tint.withValues(
-        alpha: dark ? .05 : .035,
-      ),
-    };
+    final fillBlock =
+        blockBackgroundColor ??
+        switch (backdrop) {
+          MarkstreamBackdrop.plain => opaque,
+          MarkstreamBackdrop.wallpaper => surface.withValues(
+            alpha: (dark ? .74 : .80) + .10 * lowMask,
+          ),
+          MarkstreamBackdrop.frostedBubble => surface.withValues(
+            alpha: dark ? .36 : .42,
+          ),
+          MarkstreamBackdrop.solidBubble => tint.withValues(
+            alpha: dark ? .05 : .035,
+          ),
+        };
     final palette = MarkstreamColors(
       ink: on,
       ink2: on.withValues(alpha: dark ? .70 : .72),
@@ -864,6 +875,7 @@ final class MarkstreamTheme extends _ThemeTokens {
       chrome: chrome,
       brightness: colors.brightness,
       body: body,
+      monospace: mono,
       strongWeight: strong,
       fontWeightResolver: fontWeightResolver,
       headings: [
@@ -897,13 +909,14 @@ final class MarkstreamTheme extends _ThemeTokens {
       ),
       code: CodeBlockTheme(
         text: mono,
-        label: chrome.label,
+        chrome: chrome,
         margin: const EdgeInsets.symmetric(vertical: 4),
-        headerPadding: const EdgeInsets.symmetric(horizontal: 12),
+        bodyPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        titlePadding: const EdgeInsets.symmetric(horizontal: 6),
+        actionSpacing: 0,
         radius: radiusMd,
         borderColor: palette.border,
         backgroundColor: palette.fillBlock,
-        headerBackgroundColor: palette.fillHead,
         collapseDuration: const Duration(milliseconds: 220),
         fadeHeight: 24,
         virtualizedHeight: 420,
@@ -952,11 +965,7 @@ final class MarkstreamTheme extends _ThemeTokens {
         compactRadius: radiusMd,
         wideRadius: radiusMd,
         toolbarHeight: chrome.height,
-        singleColumnMinWidth: 220,
-        singleColumnMaxWidth: 360,
-        columnMinWidth: 112,
-        columnMaxWidth: 178,
-        visibleColumns: 2.45,
+        columnWrapWidth: 104,
       ),
       rulePadding: const EdgeInsets.symmetric(vertical: 12),
       ruleThickness: stroke,

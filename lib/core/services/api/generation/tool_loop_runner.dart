@@ -1,3 +1,4 @@
+import '../request_history_context.dart';
 import 'dart:async';
 
 import '../../../../utils/mcp_structured_image.dart';
@@ -20,7 +21,11 @@ Stream<StreamChunk> _withRequestUsage(
   var startsRequest = true;
   await for (final chunk in source) {
     if (chunk is Usage) {
-      yield Usage(chunk.usage, startsRequest: startsRequest);
+      yield Usage(
+        chunk.usage,
+        startsRequest: startsRequest,
+        estimated: chunk.estimated,
+      );
       startsRequest = false;
     } else {
       yield chunk;
@@ -71,15 +76,30 @@ Stream<StreamChunk> executeClientTools({
   if (emitCalls) {
     yield* emitToolCalls(calls, usage: usage, totalTokens: totalTokens);
   }
-  final executed = <ExecutedClientTool>[];
-  for (final call in calls) {
-    executed.add(await _executeClientTool(call, onToolCall));
-  }
-  yield* emitToolResults(
-    [for (final item in executed) _emitExecuted(item)],
+  yield* _executeWithResults(
+    calls,
+    onToolCall,
     usage: usage,
     totalTokens: totalTokens,
   );
+}
+
+Stream<StreamChunk> _executeWithResults(
+  List<EmitToolCall> calls,
+  ToolCallHandler onToolCall, {
+  List<ExecutedClientTool>? transcript,
+  TokenUsage? usage,
+  int totalTokens = 0,
+}) async* {
+  for (final (index, call) in calls.indexed) {
+    final item = await _executeClientTool(call, onToolCall);
+    transcript?.add(item);
+    yield* emitToolResults(
+      [_emitExecuted(item)],
+      usage: index == 0 ? usage : null,
+      totalTokens: index == 0 ? totalTokens : 0,
+    );
+  }
 }
 
 /// After-round client-tool loop: execute → append → send follow-up → repeat.
@@ -104,6 +124,7 @@ Stream<StreamChunk> runClientToolFollowUps({
   bool emitCalls = false,
   TokenUsage? Function()? usageOf,
 }) async* {
+  RequestHistoryContext.current?.roundCompleted();
   var calls = List<EmitToolCall>.from(initialCalls);
   while (calls.isNotEmpty) {
     final usage = usageOf?.call();
@@ -119,11 +140,10 @@ Stream<StreamChunk> runClientToolFollowUps({
     yield AssistantRoundEnd(
       reasoningDetails: details is List ? List<dynamic>.of(details) : null,
     );
-    for (final call in calls) {
-      executed.add(await _executeClientTool(call, onToolCall));
-    }
-    yield* emitToolResults(
-      [for (final item in executed) _emitExecuted(item)],
+    yield* _executeWithResults(
+      calls,
+      onToolCall,
+      transcript: executed,
       usage: usage,
       totalTokens: totalTokens,
     );
@@ -132,6 +152,7 @@ Stream<StreamChunk> runClientToolFollowUps({
       retryRound?.call(sendFollowUp) ?? sendFollowUp(),
       usageOf,
     );
+    RequestHistoryContext.current?.roundCompleted();
     calls = takeCallsAfterRound();
   }
   yield* finish();
@@ -157,6 +178,7 @@ Stream<StreamChunk> runProviderToolRounds({
       retryRound?.call(sendRound) ?? sendRound(),
       usageOf,
     );
+    RequestHistoryContext.current?.roundCompleted();
     final calls = takeCalls();
     if (calls.isEmpty && !continueWithoutCalls()) {
       yield* finish();
@@ -171,11 +193,10 @@ Stream<StreamChunk> runProviderToolRounds({
     }
     if (calls.isNotEmpty) yield const AssistantRoundEnd();
     if (execute != null) {
-      for (final call in calls) {
-        executed.add(await _executeClientTool(call, execute));
-      }
-      yield* emitToolResults(
-        [for (final item in executed) _emitExecuted(item)],
+      yield* _executeWithResults(
+        calls,
+        execute,
+        transcript: executed,
         usage: usage,
         totalTokens: totalTokens,
       );

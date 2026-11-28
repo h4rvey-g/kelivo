@@ -1,12 +1,14 @@
 import 'package:flutter/material.dart';
 
-import '../../../core/models/backup_scope.dart';
+import '../../../core/models/backup.dart';
 import '../../../icons/lucide_adapter.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../shared/widgets/form_sheet.dart';
 import '../../../shared/widgets/ios_switch.dart';
 import '../../../shared/widgets/ios_tactile.dart';
+import '../../../shared/widgets/ios_text_button.dart';
 import '../../../shared/widgets/section_card.dart';
+import '../../../shared/widgets/snackbar.dart';
 import '../../../theme/app_font_weights.dart';
 import '../../../theme/app_semantic_colors.dart';
 import 'backup_category_labels.dart';
@@ -32,18 +34,18 @@ class BackupScopeTile extends StatelessWidget {
       onTap: onChanged == null
           ? null
           : () async {
-              final selected = desktop
-                  ? await showDialog<BackupScope>(
-                      context: context,
-                      builder: (_) =>
-                          _BackupScopeEditor(scope: scope, desktop: true),
-                    )
-                  : await showFormSheet<BackupScope>(
-                      context,
-                      builder: (_) => _BackupScopeEditor(scope: scope),
-                    );
-              if (selected != null && context.mounted) {
-                await onChanged!(selected);
+              final editor = _BackupScopeEditor(
+                scope: scope,
+                desktop: desktop,
+                onSave: onChanged!,
+              );
+              if (desktop) {
+                await showDialog<void>(
+                  context: context,
+                  builder: (_) => editor,
+                );
+              } else {
+                await showFormSheet<void>(context, builder: (_) => editor);
               }
             },
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
@@ -92,23 +94,53 @@ class BackupScopeTile extends StatelessWidget {
 }
 
 class _BackupScopeEditor extends StatefulWidget {
-  const _BackupScopeEditor({required this.scope, this.desktop = false});
+  const _BackupScopeEditor({
+    required this.scope,
+    required this.desktop,
+    required this.onSave,
+  });
 
   final BackupScope scope;
   final bool desktop;
+  final Future<void> Function(BackupScope) onSave;
 
   @override
   State<_BackupScopeEditor> createState() => _BackupScopeEditorState();
 }
 
 class _BackupScopeEditorState extends State<_BackupScopeEditor> {
+  static const _contentCategories = [
+    BackupCategory.chats,
+    BackupCategory.files,
+    BackupCategory.creations,
+  ];
+
   late BackupScope _scope = widget.scope;
+  bool _saving = false;
+
+  Future<void> _save() async {
+    if (_saving) return;
+    final route = ModalRoute.of(context);
+    FocusScope.of(context).unfocus();
+    setState(() => _saving = true);
+    try {
+      await widget.onSave(_scope);
+      if (mounted && route?.isCurrent == true) Navigator.of(context).pop();
+    } on BackupSettingsSaveException {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      showAppSnackBar(
+        context,
+        message: AppLocalizations.of(context)!.backupPageSettingsSaveFailed,
+        type: NotificationType.error,
+      );
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
     final cs = Theme.of(context).colorScheme;
-    final showDividers = showSheetTileDividers(context);
     final body = SafeArea(
       top: false,
       child: Column(
@@ -142,17 +174,11 @@ class _BackupScopeEditorState extends State<_BackupScopeEditor> {
                     ),
                   ),
                 ),
-                TextButton(
+                IosTextButton(
                   key: const ValueKey('backup-scope-save'),
-                  onPressed: () => Navigator.of(context).pop(_scope),
-                  style: TextButton.styleFrom(
-                    minimumSize: const Size(56, 44),
-                    textStyle: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      fontSize: 15,
-                      fontWeight: AppFontWeights.semibold,
-                    ),
-                  ),
-                  child: Text(l10n.backupPageSave),
+                  label: l10n.backupPageSave,
+                  fontSize: 15,
+                  onPressed: _saving ? null : _save,
                 ),
                 IosIconButton(
                   key: const ValueKey('backup-scope-cancel'),
@@ -160,7 +186,7 @@ class _BackupScopeEditorState extends State<_BackupScopeEditor> {
                   minSize: 44,
                   color: cs.onSurfaceVariant,
                   semanticLabel: l10n.backupPageCancel,
-                  onTap: () => Navigator.of(context).pop(),
+                  onTap: _saving ? null : () => Navigator.of(context).pop(),
                 ),
               ],
             ),
@@ -201,20 +227,18 @@ class _BackupScopeEditorState extends State<_BackupScopeEditor> {
                           child: Wrap(
                             alignment: WrapAlignment.end,
                             children: [
-                              TextButton(
+                              IosTextButton(
+                                label: l10n.sideDrawerSelectionSelectAll,
                                 onPressed: () => setState(
                                   () => _scope = const BackupScope(),
                                 ),
-                                child: Text(l10n.sideDrawerSelectionSelectAll),
                               ),
-                              TextButton(
+                              IosTextButton(
+                                label: l10n.sideDrawerSelectionDeselectAll,
                                 onPressed: () => setState(
                                   () => _scope = BackupScope(
                                     excluded: BackupCategory.values.toSet(),
                                   ),
-                                ),
-                                child: Text(
-                                  l10n.sideDrawerSelectionDeselectAll,
                                 ),
                               ),
                             ],
@@ -223,68 +247,25 @@ class _BackupScopeEditorState extends State<_BackupScopeEditor> {
                       ],
                     ),
                   ),
-                  Container(
-                    decoration: BoxDecoration(
-                      color: sheetTileColor(context),
-                      borderRadius: BorderRadius.circular(14),
+                  _buildCategoryGroup(context, _contentCategories),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(4, 8, 4, 16),
+                    child: Text(
+                      l10n.backupPageFilesDescription,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.45,
+                        color: cs.onSurfaceVariant,
+                      ),
                     ),
-                    clipBehavior: Clip.antiAlias,
-                    child: Column(
-                      children: [
-                        for (final category in BackupCategory.values) ...[
-                          if (showDividers &&
-                              category != BackupCategory.values.first)
-                            Divider(
-                              height: 0.5,
-                              thickness: 0.5,
-                              indent: 46,
-                              endIndent: 12,
-                              color: cs.outlineVariant.withValues(alpha: 0.18),
-                            ),
-                          IosCardPress(
-                            onTap: () => setState(
-                              () => _scope = _scope.withCategory(
-                                category,
-                                !_scope.includes(category),
-                              ),
-                            ),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 2,
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(
-                                  category.icon,
-                                  size: 20,
-                                  color: cs.onSurfaceVariant,
-                                ),
-                                const SizedBox(width: 14),
-                                Expanded(
-                                  child: Text(
-                                    category.label(l10n),
-                                    style: const TextStyle(fontSize: 15),
-                                  ),
-                                ),
-                                IosSwitch(
-                                  key: ValueKey(
-                                    'backup-scope-${category.name}',
-                                  ),
-                                  semanticLabel: category.label(l10n),
-                                  value: _scope.includes(category),
-                                  onChanged: (value) => setState(
-                                    () => _scope = _scope.withCategory(
-                                      category,
-                                      value,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
+                  ),
+                  _buildCategoryGroup(
+                    context,
+                    BackupCategory.values
+                        .where(
+                          (category) => !_contentCategories.contains(category),
+                        )
+                        .toList(),
                   ),
                 ],
               ),
@@ -293,8 +274,20 @@ class _BackupScopeEditorState extends State<_BackupScopeEditor> {
         ],
       ),
     );
+    final content = PopScope(
+      canPop: !_saving,
+      child: ExcludeFocus(
+        excluding: _saving,
+        child: AbsorbPointer(absorbing: _saving, child: body),
+      ),
+    );
     if (!widget.desktop) {
-      return body;
+      // The bottom sheet's drag recognizer sits outside the editor and pops
+      // its route directly. Claim the drag here only while Save is pending.
+      return GestureDetector(
+        onVerticalDragUpdate: _saving ? (_) {} : null,
+        child: content,
+      );
     }
     return Dialog(
       backgroundColor: context.overlaySurface,
@@ -305,7 +298,73 @@ class _BackupScopeEditorState extends State<_BackupScopeEditor> {
           maxWidth: 480,
           maxHeight: MediaQuery.sizeOf(context).height * 0.85,
         ),
-        child: body,
+        child: content,
+      ),
+    );
+  }
+
+  Widget _buildCategoryGroup(
+    BuildContext context,
+    List<BackupCategory> categories,
+  ) {
+    final l10n = AppLocalizations.of(context)!;
+    final cs = Theme.of(context).colorScheme;
+    final showDividers = showSheetTileDividers(context);
+    return SectionCard(
+      radius: 14,
+      padding: EdgeInsets.zero,
+      child: Column(
+        children: [
+          for (final category in categories) ...[
+            if (showDividers && category != categories.first)
+              Divider(
+                height: 0.5,
+                thickness: 0.5,
+                indent: 50,
+                endIndent: 14,
+                color: cs.outlineVariant.withValues(alpha: 0.18),
+              ),
+            IosCardPress(
+              baseColor: Colors.transparent,
+              borderRadius: BorderRadius.zero,
+              onTap: () => setState(
+                () => _scope = _scope.withCategory(
+                  category,
+                  !_scope.includes(category),
+                ),
+              ),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 24,
+                    child: Icon(
+                      category.icon,
+                      size: 20,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      category.label(l10n),
+                      style: const TextStyle(fontSize: 15),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  IosSwitch(
+                    key: ValueKey('backup-scope-${category.name}'),
+                    semanticLabel: category.label(l10n),
+                    value: _scope.includes(category),
+                    onChanged: (value) => setState(
+                      () => _scope = _scope.withCategory(category, value),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

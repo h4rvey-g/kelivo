@@ -5,6 +5,8 @@
  import UserNotifications
  import SwiftUI
  import Translation
+ import UniformTypeIdentifiers
+ import Photos
 
 
 @main
@@ -82,8 +84,9 @@
 
       let fileSaveChannel = FlutterMethodChannel(name: "app.file_save", binaryMessenger: controller.binaryMessenger)
       fileSaveHandler.presentingViewController = controller
+      fileSaveHandler.channel = fileSaveChannel
       fileSaveChannel.setMethodCallHandler { [weak self] (call: FlutterMethodCall, result: @escaping FlutterResult) in
-        guard call.method == "saveFileFromPath" else {
+        guard ["saveFileFromPath", "saveImageToGallery", "cancelSave"].contains(call.method) else {
           result(FlutterMethodNotImplemented)
           return
         }
@@ -399,9 +402,30 @@ private final class IosOAuthHandler: NSObject, ASWebAuthenticationPresentationCo
 
 private final class NativeFileSaveHandler: NSObject, UIDocumentPickerDelegate {
   weak var presentingViewController: UIViewController?
+  var channel: FlutterMethodChannel?
+  private var progressId: Int?
+  private var cancellation: Progress?
+  private weak var activePicker: UIDocumentPickerViewController?
   private var pendingResult: FlutterResult?
+  private var externalBackupSource: URL?
+  private var initialDirectory: URL?
+  private let backupQueue = DispatchQueue(label: "psyche.kelivo.backup-export", qos: .userInitiated)
+  private static let backupDirectoryKey = "backup_export_directory_bookmark"
 
   func handle(call: FlutterMethodCall, result: @escaping FlutterResult) {
+    if call.method == "cancelSave" {
+      if let id = call.arguments as? Int, id == progressId {
+        cancellation?.cancel()
+        if let picker = activePicker {
+          activePicker = nil
+          picker.dismiss(animated: true) { [weak self] in
+            if self?.progressId == id { self?.finish(with: false) }
+          }
+        }
+      }
+      result(nil)
+      return
+    }
     if pendingResult != nil {
       result(FlutterError(code: "busy", message: "Another save operation is already in progress.", details: nil))
       return
@@ -424,50 +448,151 @@ private final class NativeFileSaveHandler: NSObject, UIDocumentPickerDelegate {
       return
     }
 
+    if call.method == "saveImageToGallery" {
+      saveImageToGallery(at: sourceURL, result: result)
+      return
+    }
+
     guard let presenter = topViewController(from: presentingViewController) else {
       result(FlutterError(code: "unavailable", message: "Unable to present document picker.", details: nil))
       return
     }
 
     pendingResult = result
+    progressId = args["progressId"] as? Int
+    cancellation = progressId == nil ? nil : Progress(totalUnitCount: 1)
+    externalBackupSource = args["requireOutsideAppContainer"] as? Bool == true ? sourceURL : nil
 
-    DispatchQueue.main.async { [weak self] in
+    backupQueue.async { [weak self] in
       guard let self else { return }
-
-      let picker: UIDocumentPickerViewController
-      if #available(iOS 14.0, *) {
-        picker = UIDocumentPickerViewController(forExporting: [sourceURL], asCopy: true)
-      } else {
-        picker = UIDocumentPickerViewController(url: sourceURL, in: .exportToService)
+      var preferredDirectory: URL?
+      if self.externalBackupSource != nil,
+         let data = UserDefaults.standard.data(forKey: Self.backupDirectoryKey) {
+        var stale = false
+        if let directory = try? URL(resolvingBookmarkData: data, options: [.withoutUI],
+                                    relativeTo: nil, bookmarkDataIsStale: &stale),
+           !BackupExportDestination.isInsideAppContainer(directory),
+           directory.startAccessingSecurityScopedResource() {
+          preferredDirectory = directory
+        }
       }
 
-      picker.delegate = self
-      picker.modalPresentationStyle = .formSheet
-      if let popover = picker.popoverPresentationController {
-        popover.sourceView = presenter.view
-        popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
-        popover.permittedArrowDirections = []
+      let directory = preferredDirectory
+      DispatchQueue.main.async {
+        self.initialDirectory = directory
+        if self.cancellation?.isCancelled == true {
+          self.finish(with: false)
+          return
+        }
+        let picker: UIDocumentPickerViewController
+        if self.externalBackupSource != nil {
+          picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+          picker.allowsMultipleSelection = false
+          picker.directoryURL = directory
+          picker.title = args["dialogTitle"] as? String
+        } else if #available(iOS 14.0, *) {
+          picker = UIDocumentPickerViewController(forExporting: [sourceURL], asCopy: true)
+        } else {
+          picker = UIDocumentPickerViewController(url: sourceURL, in: .exportToService)
+        }
+
+        self.activePicker = picker
+        picker.delegate = self
+        picker.modalPresentationStyle = .formSheet
+        if let popover = picker.popoverPresentationController {
+          popover.sourceView = presenter.view
+          popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+          popover.permittedArrowDirections = []
+        }
+
+        presenter.present(picker, animated: true)
+      }
+    }
+  }
+
+  private func saveImageToGallery(at source: URL, result: @escaping FlutterResult) {
+    PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+      guard status == .authorized else {
+        DispatchQueue.main.async {
+          result(FlutterError(code: "photo_permission_denied", message: "Permission to add photos was denied.", details: nil))
+        }
+        return
       }
 
-      presenter.present(picker, animated: true)
+      PHPhotoLibrary.shared().performChanges({
+        PHAssetCreationRequest.forAsset().addResource(with: .photo, fileURL: source, options: nil)
+      }) { success, error in
+        // Saving only needs add access. Reading the asset back would fail when
+        // Photos read access is denied, even though the original was saved.
+        DispatchQueue.main.async {
+          if success {
+            result(true)
+          } else {
+            result(FlutterError(code: "save_failed", message: error?.localizedDescription ?? "Unable to save image to Photos.", details: nil))
+          }
+        }
+      }
     }
   }
 
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    guard controller === activePicker else { return }
     finish(with: false)
   }
 
   func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+    guard controller === activePicker else { return }
+    activePicker = nil
+    if let source = externalBackupSource, let directory = urls.first {
+      let token = cancellation
+      let id = progressId
+      backupQueue.async {
+        let accessed = directory.startAccessingSecurityScopedResource()
+        defer { if accessed { directory.stopAccessingSecurityScopedResource() } }
+        do {
+          try BackupExportDestination.copy(source: source, to: directory, cancellation: token) { written, total in
+            guard let id else { return }
+            DispatchQueue.main.async {
+              if self.progressId == id {
+                self.channel?.invokeMethod("saveProgress", arguments: [Int64(id), written, total])
+              }
+            }
+          }
+          if let bookmark = try? directory.bookmarkData(options: [.minimalBookmark],
+                                                        includingResourceValuesForKeys: nil, relativeTo: nil) {
+            UserDefaults.standard.set(bookmark, forKey: Self.backupDirectoryKey)
+          }
+          DispatchQueue.main.async { self.finish(with: true) }
+        } catch {
+          if (error as? CocoaError)?.code == .userCancelled {
+            DispatchQueue.main.async { self.finish(with: false) }
+            return
+          }
+          let code = error is BackupExportDestination.ExportError
+            ? "backup_destination_inside_app" : "save_failed"
+          DispatchQueue.main.async {
+            self.finish(with: FlutterError(code: code, message: error.localizedDescription, details: nil))
+          }
+        }
+      }
+      return
+    }
     finish(with: !urls.isEmpty)
   }
 
   func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentAt url: URL) {
-    finish(with: true)
+    documentPicker(controller, didPickDocumentsAt: [url])
   }
 
-  private func finish(with value: Bool) {
+  private func finish(with value: Any) {
     let result = pendingResult
     pendingResult = nil
+    externalBackupSource = nil
+    activePicker = nil
+    progressId = nil
+    cancellation = nil
+    initialDirectory?.stopAccessingSecurityScopedResource()
+    initialDirectory = nil
     result?(value)
   }
 

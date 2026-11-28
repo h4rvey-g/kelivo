@@ -1,4 +1,5 @@
 import 'package:Kelivo/core/models/chat_message.dart';
+import 'package:Kelivo/core/models/translation_language.dart';
 import 'package:Kelivo/core/providers/assistant_provider.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/core/services/api/retry_policy.dart';
@@ -43,7 +44,7 @@ void main() {
     final service = TranslationService(
       chatService: ChatService(),
       getContext: () => serviceContext,
-      languageSelector: (_) async {
+      languageSelector: (_, _) async {
         selectorCalls++;
         return supportedLanguages.first;
       },
@@ -89,7 +90,7 @@ void main() {
     final service = TranslationService(
       chatService: ChatService(),
       getContext: () => serviceContext,
-      languageSelector: (_) async {
+      languageSelector: (_, _) async {
         selectorCalls++;
         return null;
       },

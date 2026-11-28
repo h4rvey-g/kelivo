@@ -1,3 +1,4 @@
+import '../../home/widgets/model_icon.dart';
 import '../../../desktop/widgets/desktop_adaptive_panes.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -10,7 +11,6 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_slidable/flutter_slidable.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import '../../../core/services/chat/prompt_transformer.dart';
@@ -38,6 +38,7 @@ import '../../../core/models/memory_entry.dart';
 import '../../../core/providers/memory_provider.dart';
 import '../../../core/providers/memory_provider_v2.dart';
 import '../../../core/providers/settings_provider.dart';
+import '../../../core/services/media/media_models.dart';
 import '../../../core/services/chat/chat_service.dart';
 import '../../../core/services/memory/memory_gatekeeper.dart';
 import '../../../core/services/memory/memory_pipeline.dart';
@@ -61,8 +62,7 @@ import '../../../shared/widgets/ios_tactile.dart';
 import '../../../shared/widgets/snackbar.dart';
 import '../../../theme/app_font_weights.dart';
 import '../../../theme/design_tokens.dart';
-import '../../../utils/avatar_cache.dart';
-import '../../../utils/brand_assets.dart';
+import '../../../shared/widgets/avatar_image.dart';
 import '../../../utils/platform_utils.dart';
 import '../../../utils/sandbox_path_resolver.dart';
 import '../utils/assistant_edit_tab_layout.dart';
@@ -1144,76 +1144,6 @@ class _InputRow extends StatelessWidget {
   }
 }
 
-class _BrandAvatarLike extends StatelessWidget {
-  const _BrandAvatarLike({required this.name, this.size = 20});
-  final String name;
-  final double size;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    // Map known names to brand assets used in default_model_page
-    final asset = BrandAssets.assetForName(name);
-    if (asset != null) {
-      if (asset.endsWith('.svg')) {
-        final ColorFilter? tint =
-            (isDark && BrandAssets.assetNeedsDarkInvert(asset))
-            ? ColorFilter.mode(cs.onSurface, BlendMode.srcIn)
-            : null;
-        return Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: cs.primary.withValues(alpha: isDark ? 0.18 : 0.1),
-            shape: BoxShape.circle,
-          ),
-          alignment: Alignment.center,
-          child: SvgPicture.asset(
-            asset,
-            width: size * 0.62,
-            height: size * 0.62,
-            colorFilter: tint,
-          ),
-        );
-      } else {
-        return Container(
-          width: size,
-          height: size,
-          decoration: BoxDecoration(
-            color: cs.primary.withValues(alpha: isDark ? 0.18 : 0.1),
-            shape: BoxShape.circle,
-          ),
-          alignment: Alignment.center,
-          child: Image.asset(
-            asset,
-            width: size * 0.62,
-            height: size * 0.62,
-            fit: BoxFit.contain,
-          ),
-        );
-      }
-    }
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: cs.primary.withValues(alpha: isDark ? 0.18 : 0.1),
-        shape: BoxShape.circle,
-      ),
-      alignment: Alignment.center,
-      child: Text(
-        name.isNotEmpty ? name.characters.first.toUpperCase() : '?',
-        style: TextStyle(
-          color: cs.primary,
-          fontWeight: AppFontWeights.emphasis,
-          fontSize: size * 0.42,
-        ),
-      ),
-    );
-  }
-}
-
 // --- iOS-style helpers ---
 
 class _TactileIconButton extends StatefulWidget {
@@ -1936,81 +1866,40 @@ class _DesktopAssistantBasicPaneState
               child: Builder(
                 builder: (context) {
                   final av = a.avatar?.trim() ?? '';
-                  Widget inner;
-                  if (av.isEmpty) {
-                    inner = Container(
-                      width: 56,
-                      height: 56,
-                      decoration: BoxDecoration(
-                        color: cs.primary.withValues(alpha: 0.15),
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        (a.name.isNotEmpty ? a.name.characters.first : '?'),
-                        style: TextStyle(
-                          color: cs.primary,
-                          fontWeight: AppFontWeights.emphasis,
-                          fontSize: 22,
-                        ),
-                      ),
-                    );
-                  } else if (av.startsWith('http')) {
-                    inner = ClipOval(
-                      child: Image.network(
-                        av,
-                        width: 56,
-                        height: 56,
-                        fit: BoxFit.cover,
-                      ),
-                    );
-                  } else if (av.startsWith('/') || av.contains(':')) {
-                    final fixed = SandboxPathResolver.fix(av);
-                    final f = File(fixed);
-                    if (f.existsSync()) {
-                      inner = ClipOval(
-                        child: Image.file(
-                          f,
-                          width: 56,
-                          height: 56,
-                          fit: BoxFit.cover,
-                        ),
-                      );
-                    } else {
-                      inner = Container(
-                        width: 56,
-                        height: 56,
-                        decoration: BoxDecoration(
-                          color: cs.primary.withValues(alpha: 0.15),
-                          shape: BoxShape.circle,
-                        ),
-                        alignment: Alignment.center,
-                        child: Text(
-                          (a.name.isNotEmpty ? a.name.characters.first : '?'),
-                          style: TextStyle(
-                            color: cs.primary,
-                            fontWeight: AppFontWeights.emphasis,
-                            fontSize: 22,
-                          ),
-                        ),
-                      );
-                    }
-                  } else {
-                    inner = Container(
-                      width: 56,
-                      height: 56,
-                      decoration: BoxDecoration(
-                        color: cs.primary.withValues(alpha: 0.15),
-                        shape: BoxShape.circle,
-                      ),
-                      alignment: Alignment.center,
-                      child: Text(
-                        av.characters.take(1).toString(),
-                        style: TextStyle(fontSize: 26),
-                      ),
-                    );
-                  }
-                  return inner;
+                  final isImage =
+                      av.startsWith('http') ||
+                      av.startsWith('/') ||
+                      av.contains(':');
+                  final emoji = av.isNotEmpty && !isImage;
+                  final fallback = Container(
+                    width: 56,
+                    height: 56,
+                    decoration: BoxDecoration(
+                      color: cs.primary.withValues(alpha: 0.15),
+                      shape: BoxShape.circle,
+                    ),
+                    alignment: Alignment.center,
+                    child: Text(
+                      emoji
+                          ? av.characters.first
+                          : (a.name.isEmpty ? '?' : a.name.characters.first),
+                      style: emoji
+                          ? const TextStyle(fontSize: 26)
+                          : TextStyle(
+                              color: cs.primary,
+                              fontWeight: AppFontWeights.emphasis,
+                              fontSize: 22,
+                            ),
+                    ),
+                  );
+                  return isImage
+                      ? AvatarImage(
+                          source: av,
+                          isNetwork: av.startsWith('http'),
+                          size: 56,
+                          fallback: fallback,
+                        )
+                      : fallback;
                 },
               ),
             ),
@@ -2547,13 +2436,19 @@ class _DesktopAssistantBasicPaneState
                           ),
                           child: Row(
                             children: [
-                              _BrandAvatarLike(name: display, size: 24),
+                              CurrentModelIcon(
+                                providerKey:
+                                    a.chatModelProvider ??
+                                    settings.currentModelProvider,
+                                modelId:
+                                    a.chatModelId ?? settings.currentModelId,
+                                size: 24,
+                                iconScale: .62,
+                              ),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
                                   display,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 14,
                                     fontWeight: AppFontWeights.semibold,

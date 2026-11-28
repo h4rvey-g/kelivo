@@ -14,6 +14,7 @@ import '../model_spec/model_spec_resolver.dart';
 import '../custom_request_merger.dart';
 import 'builtin_tools.dart';
 import 'provider_request_headers.dart';
+import 'response_incomplete_exception.dart';
 
 typedef ToolCallHandler =
     Future<Object?> Function(
@@ -192,13 +193,14 @@ Future<ParsedTextAndImages> parseTextAndImages(
   // Custom attachment markers are intentionally not recognized here.
   // Attachments arrive via structured parts / media-path keys.
   final images = <ImageRef>[];
-  void addImage(String kind, String source, int offset) {
+  void addImage(String kind, String source, Match match) {
     final reference = imageReferences[source];
     images.add(
       ImageRef(
         reference == null ? kind : 'data',
         reference ?? source,
-        offset: offset,
+        offset: match.start,
+        endOffset: match.end,
       ),
     );
   }
@@ -295,7 +297,7 @@ Future<ParsedTextAndImages> parseTextAndImages(
         }
         if (url.startsWith('data:')) {
           if (allowDataImages) {
-            addImage('data', url, m1.start);
+            addImage('data', url, m1);
           } else if (keepDisallowedImageText) {
             buf.write(full);
           }
@@ -314,7 +316,7 @@ Future<ParsedTextAndImages> parseTextAndImages(
             i = m1.end;
             continue;
           }
-          addImage('url', url, m1.start);
+          addImage('url', url, m1);
           if (keepRemoteMarkdownText) {
             buf.write(full);
           }
@@ -344,7 +346,7 @@ Future<ParsedTextAndImages> parseTextAndImages(
           i = m1.end;
           continue;
         }
-        addImage('path', url, m1.start);
+        addImage('path', url, m1);
         i = m1.end;
         continue;
       }
@@ -475,8 +477,10 @@ void applyAnthropicMessagesProtocolConstraints(Map<String, dynamic> body) {
 Map<String, dynamic> cleanSchemaForGemini(
   Map<String, dynamic> schema, {
   bool stringEnumOnly = false,
+  bool vertexAI = false,
 }) {
-  return _cleanSchemaNode(schema, stringEnumOnly) as Map<String, dynamic>;
+  return _cleanSchemaNode(schema, stringEnumOnly, vertexAI)
+      as Map<String, dynamic>;
 }
 
 /// JSON Schema scalar type of [value], or null when it is not a scalar.
@@ -519,12 +523,14 @@ String? _inferScalarType(List<dynamic> values) {
   return type;
 }
 
-dynamic _cleanSchemaNode(dynamic node, bool stringEnumOnly) {
+dynamic _cleanSchemaNode(dynamic node, bool stringEnumOnly, bool vertexAI) {
   if (node is! Map) return node;
   // Native Schema rejects this JSON Schema keyword. Only remove it from
   // schema nodes; a property name or a key inside default/example is data.
   final result = Map<String, dynamic>.from(node)
     ..remove('additionalProperties');
+  // Vertex's function declaration subset excludes string patterns.
+  if (vertexAI) result.remove('pattern');
 
   final declaredType = (result['type'] ?? '').toString();
 
@@ -582,7 +588,9 @@ dynamic _cleanSchemaNode(dynamic node, bool stringEnumOnly) {
     props = <String, dynamic>{};
   }
   if (props.isNotEmpty || type == 'object') {
-    props.updateAll((key, value) => _cleanSchemaNode(value, stringEnumOnly));
+    props.updateAll(
+      (key, value) => _cleanSchemaNode(value, stringEnumOnly, vertexAI),
+    );
 
     // Gemini requires every entry in `required` to exist in `properties`
     final req = result['required'];
@@ -599,7 +607,11 @@ dynamic _cleanSchemaNode(dynamic node, bool stringEnumOnly) {
 
   // Handle array items recursively; arrays always need an items schema
   if (result['items'] is Map) {
-    result['items'] = _cleanSchemaNode(result['items'], stringEnumOnly);
+    result['items'] = _cleanSchemaNode(
+      result['items'],
+      stringEnumOnly,
+      vertexAI,
+    );
   } else if (type == 'array' && !result.containsKey('items')) {
     result['items'] = {'type': 'string'}; // Default to string array
   }
@@ -607,7 +619,7 @@ dynamic _cleanSchemaNode(dynamic node, bool stringEnumOnly) {
   if (result['anyOf'] is List) {
     result['anyOf'] = [
       for (final variant in result['anyOf'] as List)
-        _cleanSchemaNode(variant, stringEnumOnly),
+        _cleanSchemaNode(variant, stringEnumOnly, vertexAI),
     ];
   }
 
@@ -619,7 +631,8 @@ class ImageRef {
   final String src;
   final String? mime;
   final int? offset;
-  const ImageRef(this.kind, this.src, {this.mime, this.offset});
+  final int? endOffset;
+  const ImageRef(this.kind, this.src, {this.mime, this.offset, this.endOffset});
 }
 
 class ParsedTextAndImages {
@@ -686,19 +699,25 @@ void logImageFallback({
 /// mask a non-empty error payload. Healthy chunks either lack the `error` key
 /// or carry a null/empty placeholder, which [_throwOnInBandStreamError]
 /// ignores.
-void throwIfInBandStreamError(String data) {
+/// [deferIncomplete] lets a Responses caller emit partial output and final
+/// usage before throwing the returned exception. Other failures still throw.
+ResponseIncompleteException? throwIfInBandStreamError(
+  String data, {
+  bool deferIncomplete = false,
+}) {
   final mayCarryError =
       data.contains('"error"') ||
       data.contains('response.failed') ||
-      data.contains('response.incomplete');
-  if (!mayCarryError) return;
+      data.contains('response.incomplete') ||
+      data.contains('"incomplete_details"');
+  if (!mayCarryError) return null;
   Object? decoded;
   try {
     decoded = jsonDecode(data);
   } catch (_) {
-    return;
+    return null;
   }
-  if (decoded is! Map) return;
+  if (decoded is! Map) return null;
   final type = (decoded['type'] ?? '').toString();
   if (type == 'error') {
     // `event: error` frames: Anthropic-style ones nest the payload under
@@ -710,26 +729,31 @@ void throwIfInBandStreamError(String data) {
     }
     _throwOnInBandStreamError(decoded);
   }
-  if (type == 'response.failed' || type == 'response.incomplete') {
+  final response = decoded['response'] is Map
+      ? decoded['response'] as Map
+      : decoded;
+  if (type == 'response.incomplete' || response['status'] == 'incomplete') {
+    _throwOnInBandStreamError(response['error']);
+    final details = response['incomplete_details'];
+    final reason = details is Map ? details['reason']?.toString().trim() : null;
+    final usage = response['usage'];
+    final input = usage is Map ? usage['input_tokens'] : null;
+    final error = ResponseIncompleteException(
+      reason: reason == null || reason.isEmpty ? 'incomplete' : reason,
+      inputTokens: input is num ? input.toInt() : int.tryParse('$input'),
+    );
+    if (deferIncomplete) return error;
+    throw error;
+  }
+  if (type == 'response.failed' || response['status'] == 'failed') {
     // Responses API terminal failure events nest the error under `response`.
-    final response = decoded['response'];
-    if (response is Map) {
-      _throwOnInBandStreamError(response['error']);
-      final details = response['incomplete_details'];
-      if (details is Map && details.isNotEmpty) {
-        final reason = (details['reason'] ?? '').toString().trim();
-        throw HttpException(
-          reason.isEmpty
-              ? 'Provider error: response incomplete'
-              : 'Provider error: response incomplete ($reason)',
-        );
-      }
-    }
+    _throwOnInBandStreamError(response['error']);
     // A failure event without a parseable payload still must not fall
     // through and be treated as a normal finish.
     throw HttpException('Provider error: $type');
   }
   _throwOnInBandStreamError(decoded['error']);
+  return null;
 }
 
 /// Throws when [error] carries a provider error payload; no-op for the null or

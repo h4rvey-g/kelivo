@@ -1,5 +1,6 @@
 import 'package:Kelivo/desktop/hotkeys/hotkey_event_bus.dart';
 import 'package:Kelivo/desktop/desktop_settings_page.dart';
+import 'package:Kelivo/desktop/desktop_translate_page.dart';
 import 'package:Kelivo/features/side_panel/widgets/desktop_side_panel.dart';
 import 'dart:io';
 import 'package:Kelivo/core/services/workspace/workspace_runtime.dart';
@@ -28,6 +29,7 @@ import 'package:Kelivo/features/home/pages/home_page.dart';
 import 'package:Kelivo/features/home/widgets/chat_input_bar.dart';
 import 'package:Kelivo/features/home/widgets/chat_selection_app_bar.dart';
 import 'package:Kelivo/features/home/widgets/message_list_view.dart';
+import 'package:Kelivo/features/home/widgets/side_drawer.dart';
 import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:Kelivo/shared/widgets/interactive_drawer.dart';
 import 'package:flutter/material.dart';
@@ -248,6 +250,14 @@ void main() {
           if (list.messages.isNotEmpty && !list.isLoadingWindow) break;
         }
         await tester.pumpAndSettle();
+        expect(
+          find.byType(DesktopSettingsPage, skipOffstage: false),
+          findsNothing,
+        );
+        expect(
+          find.byType(DesktopTranslatePage, skipOffstage: false),
+          findsNothing,
+        );
         final list = tester.widget<MessageListView>(
           find.byType(MessageListView),
         );
@@ -341,12 +351,20 @@ void main() {
           HotkeyEventBus.instance.fire(HotkeyAction.openSettings);
           await tester.pumpAndSettle();
           expect(find.byType(DesktopSettingsPage), findsOneWidget);
+          final settingsState = tester.state(find.byType(DesktopSettingsPage));
+          final chat = find.byType(HomePage, skipOffstage: false);
+          expect(TickerMode.valuesOf(tester.element(chat)).enabled, isFalse);
           await tester.tap(
             find.byKey(const ValueKey('desktop-navigation-menu')),
           );
           await tester.pumpAndSettle();
           await tester.tap(find.byTooltip(l10n.desktopNavChatTooltip));
           await tester.pumpAndSettle();
+          expect(
+            tester.state(find.byType(DesktopSettingsPage, skipOffstage: false)),
+            same(settingsState),
+          );
+          expect(TickerMode.valuesOf(tester.element(chat)).enabled, isTrue);
           ChatActionBus.instance.fire(ChatAction.toggleLeftPanelTopics);
           await tester.pumpAndSettle();
           expect(
@@ -397,6 +415,13 @@ void main() {
           );
           expect(scaffold().globalSearchMode, isTrue);
           expect(scaffold().tabletSidebarOpen, isTrue);
+          BuildContext sidebarContext() => tester.element(
+            find.descendant(
+              of: find.byKey(const ValueKey('desktop-chat-sidebar')),
+              matching: find.byType(SideDrawer),
+            ),
+          );
+          expect(TickerMode.valuesOf(sidebarContext()).enabled, isTrue);
           final searchField = find.byWidgetPredicate(
             (widget) =>
                 widget is TextField &&
@@ -422,6 +447,7 @@ void main() {
           await tester.pumpAndSettle();
           if (scaffold().tabletSidebarOpen) scaffold().onToggleSidebar();
           await tester.pumpAndSettle();
+          expect(TickerMode.valuesOf(sidebarContext()).enabled, isFalse);
           final field = find
               .descendant(
                 of: find.byType(ChatInputBar),
@@ -438,6 +464,22 @@ void main() {
             );
             expect(tester.takeException(), isNull);
           }
+          final menu = find.byKey(const ValueKey('desktop-navigation-menu'));
+          await tester.tap(menu);
+          await tester.pumpAndSettle();
+          await tester.tap(find.byTooltip(l10n.desktopNavTranslateTooltip));
+          await tester.pumpAndSettle();
+          expect(find.byType(DesktopTranslatePage), findsOneWidget);
+          expect(find.byType(HomePage), findsNothing);
+          await tester.tap(menu);
+          await tester.pumpAndSettle();
+          await tester.tap(find.byTooltip(l10n.desktopNavChatTooltip));
+          await tester.pumpAndSettle();
+          expect(tester.state(find.byType(HomePage)), same(pageState));
+          expect(
+            tester.widget<TextField>(field).controller!.text,
+            'Retained compact draft',
+          );
           return;
         }
 

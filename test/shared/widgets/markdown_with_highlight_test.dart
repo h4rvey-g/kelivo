@@ -29,6 +29,10 @@ import 'package:Kelivo/shared/widgets/ios_tactile.dart';
 
 import 'package:provider/provider.dart';
 
+const _wideTableHeader =
+    '| First checkpoint | Estimated distance | Expected duration | Trail difficulty | Supplies available |\n'
+    '| --- | --- | --- | --- | --- |\n';
+
 TableNode _tableFromRows(List<List<String>> values) {
   var offset = 0;
   final rows = <TableRowNode>[];
@@ -1026,11 +1030,11 @@ Inline ***strong emphasis*** text.
       );
       expect(
         (container.foregroundDecoration as BoxDecoration).borderRadius,
-        BorderRadius.circular(MarkstreamTheme.radiusMd),
+        BorderRadius.circular(16),
       );
       expect(
         tester.getRect(_action(MarkstreamActionKind.copyCode)).right,
-        closeTo(tester.getRect(surface).right - 4, .1),
+        closeTo(tester.getRect(surface).right - 12, .1),
       );
       expect(
         tester.getRect(find.byTooltip('Save as file')).right,
@@ -1227,8 +1231,10 @@ Inline ***strong emphasis*** text.
 
       final body = find.byType(Table);
       expect(body, findsOneWidget);
-      final bodyRect = tester.getRect(body);
-      final expectedSecondColumnCenter = bodyRect.left + bodyRect.width * 0.75;
+      final cell = tester.widget<Table>(body).children[1].children[1];
+      final expectedSecondColumnCenter = tester
+          .getCenter(find.byWidget(cell))
+          .dx;
       final centeredCellText = find.descendant(
         of: body,
         matching: find.byWidgetPredicate(
@@ -1500,10 +1506,7 @@ Inline ***strong emphasis*** text.
           await tester.binding.setSurfaceSize(const Size(800, 1600));
           addTearDown(() => tester.binding.setSurfaceSize(null));
           final prefix = longReply ? '${'Intro text. ' * 50}\n\n' : '';
-          final text = ValueNotifier(
-            '$prefix| A | B | C | D | E |\n'
-            '| --- | --- | --- | --- | --- |\n| apple',
-          );
+          final text = ValueNotifier('$prefix$_wideTableHeader| apple');
           addTearDown(text.dispose);
           await tester.pumpWidget(_streamingMarkdownHarness(text, width: 320));
           await tester.pump();
@@ -1552,9 +1555,7 @@ Inline ***strong emphasis*** text.
       final previousPlatform = debugDefaultTargetPlatformOverride;
       try {
         _overrideMarkdownTablePlatform(TargetPlatform.iOS);
-        var text =
-            '| A | B | C | D | E |\n'
-            '| --- | --- | --- | --- | --- |\n| apple';
+        var text = '$_wideTableHeader| apple';
         Future<void> render({bool streaming = true}) async {
           await tester.pumpWidget(
             _markdownHarness(text, width: 320, streaming: streaming),
@@ -1610,11 +1611,8 @@ Inline ***strong emphasis*** text.
     final previousPlatform = debugDefaultTargetPlatformOverride;
     try {
       _overrideMarkdownTablePlatform(TargetPlatform.iOS);
-      const header =
-          '| A | B | C | D | E |\n'
-          '| --- | --- | --- | --- | --- |\n';
       final text = ValueNotifier(
-        '$header| apple | B | C | D | E |\n\n$header| banana',
+        '$_wideTableHeader| apple | B | C | D | E |\n\n$_wideTableHeader| banana',
       );
       addTearDown(text.dispose);
       await tester.pumpWidget(_streamingMarkdownHarness(text, width: 320));
@@ -2588,8 +2586,9 @@ $code
     (tester) async {
       addTearDown(MermaidImageCache.clear);
       addTearDown(() => debugMermaidBitmapRenderOverride = null);
+      final render = Completer<MermaidBitmapRenderResult>();
       debugMermaidBitmapRenderOverride = (code, isDark, themeVars) {
-        return Completer<MermaidBitmapRenderResult>().future;
+        return render.future;
       };
 
       await tester.pumpWidget(
@@ -2614,6 +2613,8 @@ A-->B
       expect(find.byType(LinearProgressIndicator), findsNothing);
       expect(find.byType(Image), findsNothing);
       expect(_paragraphsWith('graph TD', contains: true), isEmpty);
+      render.complete(MermaidBitmapRenderResult.failed());
+      await tester.pump();
     },
   );
 
@@ -4134,8 +4135,14 @@ press5
       );
       await tester.pump();
 
-      expect(_paragraphsWith(RegExp(r'</?theater>'), contains: true), isEmpty);
-      expect(_paragraphsWith('返回 List 给 ', contains: true), hasLength(1));
+      expect(
+        _paragraphsWith(RegExp(r'</?theater>'), contains: true),
+        hasLength(2),
+      );
+      expect(
+        _paragraphsWith('返回 List<String> 给 <username>', contains: true),
+        hasLength(1),
+      );
       expect(_paragraphsWith('更多信息', contains: false), hasLength(1));
       expect(_paragraphsWith('隐藏内容', contains: false), isEmpty);
 
@@ -4791,13 +4798,15 @@ press5
       );
     });
 
-    testWidgets('code block fill is composited with surface', (tester) async {
+    testWidgets('default code block retains its original translucent fill', (
+      tester,
+    ) async {
       await tester.pumpWidget(_markdownHarness('```dart\nvoid main() {}\n```'));
       await tester.pump();
 
       final block = find.byKey(const ValueKey('markstream-code-surface'));
       expect(block, findsOneWidget);
-      expect(fillAlpha(tester, block), 1);
+      expect(fillAlpha(tester, block), .8);
     });
 
     testWidgets('inline code fill is translucent in light mode', (

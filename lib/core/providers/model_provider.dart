@@ -9,12 +9,23 @@ import 'settings_provider.dart';
 import '../services/network/provider_http_client.dart';
 import '../services/api_key_manager.dart';
 import '../services/api/provider_request_headers.dart';
+import '../services/api/chat_api_helpers.dart' show throwIfInBandStreamError;
+import '../services/api/stream/sse_framing.dart';
 import '../services/model_override_payload_parser.dart';
 import '../services/custom_request_merger.dart';
 import '../services/api/embedding/embedding_api_service.dart';
 import '../services/api/google_service_account_auth.dart';
 import '../models/model_spec.dart';
+import '../services/media/openrouter_media_catalog.dart';
+import '../services/media/fal_model_discovery.dart';
+import '../services/media/replicate_models.dart';
+import '../services/media/modelscope_models.dart';
+import '../services/media/gemini_media_models.dart';
+import '../services/media/adapters/gemini_images.dart';
+import '../services/media/adapters/veo_video.dart';
+import '../services/model_spec/model_list_metadata_cache.dart';
 import '../services/model_spec/model_spec_resolver.dart';
+import '../services/model_spec/ollama_model_service.dart';
 import '../services/model_catalog/model_catalog_service.dart';
 
 abstract class BaseProvider {
@@ -22,6 +33,12 @@ abstract class BaseProvider {
 }
 
 class _Http {
+  static Iterable<ModelListRow> modelRows(List data) sync* {
+    for (final row in data.whereType<Map>()) {
+      if (row['id'] case final String id) yield (id: id, json: row);
+    }
+  }
+
   static Map<String, String> modelListHeaders(
     ProviderConfig cfg,
     Map<String, String> base,
@@ -36,8 +53,35 @@ class _Http {
 }
 
 class OpenAIProvider extends BaseProvider {
+  OpenAIProvider({OllamaModelService? ollama, ModelSpecResolver? resolver})
+    : _ollama = ollama ?? OllamaModelService.instance,
+      _resolver = resolver ?? ModelSpecResolver.instance;
+
+  final OllamaModelService _ollama;
+  final ModelSpecResolver _resolver;
+
   @override
   Future<List<ModelSpec>> listModels(ProviderConfig cfg) async {
+    if (cfg.isFal) {
+      final client = providerHttpClient(
+        cfg,
+        logMode: HttpLogMode.media,
+        timeout: const Duration(seconds: 15),
+      );
+      try {
+        return await FalModelDiscovery.forProvider(client, cfg).listModels();
+      } finally {
+        client.close();
+      }
+    }
+    final replaceMetadata = await _resolver.startModelListRefresh(cfg);
+    if (ReplicateMediaModel.isHost(Uri.tryParse(cfg.baseUrl)?.host)) {
+      await replaceMetadata(const []);
+      return [
+        for (final model in ReplicateMediaModel.values)
+          _resolver.spec(cfg, model.id),
+      ];
+    }
     final key = ProviderManager._effectiveApiKey(cfg);
     final client = providerHttpClient(cfg);
     try {
@@ -46,22 +90,40 @@ class OpenAIProvider extends BaseProvider {
       );
       final headers = <String, String>{};
       if (key.isNotEmpty) headers['Authorization'] = 'Bearer $key';
-      final res = await client.get(
-        uri,
-        headers: _Http.modelListHeaders(cfg, headers),
-      );
+      final mergedHeaders = _Http.modelListHeaders(cfg, headers);
+      final ollamaIds = await _ollama.fetchModels(cfg, mergedHeaders);
+      if (ollamaIds != null) {
+        await replaceMetadata(const []);
+        return [for (final id in ollamaIds) _resolver.spec(cfg, id)];
+      }
+      final res = await client.get(uri, headers: mergedHeaders);
       if (res.statusCode >= 200 && res.statusCode < 300) {
-        final data = (jsonDecode(res.body)['data'] as List?) ?? [];
+        final data = jsonDecode(res.body)['data'] as List?;
+        if (data == null) return [];
+        final keyed = {
+          for (final row in _Http.modelRows(data)) row.id: row.json,
+        };
+        if (isModelScopeInferenceHost(uri.host)) {
+          for (final id in modelScopeCreationModels) {
+            keyed.putIfAbsent(id, () => {'id': id});
+          }
+        }
+        if (OpenRouterMediaModel.isHost(uri.host)) {
+          await mergeOpenRouterMediaCatalogs(
+            client,
+            Uri.parse(cfg.baseUrl),
+            mergedHeaders,
+            keyed,
+            cached: (mode) => _resolver.cachedOpenRouterMedia(cfg, mode),
+          );
+        }
+        final rows = keyed.entries.map(
+          (entry) => (id: entry.key, json: entry.value),
+        );
+        await replaceMetadata(rows);
         return [
-          for (final e in data)
-            if (e is Map && e['id'] is String)
-              ModelSpecResolver.instance
-                  .resolve(
-                    cfg,
-                    e['id'] as String,
-                    displayName: e['id'] as String,
-                  )
-                  .spec,
+          for (final row in rows)
+            _resolver.spec(cfg, row.id, displayName: row.id),
         ];
       }
       return [];
@@ -75,6 +137,8 @@ class ClaudeProvider extends BaseProvider {
   static const String anthropicVersion = '2023-06-01';
   @override
   Future<List<ModelSpec>> listModels(ProviderConfig cfg) async {
+    final resolver = ModelSpecResolver.instance;
+    final replaceMetadata = await resolver.startModelListRefresh(cfg);
     final key = ProviderManager._effectiveApiKey(cfg);
     final client = providerHttpClient(cfg);
     try {
@@ -89,18 +153,20 @@ class ClaudeProvider extends BaseProvider {
       );
       if (res.statusCode >= 200 && res.statusCode < 300) {
         final obj = jsonDecode(res.body) as Map<String, dynamic>;
-        final data = (obj['data'] as List?) ?? [];
+        final data = obj['data'] as List?;
+        if (data == null) return [];
+        final rows = _Http.modelRows(data);
+        await replaceMetadata(rows);
         return [
-          for (final e in data)
-            if (e is Map && e['id'] is String)
-              ModelSpecResolver.instance
-                  .resolve(
-                    cfg,
-                    e['id'] as String,
-                    displayName:
-                        (e['display_name'] as String?) ?? (e['id'] as String),
-                  )
-                  .spec,
+          for (final row in rows)
+            resolver.spec(
+              cfg,
+              row.id,
+              displayName: switch (row.json['display_name']) {
+                final String name => name,
+                _ => row.id,
+              },
+            ),
         ];
       }
       return [];
@@ -112,12 +178,18 @@ class ClaudeProvider extends BaseProvider {
 
 class GoogleProvider extends BaseProvider {
   String _buildUrl(ProviderConfig cfg) {
+    final host = Uri.tryParse(cfg.baseUrl)?.host ?? '';
+    final directGoogle =
+        host == 'generativelanguage.googleapis.com' ||
+        host == 'aiplatform.googleapis.com' ||
+        host.endsWith('-aiplatform.googleapis.com') ||
+        host.endsWith('.rep.googleapis.com');
     if (cfg.vertexAI == true &&
-        (cfg.location?.isNotEmpty == true) &&
-        (cfg.projectId?.isNotEmpty == true)) {
-      final loc = cfg.location!;
-      final proj = cfg.projectId!;
-      return 'https://aiplatform.googleapis.com/v1/projects/$proj/locations/$loc/publishers/google/models';
+        (directGoogle ||
+            (cfg.projectId ?? '').trim().isNotEmpty ||
+            (cfg.serviceAccountJson ?? '').trim().isNotEmpty)) {
+      final location = (cfg.location ?? '').trim();
+      return "${providerVertexOrigin(cfg, location.isEmpty ? 'us-central1' : location)}/v1beta1/publishers/google/models";
     }
     final base = cfg.baseUrl.endsWith('/')
         ? cfg.baseUrl.substring(0, cfg.baseUrl.length - 1)
@@ -127,6 +199,8 @@ class GoogleProvider extends BaseProvider {
 
   @override
   Future<List<ModelSpec>> listModels(ProviderConfig cfg) async {
+    final resolver = ModelSpecResolver.instance;
+    final replaceMetadata = await resolver.startModelListRefresh(cfg);
     final client = providerHttpClient(cfg);
     try {
       final url = _buildUrl(cfg);
@@ -157,36 +231,76 @@ class GoogleProvider extends BaseProvider {
       }
       final out = <ModelSpec>[];
       try {
-        final res = await client.get(
-          Uri.parse(url),
-          headers: _Http.modelListHeaders(cfg, headers),
-        );
-        if (res.statusCode >= 200 && res.statusCode < 300) {
-          final obj = jsonDecode(res.body) as Map<String, dynamic>;
-          final arr = (obj['models'] as List?) ?? [];
-          for (final e in arr) {
-            if (e is Map) {
-              final name = (e['name'] as String?) ?? '';
-              final id = name.startsWith('models/')
-                  ? name.substring('models/'.length)
-                  : name;
-              final displayName = (e['displayName'] as String?) ?? id;
-              final methods =
-                  (e['supportedGenerationMethods'] as List?)
-                      ?.map((m) => m.toString())
-                      .toSet() ??
-                  {};
-              if (!(methods.contains('generateContent') ||
-                  methods.contains('embedContent'))) {
-                continue;
-              }
-              out.add(
-                ModelSpecResolver.instance
-                    .resolve(cfg, id, displayName: displayName)
-                    .spec,
-              );
-            }
+        final base = Uri.parse(url);
+        final rows = <String, ModelListRow>{};
+        final tokens = <String>{};
+        Uri page = base;
+        var complete = false;
+        while (true) {
+          final Map<String, dynamic> data;
+          try {
+            final res = await client.get(
+              page,
+              headers: _Http.modelListHeaders(cfg, headers),
+            );
+            if (res.statusCode < 200 || res.statusCode >= 300) break;
+            data = jsonDecode(res.body) as Map<String, dynamic>;
+          } on Exception {
+            break;
           }
+          final models = cfg.vertexAI == true
+              ? data['publisherModels'] ?? data['models']
+              : data['models'];
+          if (models is! List) break;
+          for (final row in models.whereType<Map>()) {
+            final name = row['name'];
+            if (name is! String) continue;
+            final id = name.replaceFirst(
+              RegExp(r'^(?:publishers/google/)?models/'),
+              '',
+            );
+            if (id.trim().isNotEmpty) rows[id] = (id: id, json: row);
+          }
+          final next = data['nextPageToken'];
+          if (next == null || next == '') {
+            complete = true;
+            break;
+          }
+          if (next is! String || !tokens.add(next)) break;
+          page = base.replace(
+            queryParameters: {...base.queryParameters, 'pageToken': next},
+          );
+        }
+        if (complete) await replaceMetadata(rows.values);
+        for (final row in rows.values) {
+          if (cfg.vertexAI == true &&
+              (VeoVideoAdapter.retiredOnVertex(row.id) ||
+                  GeminiImagesAdapter.retiredOnVertex(row.id))) {
+            continue;
+          }
+          final methods = row.json['supportedGenerationMethods'];
+          final nativeMedia =
+              isGeminiOmniVideoModel(row.id) ||
+              cfg.vertexAI == true && row.id.startsWith('veo-') ||
+              base.host != 'generativelanguage.googleapis.com' &&
+                  GeminiImagesAdapter.isImagen(row.id) &&
+                  (cfg.vertexAI != true ||
+                      !GeminiImagesAdapter.retiredOnVertex(row.id));
+          if (!nativeMedia &&
+              methods != null &&
+              (methods is! List ||
+                  !(methods.contains('generateContent') ||
+                      methods.contains('embedContent')))) {
+            continue;
+          }
+          final name = row.json['displayName'];
+          out.add(
+            resolver.spec(
+              cfg,
+              row.id,
+              displayName: name is String ? name : row.id,
+            ),
+          );
         }
       } catch (_) {}
 
@@ -200,13 +314,11 @@ class GoogleProvider extends BaseProvider {
         )) {
           if (!out.any((m) => m.id == model.id)) {
             out.add(
-              ModelSpecResolver.instance
-                  .resolve(
-                    cfg,
-                    model.id,
-                    displayName: model.name.isEmpty ? null : model.name,
-                  )
-                  .spec,
+              resolver.spec(
+                cfg,
+                model.id,
+                displayName: model.name.isEmpty ? null : model.name,
+              ),
             );
           }
         }
@@ -296,6 +408,41 @@ class ProviderManager {
     );
   }
 
+  static void _validateResponsesStream(String body) {
+    final parser = SseEventParser();
+    var completed = false;
+    for (final event in [...parser.add(body), ...parser.close()]) {
+      final data = event.data.trim();
+      if (data.isEmpty || data == '[DONE]') continue;
+      throwIfInBandStreamError(data);
+      final dynamic payload;
+      try {
+        payload = jsonDecode(data);
+      } on FormatException {
+        throw HttpException('Invalid Responses stream event');
+      }
+      if (payload is! Map) {
+        throw HttpException('Invalid Responses stream event');
+      }
+      final type = payload['type'] ?? event.event;
+      // Some SSE servers put the type only in the event field.
+      if (payload['type'] == null && type != null) {
+        throwIfInBandStreamError(jsonEncode({...payload, 'type': type}));
+      }
+      if (type == 'response.completed') {
+        final response = payload['response'];
+        if (response is! Map || response['status'] != 'completed') {
+          throw HttpException('Response did not complete successfully');
+        }
+        throwIfInBandStreamError(jsonEncode(response));
+        completed = true;
+      }
+    }
+    if (!completed) {
+      throw HttpException('Stream ended without a completed response');
+    }
+  }
+
   static Future<void> testConnection(
     ProviderConfig cfg,
     String modelId, {
@@ -377,7 +524,9 @@ class ProviderManager {
           );
         }
         // For streaming, verify the response contains SSE data
-        if (useStream) {
+        if (useStream && cfg.useResponseApi == true) {
+          _validateResponsesStream(res.body);
+        } else if (useStream) {
           final contentType = res.headers['content-type'] ?? '';
           if (!contentType.contains('text/event-stream') && res.body.isEmpty) {
             throw HttpException('Stream response expected but not received');

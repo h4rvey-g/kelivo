@@ -8,17 +8,23 @@ import 'package:Kelivo/theme/app_font_weights.dart';
 import 'macos_window_drag_area.dart';
 import '../icons/lucide_adapter.dart' as lucide;
 import '../l10n/app_localizations.dart';
-import '../utils/brand_assets.dart';
+import '../core/models/translation_language.dart';
+import '../features/home/widgets/model_icon.dart';
 import '../core/providers/settings_provider.dart';
 import '../theme/app_semantic_colors.dart';
 import '../core/providers/assistant_provider.dart';
 import '../core/services/api/chat_api_service.dart';
 import '../core/services/api/stream/stream_chunk.dart';
 import '../shared/widgets/snackbar.dart';
+import '../shared/widgets/ios_tactile.dart';
+import '../shared/widgets/ios_text_button.dart';
+import '../features/settings/widgets/custom_theme_widgets.dart';
+import '../features/translate/widgets/translation_languages_editor.dart';
+import '../features/translate/widgets/translation_output.dart';
 import '../features/model/widgets/model_select_sheet.dart'
     show showModelSelector;
 import '../features/settings/widgets/language_select_sheet.dart'
-    show LanguageOption, supportedLanguages;
+    show languageDisplayName;
 
 class DesktopTranslatePage extends StatefulWidget {
   const DesktopTranslatePage({super.key});
@@ -29,9 +35,8 @@ class DesktopTranslatePage extends StatefulWidget {
 
 class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
   final TextEditingController _source = TextEditingController();
-  final TextEditingController _output = TextEditingController();
+  final ValueNotifier<String> _output = ValueNotifier('');
 
-  LanguageOption? _targetLang;
   String? _modelProviderKey;
   String? _modelId;
 
@@ -59,15 +64,6 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
     final settings = context.read<SettingsProvider>();
     final assistant = context.read<AssistantProvider>().currentAssistant;
 
-    final savedLang = _languageForCode(settings.translateTargetLang);
-    final locale = Localizations.localeOf(context).languageCode.toLowerCase();
-    final localeLang = locale.startsWith('zh')
-        ? _languageForCode('zh-CN')
-        : _languageForCode('en');
-    setState(() {
-      _targetLang = savedLang ?? localeLang ?? supportedLanguages.first;
-    });
-
     // Default model: translate model -> assistant's chat model -> global default
     final providerKey =
         settings.translateModelProvider ??
@@ -81,46 +77,6 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
       _modelProviderKey = providerKey;
       _modelId = modelId;
     });
-  }
-
-  LanguageOption? _languageForCode(String? code) {
-    if (code == null || code.isEmpty) return null;
-    try {
-      return supportedLanguages.firstWhere((e) => e.code == code);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<void> _onLanguageChanged(LanguageOption? lang) async {
-    if (lang == null) return;
-    setState(() => _targetLang = lang);
-    await context.read<SettingsProvider>().setTranslateTargetLang(lang.code);
-  }
-
-  String _displayNameFor(AppLocalizations l10n, String code) {
-    switch (code) {
-      case 'zh-CN':
-        return l10n.languageDisplaySimplifiedChinese;
-      case 'en':
-        return l10n.languageDisplayEnglish;
-      case 'zh-TW':
-        return l10n.languageDisplayTraditionalChinese;
-      case 'ja':
-        return l10n.languageDisplayJapanese;
-      case 'ko':
-        return l10n.languageDisplayKorean;
-      case 'fr':
-        return l10n.languageDisplayFrench;
-      case 'de':
-        return l10n.languageDisplayGerman;
-      case 'it':
-        return l10n.languageDisplayItalian;
-      case 'es':
-        return l10n.languageDisplaySpanish;
-      default:
-        return code;
-    }
   }
 
   Future<void> _pickModel() async {
@@ -142,7 +98,7 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
     await settings.setTranslateModel(sel.providerKey, sel.modelId);
   }
 
-  Future<void> _startTranslate() async {
+  Future<void> _startTranslate(LanguageOption target) async {
     final l10n = AppLocalizations.of(context)!;
     final settings = context.read<SettingsProvider>();
 
@@ -162,14 +118,13 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
 
     final cfg = settings.getProviderConfig(providerKey);
 
-    final lang = _targetLang ?? supportedLanguages.first;
     final prompt = settings.translatePrompt
         .replaceAll('{source_text}', text)
-        .replaceAll('{target_lang}', _displayNameFor(l10n, lang.code));
+        .replaceAll('{target_lang}', languageDisplayName(l10n, target.code));
 
     setState(() {
       _translating = true;
-      _output.text = '';
+      _output.value = '';
     });
 
     try {
@@ -189,13 +144,7 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
       _subscription = stream.listen(
         (chunk) {
           if (chunk is! TextDelta) return;
-          // live update; remove leading whitespace on first chunk to avoid top gap
-          final s = chunk.text;
-          if (_output.text.isEmpty) {
-            _output.text = s.replaceFirst(RegExp(r'^\s+'), '');
-          } else {
-            _output.text += s;
-          }
+          _output.value += chunk.text;
         },
         onDone: () {
           if (!mounted) return;
@@ -230,34 +179,80 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
     if (mounted) setState(() => _translating = false);
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final compact = MediaQuery.sizeOf(context).width < 600;
-    final l10n = AppLocalizations.of(context)!;
-
-    final topBar = SizedBox(
-      height: 36,
-      child: Align(
-        alignment: Alignment.centerLeft,
-        child: Padding(
-          padding: const EdgeInsets.only(left: 16, top: 8),
-          child: Text(
-            l10n.desktopNavTranslateTooltip, // 显示“翻译”
-            style: TextStyle(
-              fontSize: 14,
-              fontWeight: AppFontWeights.semibold,
-              color: cs.onSurface,
-              decoration: TextDecoration.none,
+  Future<void> _manageLanguages() async {
+    await showAppDialog<void>(
+      context,
+      maxWidth: 400,
+      child: Builder(
+        builder: (dialogContext) => TranslationLanguagesEditor(
+          compact: true,
+          onSaved: () {
+            if (ModalRoute.of(dialogContext)?.isCurrent == true) {
+              Navigator.of(dialogContext).pop();
+            }
+          },
+          builder: (context, body, onSave) => ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 480),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                AppDialogHeader(
+                  title: AppLocalizations.of(
+                    context,
+                  )!.translationLanguageManagerTitle,
+                  actions: [
+                    IosTextButton(
+                      label: MaterialLocalizations.of(context).saveButtonLabel,
+                      onPressed: onSave,
+                    ),
+                  ],
+                ),
+                Flexible(child: body),
+              ],
             ),
           ),
         ),
       ),
     );
+  }
 
-    final brandAsset = (_modelId != null)
-        ? BrandAssets.assetForName(_modelId!)
-        : null;
+  @override
+  Widget build(BuildContext context) {
+    const paneTextPadding = EdgeInsets.fromLTRB(14, 14, 46, 14);
+    const paneTextStyle = TextStyle(fontSize: 14.5, height: 1.4);
+    final cs = Theme.of(context).colorScheme;
+    final compact = MediaQuery.sizeOf(context).width < 600;
+    final l10n = AppLocalizations.of(context)!;
+    final (languages, selectedCode) = context.select(
+      (SettingsProvider settings) =>
+          (settings.visibleTranslationLanguages, settings.translateTargetLang),
+    );
+    final target = standaloneTranslationLanguage(
+      languages,
+      selectedCode: selectedCode,
+      localeLanguageCode: Localizations.localeOf(context).languageCode,
+    );
+
+    final topBar = SizedBox(
+      height: 36,
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: Padding(
+          padding: const EdgeInsetsDirectional.only(start: 16, top: 8),
+          child: Text(
+            l10n.desktopNavTranslateTooltip,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: AppFontWeights.semibold,
+              color: cs.onSurface,
+            ),
+          ),
+        ),
+      ),
+    );
 
     return Material(
       color: Theme.of(context).scaffoldBackgroundColor,
@@ -296,16 +291,33 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
                                     children: [
                                       Flexible(
                                         child: _LanguageDropdown(
-                                          value: _targetLang,
+                                          value: target,
+                                          languages: languages,
                                           onChanged: _translating
                                               ? null
-                                              : _onLanguageChanged,
+                                              : (language) => context
+                                                    .read<SettingsProvider>()
+                                                    .setTranslateTargetLang(
+                                                      language.code,
+                                                    ),
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
+                                      const SizedBox(width: 4),
+                                      IosIconButton(
+                                        icon: lucide.Lucide.SlidersHorizontal,
+                                        size: 16,
+                                        minSize: 30,
+                                        color: cs.onSurfaceVariant,
+                                        tooltip: l10n
+                                            .translationLanguageManagerTitle,
+                                        enabled: !_translating,
+                                        onTap: _manageLanguages,
+                                      ),
+                                      const SizedBox(width: 4),
                                       _TranslateButton(
                                         translating: _translating,
-                                        onTranslate: _startTranslate,
+                                        onTranslate: () =>
+                                            _startTranslate(target),
                                         onStop: _stopTranslate,
                                       ),
                                     ],
@@ -326,7 +338,7 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
                                         : 320,
                                   ),
                                   child: _ModelPickerButton(
-                                    asset: brandAsset,
+                                    providerKey: _modelProviderKey,
                                     modelId: _modelId,
                                     onTap: _pickModel,
                                     enabled: !_translating,
@@ -350,7 +362,7 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
                                   label: l10n.translatePageClearAll,
                                   onTap: () {
                                     _source.clear();
-                                    _output.clear();
+                                    _output.value = '';
                                   },
                                 ),
                                 child: TextField(
@@ -360,11 +372,15 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
                                   expands: true,
                                   decoration: InputDecoration(
                                     hintText: l10n.translatePageInputHint,
+                                    hintStyle: paneTextStyle.copyWith(
+                                      color: Theme.of(context).hintColor,
+                                    ),
                                     border: InputBorder.none,
                                     isCollapsed: true,
-                                    contentPadding: const EdgeInsets.all(14),
+                                    visualDensity: VisualDensity.standard,
+                                    contentPadding: paneTextPadding,
                                   ),
-                                  style: TextStyle(fontSize: 14.5, height: 1.4),
+                                  style: paneTextStyle,
                                 ),
                               ),
                             ),
@@ -379,7 +395,7 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
                                   label: l10n.translatePageCopyResult,
                                   onTap: () async {
                                     await Clipboard.setData(
-                                      ClipboardData(text: _output.text),
+                                      ClipboardData(text: _output.value),
                                     );
                                     if (!context.mounted) return;
                                     showAppSnackBar(
@@ -390,19 +406,11 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
                                     );
                                   },
                                 ),
-                                child: TextField(
-                                  controller: _output,
-                                  readOnly: true,
-                                  keyboardType: TextInputType.multiline,
-                                  maxLines: null,
-                                  expands: true,
-                                  decoration: InputDecoration(
-                                    hintText: l10n.translatePageOutputHint,
-                                    border: InputBorder.none,
-                                    isCollapsed: true,
-                                    contentPadding: const EdgeInsets.all(14),
-                                  ),
-                                  style: TextStyle(fontSize: 14.5, height: 1.4),
+                                child: TranslationOutput(
+                                  text: _output,
+                                  streaming: _translating,
+                                  padding: paneTextPadding,
+                                  style: paneTextStyle,
                                 ),
                               ),
                             ),
@@ -448,9 +456,14 @@ class _PaneContainer extends StatelessWidget {
 }
 
 class _LanguageDropdown extends StatefulWidget {
-  const _LanguageDropdown({required this.value, required this.onChanged});
-  final LanguageOption? value;
-  final ValueChanged<LanguageOption?>? onChanged;
+  const _LanguageDropdown({
+    required this.value,
+    required this.languages,
+    required this.onChanged,
+  });
+  final LanguageOption value;
+  final List<LanguageOption> languages;
+  final ValueChanged<LanguageOption>? onChanged;
 
   @override
   State<_LanguageDropdown> createState() => _LanguageDropdownState();
@@ -509,7 +522,8 @@ class _LanguageDropdownState extends State<_LanguageDropdown> {
                   widget.onChanged?.call(opt);
                   _close();
                 },
-                selected: widget.value ?? supportedLanguages.first,
+                selected: widget.value,
+                languages: widget.languages,
               ),
             ),
           ],
@@ -529,8 +543,8 @@ class _LanguageDropdownState extends State<_LanguageDropdown> {
     final hoverBorder = cs.primary; // hover/focus border
     final borderColor = _open || _hover ? hoverBorder : baseBorder;
 
-    final selected = widget.value ?? supportedLanguages.first;
-    final label = _displayNameFor(l10n, selected.code);
+    final selected = widget.value;
+    final label = languageDisplayName(l10n, selected.code);
 
     return CompositedTransformTarget(
       link: _link,
@@ -609,31 +623,6 @@ class _LanguageDropdownState extends State<_LanguageDropdown> {
       ),
     );
   }
-
-  String _displayNameFor(AppLocalizations l10n, String code) {
-    switch (code) {
-      case 'zh-CN':
-        return l10n.languageDisplaySimplifiedChinese;
-      case 'en':
-        return l10n.languageDisplayEnglish;
-      case 'zh-TW':
-        return l10n.languageDisplayTraditionalChinese;
-      case 'ja':
-        return l10n.languageDisplayJapanese;
-      case 'ko':
-        return l10n.languageDisplayKorean;
-      case 'fr':
-        return l10n.languageDisplayFrench;
-      case 'de':
-        return l10n.languageDisplayGerman;
-      case 'it':
-        return l10n.languageDisplayItalian;
-      case 'es':
-        return l10n.languageDisplaySpanish;
-      default:
-        return code;
-    }
-  }
 }
 
 class _LangDropdownOverlay extends StatefulWidget {
@@ -643,6 +632,7 @@ class _LangDropdownOverlay extends StatefulWidget {
     required this.onClose,
     required this.onSelected,
     required this.selected,
+    required this.languages,
   });
 
   final double width;
@@ -650,6 +640,7 @@ class _LangDropdownOverlay extends StatefulWidget {
   final VoidCallback onClose;
   final ValueChanged<LanguageOption> onSelected;
   final LanguageOption selected;
+  final List<LanguageOption> languages;
 
   @override
   State<_LangDropdownOverlay> createState() => _LangDropdownOverlayState();
@@ -688,10 +679,6 @@ class _LangDropdownOverlayState extends State<_LangDropdownOverlay>
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     final borderColor = cs.outlineVariant.withValues(alpha: 0.12);
-    // divider removed
-
-    final filtered = supportedLanguages;
-
     return FadeTransition(
       opacity: _opacity,
       child: SlideTransition(
@@ -728,9 +715,9 @@ class _LangDropdownOverlayState extends State<_LangDropdownOverlay>
                     child: ListView.builder(
                       padding: const EdgeInsets.fromLTRB(6, 6, 6, 6),
                       shrinkWrap: true,
-                      itemCount: filtered.length,
+                      itemCount: widget.languages.length,
                       itemBuilder: (context, index) {
-                        final item = filtered[index];
+                        final item = widget.languages[index];
                         final selected = item.code == widget.selected.code;
                         return _LangOptionTile(
                           option: item,
@@ -812,7 +799,7 @@ class _LangOptionTileState extends State<_LangOptionTile> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    _localizedLabel(
+                    languageDisplayName(
                       AppLocalizations.of(context)!,
                       widget.option.code,
                     ),
@@ -838,31 +825,6 @@ class _LangOptionTileState extends State<_LangOptionTile> {
         ),
       ),
     );
-  }
-
-  String _localizedLabel(AppLocalizations l10n, String code) {
-    switch (code) {
-      case 'zh-CN':
-        return l10n.languageDisplaySimplifiedChinese;
-      case 'en':
-        return l10n.languageDisplayEnglish;
-      case 'zh-TW':
-        return l10n.languageDisplayTraditionalChinese;
-      case 'ja':
-        return l10n.languageDisplayJapanese;
-      case 'ko':
-        return l10n.languageDisplayKorean;
-      case 'fr':
-        return l10n.languageDisplayFrench;
-      case 'de':
-        return l10n.languageDisplayGerman;
-      case 'it':
-        return l10n.languageDisplayItalian;
-      case 'es':
-        return l10n.languageDisplaySpanish;
-      default:
-        return code;
-    }
   }
 }
 
@@ -958,12 +920,12 @@ class _TranslateButtonState extends State<_TranslateButton> {
 
 class _ModelPickerButton extends StatelessWidget {
   const _ModelPickerButton({
-    required this.asset,
+    required this.providerKey,
     required this.modelId,
     required this.onTap,
     required this.enabled,
   });
-  final String? asset;
+  final String? providerKey;
   final String? modelId;
   final VoidCallback onTap;
   final bool enabled;
@@ -988,27 +950,16 @@ class _ModelPickerButton extends StatelessWidget {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (asset != null)
-                () {
-                  if (asset!.toLowerCase().endsWith('.svg')) {
-                    return SvgPicture.asset(
-                      asset!,
-                      width: 18,
-                      height: 18,
-                      colorFilter:
-                          isDark && BrandAssets.assetNeedsDarkInvert(asset!)
-                          ? ColorFilter.mode(cs.onSurface, BlendMode.srcIn)
-                          : null,
-                    );
-                  }
-                  return Image.asset(asset!, width: 18, height: 18);
-                }()
-              else
-                Icon(
-                  lucide.Lucide.Bot,
+              if (providerKey != null && modelId != null)
+                CurrentModelIcon(
+                  providerKey: providerKey,
+                  modelId: modelId,
                   size: 18,
-                  color: cs.onSurface.withValues(alpha: 0.9),
-                ),
+                  iconScale: 1,
+                  withBackground: false,
+                )
+              else
+                Icon(lucide.Lucide.Bot, size: 18, color: cs.onSurface),
               if (modelId != null) ...[
                 const SizedBox(width: 8),
                 Flexible(

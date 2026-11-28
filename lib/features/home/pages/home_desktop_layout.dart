@@ -15,6 +15,7 @@ import 'dart:ui' as ui;
 import '../../../desktop/macos_window_drag_area.dart';
 import '../../../l10n/app_localizations.dart';
 import '../widgets/side_drawer.dart';
+import '../widgets/conversation_title_builder.dart';
 import '../../../icons/lucide_adapter.dart';
 import '../../../core/models/assistant.dart';
 import '../../../core/providers/user_provider.dart';
@@ -23,7 +24,7 @@ import '../../../core/providers/assistant_provider.dart';
 import '../../../core/services/chat/chat_service.dart';
 import '../../../shared/animations/widgets.dart';
 import '../../../shared/widgets/ios_tactile.dart';
-import '../../../utils/brand_assets.dart';
+import '../widgets/model_icon.dart';
 import '../../../utils/sandbox_path_resolver.dart';
 import '../../../desktop/hotkeys/chat_action_bus.dart';
 import '../../../desktop/hotkeys/sidebar_tab_bus.dart';
@@ -41,9 +42,11 @@ class HomeDesktopScaffold extends StatelessWidget {
     required this.scaffoldKey,
     required this.assistantPickerCloseTick,
     required this.loadingConversationIds,
-    required this.title,
+    required this.conversationId,
     required this.providerName,
     required this.modelDisplay,
+    this.modelProviderKey,
+    this.modelId,
     // Sidebar state
     required this.tabletSidebarOpen,
     this.compact = false,
@@ -67,15 +70,19 @@ class HomeDesktopScaffold extends StatelessWidget {
     required this.onSidebarWidthChangeEnd,
     required this.buildAssistantBackground,
     this.appBarOverride,
+    this.onOpenCreation,
     required this.body,
   });
 
   final GlobalKey<ScaffoldState> scaffoldKey;
+  final VoidCallback? onOpenCreation;
   final ValueNotifier<int> assistantPickerCloseTick;
   final Set<String> loadingConversationIds;
-  final String title;
+  final String? conversationId;
   final String? providerName;
   final String? modelDisplay;
+  final String? modelProviderKey;
+  final String? modelId;
 
   // Sidebar state
   final bool tabletSidebarOpen;
@@ -194,10 +201,13 @@ class HomeDesktopScaffold extends StatelessWidget {
                   excluding: !tabletSidebarOpen,
                   child: IgnorePointer(
                     ignoring: !tabletSidebarOpen,
-                    child: _buildLeftSidebar(
-                      context,
-                      topicsOnRight,
-                      sidebarWidth,
+                    child: TickerMode(
+                      enabled: tabletSidebarOpen,
+                      child: _buildLeftSidebar(
+                        context,
+                        topicsOnRight,
+                        sidebarWidth,
+                      ),
                     ),
                   ),
                 ),
@@ -246,6 +256,7 @@ class HomeDesktopScaffold extends StatelessWidget {
       embeddedWidth: width,
       userName: context.watch<UserProvider>().name,
       assistantName: _getAssistantName(context),
+      onOpenCreation: onOpenCreation,
       closePickerTicker: assistantPickerCloseTick,
       loadingConversationIds: loadingConversationIds,
       useDesktopTabs: _isDesktop && !topicsOnRight,
@@ -331,12 +342,16 @@ class HomeDesktopScaffold extends StatelessWidget {
         onTap: onToggleSidebar,
       ),
       titleSpacing: 2,
-      title: _buildTitle(context, cs),
+      title: ConversationTitleBuilder(
+        conversationId: conversationId,
+        isTemporary: temporaryConversationEnabled,
+        builder: (context, title) => _buildTitle(context, cs, title),
+      ),
       actions: _buildActions(context, topicsOnRight),
     );
   }
 
-  Widget _buildTitle(BuildContext context, ColorScheme cs) {
+  Widget _buildTitle(BuildContext context, ColorScheme cs, String title) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final useNewAssistantAvatarUx = context
         .watch<SettingsProvider>()
@@ -344,12 +359,6 @@ class HomeDesktopScaffold extends StatelessWidget {
     final currentAssistant = context
         .watch<AssistantProvider>()
         .currentAssistant;
-    final String? brandAsset =
-        (modelDisplay != null
-            ? BrandAssets.assetForName(modelDisplay!)
-            : null) ??
-        (providerName != null ? BrandAssets.assetForName(providerName!) : null);
-
     Widget? capsule;
     String? capsuleLabel;
 
@@ -367,30 +376,14 @@ class HomeDesktopScaffold extends StatelessWidget {
           opacity: anim,
           child: ScaleTransition(scale: anim, child: child),
         ),
-        child: (brandAsset != null)
-            ? (brandAsset.endsWith('.svg')
-                  ? SvgPicture.asset(
-                      brandAsset,
-                      width: 16,
-                      height: 16,
-                      key: ValueKey('brand:$brandAsset'),
-                      colorFilter:
-                          isDark && BrandAssets.assetNeedsDarkInvert(brandAsset)
-                          ? ColorFilter.mode(cs.onSurface, BlendMode.srcIn)
-                          : null,
-                    )
-                  : Image.asset(
-                      brandAsset,
-                      width: 16,
-                      height: 16,
-                      key: ValueKey('brand:$brandAsset'),
-                    ))
-            : Icon(
-                Lucide.Boxes,
-                size: 16,
-                color: cs.onSurface.withValues(alpha: 0.7),
-                key: const ValueKey('brand:default'),
-              ),
+        child: CurrentModelIcon(
+          key: ValueKey('$modelProviderKey::$modelId'),
+          providerKey: modelProviderKey,
+          modelId: modelId,
+          size: 16,
+          iconScale: 1,
+          withBackground: false,
+        ),
       );
 
       capsule = IosCardPress(

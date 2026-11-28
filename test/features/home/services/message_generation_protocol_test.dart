@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:Kelivo/core/models/chat_message.dart';
+import 'package:Kelivo/core/models/compression_config.dart';
 import 'package:Kelivo/core/models/conversation.dart';
 import 'package:Kelivo/core/models/message_part.dart';
 import 'package:Kelivo/core/models/provider_oauth.dart';
@@ -33,6 +34,9 @@ class _Settings extends Fake implements SettingsProvider {
   final ProviderConfig config;
 
   @override
+  CompressionConfig get compressionDefaults => const CompressionConfig();
+
+  @override
   ProviderConfig getProviderConfig(String key, {String? defaultName}) => config;
 }
 
@@ -56,6 +60,7 @@ class _Builder extends MessageBuilderService {
     required List<ChatMessage> messages,
     required Map<String, int> versionSelections,
     required Conversation? currentConversation,
+    Set<String> imageFilteredRevisions = const {},
     bool includeToolMessages = false,
     bool preserveToolTurns = false,
     ResponsesReplayScope? responsesScope,
@@ -66,6 +71,7 @@ class _Builder extends MessageBuilderService {
       messages: messages,
       versionSelections: versionSelections,
       currentConversation: currentConversation,
+      imageFilteredRevisions: imageFilteredRevisions,
       includeToolMessages: includeToolMessages,
       preserveToolTurns: preserveToolTurns,
       responsesScope: responsesScope,

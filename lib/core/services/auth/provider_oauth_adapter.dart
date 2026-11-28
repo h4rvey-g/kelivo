@@ -8,6 +8,9 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/provider_oauth.dart';
 import '../logging/log_redactor.dart';
+import '../model_spec/model_list_metadata_cache.dart';
+import '../network/provider_http_exception.dart';
+import 'codex_client_version.dart';
 import 'oauth_callback.dart';
 import 'oauth_cancellation.dart';
 import 'oauth_failure.dart';
@@ -15,10 +18,6 @@ import 'oauth_pkce.dart';
 import 'claude_oauth_request.dart';
 
 part 'claude_oauth_adapter.dart';
-
-// OMP 37bb80e3: the backend hides GPT-6.1 Sol from older client versions,
-// independently of the model's advertised minimal_client_version.
-const codexClientVersion = '0.159.0';
 
 class OAuthLoginPrompt {
   const OAuthLoginPrompt({
@@ -36,17 +35,26 @@ class OAuthLoginPrompt {
 typedef OAuthPromptHandler = Future<void> Function(OAuthLoginPrompt prompt);
 
 class OAuthWireResponse {
-  const OAuthWireResponse(this.status, this.data, {this.headers = const {}});
+  const OAuthWireResponse(
+    this.status,
+    this.data, {
+    this.headers = const {},
+    this.errorText,
+  });
   final int status;
   final Map<String, dynamic> data;
   final Map<String, String> headers;
+
+  /// A non-object error body, for adapters that recognize a provider refusal.
+  final String? errorText;
   bool get ok => status >= 200 && status < 300;
 }
 
 /// Form encoding, bounded requests and redirect handling shared by adapters.
 class OAuthWire {
-  OAuthWire(this.client);
+  OAuthWire(this.client, {this.onUnauthorized});
   final http.Client client;
+  final void Function()? onUnauthorized;
 
   Future<OAuthWireResponse> request(
     String url, {
@@ -68,27 +76,39 @@ class OAuthWire {
       request.body = jsonEncode(json);
     }
     try {
-      final response = await (() async => http.Response.fromStream(
-        await client.send(request),
-      ))().timeout(timeout);
+      final response = await (() async {
+        final streamed = await client.send(request);
+        if (streamed.statusCode == 401) onUnauthorized?.call();
+        return http.Response.fromStream(streamed);
+      })().timeout(timeout);
+      final ok = response.statusCode >= 200 && response.statusCode < 300;
       Map<String, dynamic> data = const {};
+      String? errorText;
+      String? body;
       try {
-        final decoded = jsonDecode(response.body);
+        body = response.body;
+        final decoded = jsonDecode(body);
         if (decoded is Map) data = decoded.cast<String, dynamic>();
+        if (!ok && decoded is String) errorText = decoded;
       } catch (_) {
-        if (response.statusCode >= 200 && response.statusCode < 300) {
+        if (ok) {
           throw ProviderOAuthException(
             ProviderOAuthFailure.invalidResponse,
             statusCode: response.statusCode,
           );
         }
+        errorText = body;
       }
       return OAuthWireResponse(
         response.statusCode,
         data,
         headers: response.headers,
+        errorText: errorText,
       );
     } catch (error) {
+      if (error is ProviderHttpException && error.statusCode == 401) {
+        onUnauthorized?.call();
+      }
       throw oauthFailure(error);
     }
   }
@@ -108,6 +128,8 @@ ProviderOAuthException _requestFailure(
   OAuthWireResponse response,
   ProviderOAuthCredentials? credentials, {
   List<String> secrets = const [],
+  bool? loginRequired,
+  String? textMessage,
 }) {
   final data = response.data;
   final error = oauthMap(data['error']);
@@ -117,6 +139,7 @@ ProviderOAuthException _requestFailure(
       oauthString(error['type']) ??
       oauthString(data['error']);
   final messages = <String>{
+    if (oauthString(textMessage) case final value?) value,
     if (oauthString(data['message']) case final value?) value,
     if (oauthString(error['message']) case final value?) value,
     if (oauthString(error['error_description']) case final value?) value,
@@ -171,7 +194,7 @@ ProviderOAuthException _requestFailure(
   }
 
   return ProviderOAuthException(
-    response.status == 401
+    (loginRequired ?? response.status == 401)
         ? ProviderOAuthFailure.loginRequired
         : quotaExceeded
         ? ProviderOAuthFailure.quotaExceeded
@@ -186,13 +209,17 @@ abstract class ProviderOAuthAdapter {
   OAuthProvider get provider;
   Duration get tokenRequestTimeout => const Duration(seconds: 30);
 
-  static ProviderOAuthAdapter forProvider(OAuthProvider provider) =>
-      switch (provider) {
-        OAuthProvider.chatgpt => ChatGptOAuthAdapter(),
-        OAuthProvider.grok => GrokOAuthAdapter(),
-        OAuthProvider.kimi => KimiOAuthAdapter(),
-        OAuthProvider.claude => ClaudeOAuthAdapter(),
-      };
+  static ProviderOAuthAdapter forProvider(
+    OAuthProvider provider, {
+    String? codexVersion,
+  }) => switch (provider) {
+    OAuthProvider.chatgpt => ChatGptOAuthAdapter(
+      clientVersion: codexVersion ?? defaultCodexClientVersion,
+    ),
+    OAuthProvider.grok => GrokOAuthAdapter(),
+    OAuthProvider.kimi => KimiOAuthAdapter(),
+    OAuthProvider.claude => ClaudeOAuthAdapter(),
+  };
 
   Map<String, String> headers(ProviderOAuthCredentials credentials) => {
     'Authorization': 'Bearer ${credentials.accessToken}',
@@ -423,6 +450,10 @@ abstract class ProviderOAuthAdapter {
 }
 
 class ChatGptOAuthAdapter extends ProviderOAuthAdapter {
+  ChatGptOAuthAdapter({this.clientVersion = defaultCodexClientVersion});
+
+  final String clientVersion;
+
   @override
   OAuthProvider get provider => OAuthProvider.chatgpt;
 
@@ -435,9 +466,8 @@ class ChatGptOAuthAdapter extends ProviderOAuthAdapter {
     if (credentials.accountId case final accountId?)
       'chatgpt-account-id': accountId,
     'originator': 'kelivo',
-    'version': codexClientVersion,
+    'version': clientVersion,
     'User-Agent': 'Kelivo',
-    'OpenAI-Beta': 'responses=experimental',
   };
 
   @override
@@ -616,7 +646,7 @@ class ChatGptOAuthAdapter extends ProviderOAuthAdapter {
   ) async {
     final data = await get(
       wire,
-      '${provider.baseUrl}/models?client_version=$codexClientVersion',
+      '${provider.baseUrl}/models?client_version=$clientVersion',
       credentials,
     );
     final entries = data['models'] ?? data['data'];
@@ -780,10 +810,10 @@ class GrokOAuthAdapter extends ProviderOAuthAdapter {
             row['reasoning_efforts'] ??
             meta['reasoningEfforts'];
         final contextWindow =
-            row['contextWindow'] ??
-            row['context_window'] ??
-            meta['contextWindow'] ??
-            meta['totalContextTokens'];
+            parseModelListTokenLimit(row['context_window']) ??
+            parseModelListTokenLimit(row['contextWindow']) ??
+            parseModelListTokenLimit(meta['contextWindow']) ??
+            parseModelListTokenLimit(meta['totalContextTokens']);
         final levels = <String>[
           if (efforts is List)
             for (final effort in efforts)
@@ -791,19 +821,51 @@ class GrokOAuthAdapter extends ProviderOAuthAdapter {
                   case final value?)
                 value,
         ];
-        // Prefer Grok Build metadata for models present in both catalogs.
-        models.putIfAbsent(
-          id,
-          () => {
-            ...row.cast<String, dynamic>(),
-            'id': id,
-            if (contextWindow != null) 'context_window': contextWindow,
-            if (levels.isNotEmpty) 'supported_reasoning_levels': levels,
-          },
-        );
+        final model = <String, dynamic>{
+          ...row.cast<String, dynamic>(),
+          'id': id,
+          if (contextWindow != null) 'context_window': contextWindow,
+          if (levels.isNotEmpty) 'supported_reasoning_levels': levels,
+        };
+        final preferred = models[id];
+        if (preferred == null) {
+          models[id] = model;
+        } else {
+          _fillMissingNumbers(preferred, model);
+        }
       }
     }
+    final composer = models[grokComposerFastModelId];
+    if (composer != null &&
+        oauthString(composer['display_name']) == null &&
+        oauthString(composer['name']) == null) {
+      composer['display_name'] = 'Grok Composer 2.5 Fast';
+    }
     return models.values.toList();
+  }
+
+  // Build owns the model row. The API list can fill gaps in its numeric data.
+  static void _fillMissingNumbers(
+    Map<String, dynamic> preferred,
+    Map<String, dynamic> candidate,
+  ) {
+    final fallback = parseModelListMetadata(candidate);
+    if (fallback == null) return;
+    final current = parseModelListMetadata(preferred);
+    if (current?.contextWindow == null && fallback.contextWindow != null) {
+      preferred['context_window'] = fallback.contextWindow;
+    }
+    if (current?.maxOutput == null && fallback.maxOutput != null) {
+      preferred['max_output'] = fallback.maxOutput;
+    }
+    final price = fallback.pricing;
+    if (price != null) {
+      preferred['cost'] = {
+        if (preferred['cost'] case final Map cost) ...cost,
+        'input': current?.pricing?.input ?? price.input,
+        'output': current?.pricing?.output ?? price.output,
+      };
+    }
   }
 
   @override

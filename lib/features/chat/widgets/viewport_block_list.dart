@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 
 import '../../../shared/widgets/export_capture_scope.dart';
+import '../../../shared/widgets/scroll_layout_anchor.dart';
 
 /// Virtualizes blocks inside a message using the *outer* scroll position.
 /// There is no nested Scrollable or shrink-wrapping viewport. Only the visible
@@ -20,6 +21,8 @@ class ViewportBlockList extends StatefulWidget {
     this.keepAlive,
     this.spacing = 0,
     this.threshold = 24,
+    this.storageId,
+    this.revealIndex,
   });
 
   final int itemCount;
@@ -31,6 +34,29 @@ class ViewportBlockList extends StatefulWidget {
   final double spacing;
   final int threshold;
 
+  /// Identifies the measured extents kept in the enclosing [PageStorage].
+  /// Without it extents live only as long as this widget's state.
+  final Object? storageId;
+
+  /// Keep a navigation target mounted while its exact text geometry is read.
+  final int? revealIndex;
+
+  /// Each virtualized ancestor applies measured heights in a post-frame
+  /// callback, so an async resize can propagate outward one frame at a time.
+  static int layoutFramesForChildResize(BuildContext context) {
+    var layoutFrames = 1;
+    context.visitAncestorElements((element) {
+      if (element
+          case StatefulElement(state: final _ViewportBlockListState state)
+          when state.widget.itemCount > state.widget.threshold &&
+              state._width != null) {
+        layoutFrames++;
+      }
+      return true;
+    });
+    return layoutFrames;
+  }
+
   @override
   State<ViewportBlockList> createState() => _ViewportBlockListState();
 }
@@ -40,7 +66,10 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
   final _extents = _ExtentIndex();
   final _measurements = <int, double>{};
   final _mountedIndices = <int>{};
+  Map<Object, double>? _storedExtents;
+  PageStorageBucket? _storage;
   ScrollPosition? _position;
+  Listenable? _openingLayoutOffsets;
   double? _width;
   double? _textScale;
   ({Object key, double offset})? _pendingAnchor;
@@ -71,12 +100,75 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
       _textScale = scale;
       _width = null;
     }
+    _syncStorage();
     _scheduleRefresh();
+  }
+
+  void _syncStorage({ViewportBlockList? previousWidget}) {
+    final storage = PageStorage.maybeOf(context);
+    if (identical(storage, _storage)) {
+      if (previousWidget == null ||
+          previousWidget.storageId == widget.storageId) {
+        return;
+      }
+      _preserveReadingAnchor(previousWidget);
+    }
+    _storage = storage;
+    _storedExtents = _readStoredExtents();
+    _extents.clear();
+    _measurements.clear();
+  }
+
+  /// Extents outlive this state in the enclosing [PageStorage], so a rebuilt
+  /// list starts from real heights instead of falling back to estimates.
+  Map<Object, double>? _readStoredExtents() {
+    final storageId = widget.storageId;
+    final storage = _storage;
+    if (storageId == null || storage == null) return null;
+    final stored = storage.readState(context, identifier: storageId);
+    if (stored is Map<Object, double>) return stored;
+    final created = <Object, double>{};
+    storage.writeState(context, created, identifier: storageId);
+    return created;
+  }
+
+  /// Heights are only valid for the width and text scale they were measured
+  /// at, so both are part of the key.
+  double? _storedExtent(int index, double width) {
+    final stored = _storedExtents;
+    final scale = _textScale;
+    if (stored == null || scale == null) return null;
+    return stored[(widget.itemKey(index), width, scale)];
+  }
+
+  void _storeExtent(int index, double extent) {
+    final stored = _storedExtents;
+    final width = _width;
+    final scale = _textScale;
+    if (stored == null || width == null || scale == null) return;
+    stored[(widget.itemKey(index), width, scale)] = extent;
+  }
+
+  void _pruneStoredExtents({Set<Object>? itemKeys}) {
+    final width = _width;
+    final scale = _textScale;
+    _storedExtents?.removeWhere((key, _) {
+      if (key is! (Object, double, double)) return true;
+      // A newly mounted folded list has no layout width yet. Keep its cached
+      // dimensions until LayoutBuilder can check the actual constraints.
+      return (width != null && key.$2 != width) ||
+          (scale != null && key.$3 != scale) ||
+          (itemKeys != null && !itemKeys.contains(key.$1));
+    });
   }
 
   @override
   void didUpdateWidget(ViewportBlockList oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // PageStorage is not inherited: replacing its bucket does not trigger
+    // didChangeDependencies. Switch caches before pruning or measuring a new
+    // message version, even when it keeps the same storageId.
+    _syncStorage(previousWidget: oldWidget);
     if (oldWidget.structureToken != widget.structureToken) {
       _preserveReadingAnchor(oldWidget);
       // A changed shape may insert/reorder blocks. Transfer only measured
@@ -91,13 +183,20 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
       };
       _extents.clear();
       _mountedIndices.clear();
+      final width = _width;
       for (var i = 0; i < widget.itemCount; i++) {
         if (retainedKeys.contains(widget.itemKey(i))) _mountedIndices.add(i);
         _extents.add(
           previous[widget.itemKey(i)] ??
-              widget.estimateExtent(i, _width ?? 400) + widget.spacing,
+              (width == null ? null : _storedExtent(i, width)) ??
+              widget.estimateExtent(i, width ?? 400) + widget.spacing,
         );
       }
+      _pruneStoredExtents(
+        itemKeys: {
+          for (var i = 0; i < widget.itemCount; i++) widget.itemKey(i),
+        },
+      );
       _measurements.clear();
     }
     _scheduleRefresh();
@@ -107,6 +206,7 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
   void dispose() {
     _pendingAnchor = null;
     _position?.removeListener(_onScroll);
+    _openingLayoutOffsets?.removeListener(_scheduleRefresh);
     super.dispose();
   }
 
@@ -185,6 +285,11 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
       final position = _position;
       final geometry = _viewportGeometry();
       if (position == null || geometry == null) return;
+      final bottomAnchor = switch (position) {
+        ScrollLayoutAnchor anchor when anchor.isSettlingAtBottom => anchor,
+        _ => null,
+      };
+      if (bottomAnchor != null) _pendingAnchor = null;
       var start = geometry.start;
       int? pendingIndex;
       final pending = _pendingAnchor;
@@ -198,12 +303,16 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
         if (pendingIndex == null) _pendingAnchor = null;
       }
       final readingInside =
-          !_anchoredByDescendant && start >= 0 && start < geometry.height;
+          bottomAnchor == null &&
+          !_anchoredByDescendant &&
+          start >= 0 &&
+          start < geometry.height;
       final anchor = _extents.indexAt(math.max(0, start));
       final anchorBefore = _extents.prefix(anchor);
       var sizeChanged = false;
       for (final entry in _measurements.entries) {
         if (entry.key >= _extents.length) continue;
+        _storeExtent(entry.key, entry.value);
         if ((_extents.value(entry.key) - entry.value).abs() < .5) continue;
         _extents.set(entry.key, entry.value);
         sizeChanged = true;
@@ -236,6 +345,7 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
         _pendingAnchor = null;
       }
       if (rangeChanged || sizeChanged || positionChanged) {
+        bottomAnchor?.didScheduleDeferredLayout();
         setState(() {
           _first = first;
           _last = last;
@@ -247,9 +357,20 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.itemCount <= widget.threshold ||
-        _position == null ||
-        ExportCaptureScope.of(context)) {
+    final position = _position;
+    final virtualized =
+        widget.itemCount > widget.threshold &&
+        position != null &&
+        !ExportCaptureScope.of(context);
+    final openingLayoutOffsets = virtualized && position is ScrollLayoutAnchor
+        ? position.openingLayoutOffsets
+        : null;
+    if (!identical(_openingLayoutOffsets, openingLayoutOffsets)) {
+      _openingLayoutOffsets?.removeListener(_scheduleRefresh);
+      _openingLayoutOffsets = openingLayoutOffsets
+        ?..addListener(_scheduleRefresh);
+    }
+    if (!virtualized) {
       _pendingAnchor = null;
       return Column(
         mainAxisSize: MainAxisSize.min,
@@ -270,6 +391,7 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
         if (_width != constraints.maxWidth) {
           _preserveReadingAnchor(widget);
           _width = constraints.maxWidth;
+          _pruneStoredExtents();
           _extents.clear();
           _measurements.clear();
         }
@@ -279,13 +401,17 @@ class _ViewportBlockListState extends State<ViewportBlockList> {
         while (_extents.length < widget.itemCount) {
           final i = _extents.length;
           _extents.add(
-            widget.estimateExtent(i, constraints.maxWidth) + widget.spacing,
+            _storedExtent(i, constraints.maxWidth) ??
+                widget.estimateExtent(i, constraints.maxWidth) + widget.spacing,
           );
         }
         if (_last == 0) {
           _last = math.min(widget.itemCount, 24);
         }
         final indices = <int>{
+          if (widget.revealIndex case final index?
+              when index >= 0 && index < widget.itemCount)
+            index,
           for (final index in _mountedIndices)
             if (index < widget.itemCount &&
                 (widget.keepAlive?.call(index) ?? false))

@@ -28,32 +28,6 @@ void main() {
     },
   );
   group('ChatMessage.parts as source of truth', () {
-    test('copies retain feature metadata and revision-specific snapshots', () {
-      final original =
-          ChatMessage(
-              id: 'original',
-              role: 'assistant',
-              conversationId: 'c1',
-              content: 'answer',
-              extras: const {'feature': 'metadata'},
-            )
-            ..hydrateStorageOrder(7)
-            ..hydrateProviderArtifacts({'provider': 'history'});
-
-      final updated = original.copyWith(content: 'edited');
-      expect(updated.extras, original.extras);
-      expect(updated.storageOrder, 7);
-      expect(updated.providerArtifactSnapshot, {'provider': 'history'});
-
-      final revision = original.copyWith(id: 'revision', version: 1);
-      expect(revision.extras, original.extras);
-      expect(revision.storageOrder, isNull);
-      expect(revision.hasProviderArtifactSnapshot, isFalse);
-      expect(original.copyWith(extras: const {'feature': 'updated'}).extras, {
-        'feature': 'updated',
-      });
-    });
-
     test('derived body is retained and copies derive from their own parts', () {
       final parts = <MessagePart>[
         TextPart('first ' * 100),

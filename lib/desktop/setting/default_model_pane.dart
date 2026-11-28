@@ -1,16 +1,17 @@
+import '../../core/models/media_creation.dart';
+import '../../features/model/widgets/creation_default_models.dart';
+import '../../features/chat/widgets/compression_template_library.dart';
+import '../../features/home/widgets/model_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../icons/lucide_adapter.dart' as lucide;
 import '../../l10n/app_localizations.dart';
 import '../../core/providers/settings_provider.dart';
-import '../../core/models/image_generation_context.dart';
 import '../../shared/widgets/snackbar.dart';
 import '../../shared/widgets/ios_switch.dart';
 import '../../features/model/widgets/model_select_sheet.dart';
 import '../../features/model/utils/ocr_model_capability.dart';
-import '../../utils/brand_assets.dart';
 import '../widgets/desktop_select_dropdown.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import '../../theme/app_font_weights.dart';
 import 'package:Kelivo/theme/app_semantic_colors.dart';
 
@@ -168,36 +169,6 @@ class DesktopDefaultModelPane extends StatelessWidget {
 
                   const SizedBox(height: 16),
                   _ModelCard(
-                    icon: lucide.Lucide.Image,
-                    title: l10n.defaultModelPageImageContextModelTitle,
-                    subtitle: l10n.defaultModelPageImageContextModelSubtitle,
-                    modelProvider: settings.imageContextModelProvider,
-                    modelId: settings.imageContextModelId,
-                    fallbackProvider: settings.currentModelProvider,
-                    fallbackModelId: settings.currentModelId,
-                    onReset: settings.resetImageContextModel,
-                    onPick: () async {
-                      final settingsProvider = context.read<SettingsProvider>();
-                      final sel = await pickConfiguredModel(
-                        settings.imageContextModelProvider,
-                        settings.imageContextModelId,
-                      );
-                      if (sel != null) {
-                        await settingsProvider.setImageContextModel(
-                          sel.providerKey,
-                          sel.modelId,
-                        );
-                      }
-                    },
-                  ),
-                  const SizedBox(height: 16),
-                  _ImageContextModeCard(
-                    value: settings.imageContextInheritanceMode,
-                    onChanged: settings.setImageContextInheritanceMode,
-                  ),
-
-                  const SizedBox(height: 16),
-                  _ModelCard(
                     icon: lucide.Lucide.MessagesSquare,
                     title: l10n.defaultModelPageSuggestionModelTitle,
                     subtitle: l10n.defaultModelPageSuggestionModelSubtitle,
@@ -273,6 +244,10 @@ class DesktopDefaultModelPane extends StatelessWidget {
                       }
                     },
                     configAction: () => _showCompressPromptDialog(context),
+                    footer: const _ThinkingSwitchRow(
+                      task: _BackgroundModelTask.compress,
+                      trailing: SizedBox.shrink(),
+                    ),
                   ),
 
                   const SizedBox(height: 16),
@@ -344,12 +319,40 @@ class DesktopDefaultModelPane extends StatelessWidget {
                     },
                     configAction: () => _showOcrPromptDialog(context),
                   ),
+                  for (final slot in CreationModelSlot.values) ...[
+                    const SizedBox(height: 16),
+                    _buildCreationCard(context, settings, slot),
+                  ],
                 ],
               ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildCreationCard(
+    BuildContext context,
+    SettingsProvider settings,
+    CreationModelSlot slot,
+  ) {
+    final l10n = AppLocalizations.of(context)!;
+    final labels = creationDefaultModelLabels(l10n, slot);
+    final selected = settings.creationModel(slot);
+    return _ModelCard(
+      icon: labels.icon,
+      title: labels.title,
+      subtitle: labels.subtitle,
+      modelProvider: selected?.providerKey,
+      modelId: selected?.modelId,
+      disabledWhenUnset: true,
+      onPick: () => pickCreationDefaultModel(context, slot),
+      resetTooltip: l10n.defaultModelPageResetDefault,
+      onReset: () => settings.setCreationModel(slot, null),
+      configAction: slot == CreationModelSlot.promptEnhance
+          ? () => editCreationEnhancePrompt(context, desktop: true)
+          : null,
     );
   }
 
@@ -732,99 +735,7 @@ class DesktopDefaultModelPane extends StatelessWidget {
   }
 
   Future<void> _showCompressPromptDialog(BuildContext context) async {
-    final cs = Theme.of(context).colorScheme;
-    final l10n = AppLocalizations.of(context)!;
-    final sp = context.read<SettingsProvider>();
-    final ctrl = TextEditingController(text: sp.compressPrompt);
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: true,
-      builder: (ctx) {
-        return Dialog(
-          backgroundColor: context.overlaySurface,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
-          insetPadding: const EdgeInsets.symmetric(
-            horizontal: 24,
-            vertical: 24,
-          ),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 600),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  const _ThinkingSwitchRow(
-                    task: _BackgroundModelTask.compress,
-                    trailing: SizedBox.shrink(),
-                  ),
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                          l10n.defaultModelPagePromptLabel,
-                          style: TextStyle(
-                            fontSize: 13.5,
-                            fontWeight: AppFontWeights.emphasis,
-                          ),
-                        ),
-                      ),
-                      _SmallIconBtn(
-                        icon: lucide.Lucide.X,
-                        onTap: () => Navigator.of(ctx).maybePop(),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 10),
-                  _promptEditor(
-                    ctx,
-                    controller: ctrl,
-                    hintText: l10n.defaultModelPageCompressPromptHint,
-                  ),
-                  const SizedBox(height: 8),
-                  Row(
-                    children: [
-                      _DeskIosButton(
-                        label: l10n.defaultModelPageResetDefault,
-                        filled: false,
-                        dense: true,
-                        onTap: () async {
-                          await sp.resetCompressPrompt();
-                          await sp.resetCompressGenerationThinkingEnabled();
-                          ctrl.text = sp.compressPrompt;
-                        },
-                      ),
-                      const Spacer(),
-                      _DeskIosButton(
-                        label: l10n.defaultModelPageSave,
-                        filled: true,
-                        dense: true,
-                        onTap: () async {
-                          await sp.setCompressPrompt(ctrl.text.trim());
-                          if (ctx.mounted) Navigator.of(ctx).maybePop();
-                        },
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    l10n.defaultModelPageCompressVars('{content}', '{locale}'),
-                    style: TextStyle(
-                      color: cs.onSurface.withValues(alpha: 0.6),
-                      fontSize: 12,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        );
-      },
-    );
+    await showCompressionTemplateLibrary(context);
   }
 
   Future<void> _showSuggestionPromptDialog(BuildContext context) async {
@@ -943,6 +854,7 @@ class _ModelCard extends StatefulWidget {
     this.onReset,
     this.onDisable,
     this.configAction,
+    this.footer,
   });
 
   final IconData icon;
@@ -959,6 +871,7 @@ class _ModelCard extends StatefulWidget {
   final VoidCallback? onDisable;
   final VoidCallback onPick;
   final VoidCallback? configAction;
+  final Widget? footer;
 
   @override
   State<_ModelCard> createState() => _ModelCardState();
@@ -1096,16 +1009,16 @@ class _ModelCardState extends State<_ModelCard> {
                   ),
                   child: Row(
                     children: [
-                      _BrandCircle(
-                        name: modelDisplay ?? (providerName ?? '?'),
+                      CurrentModelIcon(
+                        providerKey: effectiveProvider,
+                        modelId: effectiveModelId,
                         size: 24,
+                        iconScale: .62,
                       ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
                           modelDisplay ?? (providerName ?? '-'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: AppFontWeights.semibold,
@@ -1117,6 +1030,10 @@ class _ModelCardState extends State<_ModelCard> {
                 ),
               ),
             ),
+            if (widget.footer != null) ...[
+              const SizedBox(height: 12),
+              widget.footer!,
+            ],
           ],
         ),
       ),
@@ -1257,75 +1174,6 @@ class _PerChatModelCard extends StatelessWidget {
             ),
           ),
         ),
-      ),
-    );
-  }
-}
-
-class _ImageContextModeCard extends StatelessWidget {
-  const _ImageContextModeCard({required this.value, required this.onChanged});
-
-  final ImageContextInheritanceMode value;
-  final ValueChanged<ImageContextInheritanceMode> onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final l10n = AppLocalizations.of(context)!;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: context.appColors.surfaceCard,
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(
-          color: cs.outlineVariant.withValues(alpha: isDark ? 0.08 : 0.06),
-          width: 0.6,
-        ),
-      ),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  l10n.defaultModelPageImageContextModeTitle,
-                  style: TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: AppFontWeights.semibold,
-                  ),
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  l10n.defaultModelPageImageContextModeSubtitle,
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: cs.onSurface.withValues(alpha: 0.6),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 16),
-          SegmentedButton<ImageContextInheritanceMode>(
-            showSelectedIcon: false,
-            segments: [
-              ButtonSegment(
-                value: ImageContextInheritanceMode.summary,
-                label: Text(l10n.defaultModelPageImageContextModeSummary),
-              ),
-              ButtonSegment(
-                value: ImageContextInheritanceMode.fullConversation,
-                label: Text(
-                  l10n.defaultModelPageImageContextModeFullConversation,
-                ),
-              ),
-            ],
-            selected: {value},
-            onSelectionChanged: (selection) => onChanged(selection.single),
-          ),
-        ],
       ),
     );
   }
@@ -1534,56 +1382,6 @@ class _SmallIconBtnState extends State<_SmallIconBtn> {
           child: Icon(widget.icon, size: 18, color: cs.onSurface),
         ),
       ),
-    );
-  }
-}
-
-class _BrandCircle extends StatelessWidget {
-  const _BrandCircle({required this.name, this.size = 22});
-  final String name;
-  final double size;
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final asset = BrandAssets.assetForName(name);
-    Widget inner;
-    if (asset == null) {
-      inner = Text(
-        name.isNotEmpty ? name.characters.first.toUpperCase() : '?',
-        style: TextStyle(
-          color: cs.primary,
-          fontWeight: AppFontWeights.heavy,
-          fontSize: size * 0.45,
-        ),
-      );
-    } else if (asset.endsWith('.svg')) {
-      inner = SvgPicture.asset(
-        asset,
-        width: size * 0.62,
-        height: size * 0.62,
-        fit: BoxFit.contain,
-        colorFilter: isDark && BrandAssets.assetNeedsDarkInvert(asset)
-            ? ColorFilter.mode(cs.onSurface, BlendMode.srcIn)
-            : null,
-      );
-    } else {
-      inner = Image.asset(
-        asset,
-        width: size * 0.62,
-        height: size * 0.62,
-        fit: BoxFit.contain,
-      );
-    }
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: cs.primary.withValues(alpha: isDark ? 0.18 : 0.10),
-        shape: BoxShape.circle,
-      ),
-      alignment: Alignment.center,
-      child: inner,
     );
   }
 }

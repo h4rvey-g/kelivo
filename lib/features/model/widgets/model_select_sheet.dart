@@ -4,22 +4,25 @@ import 'package:flutter/material.dart';
 import 'package:flutter/foundation.dart';
 import 'package:provider/provider.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
+import '../../../core/models/media_creation.dart';
+import '../../../core/models/model_spec.dart';
+import '../../../core/services/media/media_models.dart';
 import '../../../core/providers/settings_provider.dart';
 import '../../../core/providers/model_provider.dart';
 import '../../../core/providers/assistant_provider.dart';
 import '../../../core/services/chat/chat_service.dart';
 import '../../../icons/lucide_adapter.dart';
-import 'package:flutter_svg/flutter_svg.dart';
 import '../../../desktop/model_spec_edit_dialog.dart';
 import '../../../shared/responsive/screen_type_helper.dart';
 import '../pages/model_spec_edit_page.dart';
 import '../../provider/pages/provider_detail_page.dart';
 import '../../../l10n/app_localizations.dart';
-import '../../../utils/brand_assets.dart';
+import '../../home/widgets/model_icon.dart';
 import '../../../utils/provider_grouping_logic.dart';
 import '../../../shared/widgets/ios_tactile.dart';
 import '../../../shared/widgets/model_tag_wrap.dart';
 import '../../../desktop/desktop_home_page.dart' show DesktopHomePage;
+import '../../../desktop/desktop_tab.dart' show DesktopTab;
 import '../../home/controllers/home_page_controller.dart';
 import '../../home/utils/model_display_helper.dart';
 import '../../provider/widgets/provider_avatar.dart';
@@ -55,6 +58,7 @@ class _ModelProcessingData {
   final String currentModelKey;
   final List<String> providersOrder;
   final String? limitProviderKey;
+  final CreationModelSlot? creationSlot;
 
   _ModelProcessingData({
     required this.providerConfigs,
@@ -62,24 +66,35 @@ class _ModelProcessingData {
     required this.currentModelKey,
     required this.providersOrder,
     this.limitProviderKey,
+    this.creationSlot,
   });
+}
+
+_ModelItem? _favoriteModel(
+  _ProviderGroup group,
+  String modelId,
+  ProviderConfig provider,
+  CreationModelSlot? creationSlot,
+) {
+  final inGroup = group.items.where((item) => item.id == modelId).firstOrNull;
+  if (inGroup != null || creationSlot != null) return inGroup;
+  final spec = ModelSpecResolver.instance.spec(provider, modelId);
+  if (spec.type.isMedia || spec.type == ModelType.other) return null;
+  return _ModelItem(
+    providerKey: provider.id,
+    providerName: group.name,
+    id: modelId,
+    info: spec,
+    pinned: true,
+    selected: false,
+  );
 }
 
 class _ModelProcessingResult {
   final Map<String, _ProviderGroup> groups;
-  final List<_ModelItem> favItems;
   final List<String> orderedKeys;
 
-  _ModelProcessingResult({
-    required this.groups,
-    required this.favItems,
-    required this.orderedKeys,
-  });
-}
-
-// Lightweight brand asset resolver usable in isolates
-String? _assetForNameStatic(String n) {
-  return BrandAssets.assetForName(n);
+  _ModelProcessingResult({required this.groups, required this.orderedKeys});
 }
 
 List<String> _buildDisplayProvidersOrder(
@@ -117,57 +132,37 @@ _ModelProcessingResult _processModelsInBackground(_ModelProcessingData data) {
     if (cfg.enabledModels.isEmpty) return;
 
     final name = cfg.name;
-    final list = <_ModelItem>[
-      for (final mid in cfg.enabledModels)
-        () {
-          final spec = ModelSpecResolver.instance.spec(cfg, mid);
-          return _ModelItem(
-            providerKey: key,
-            providerName: name.isNotEmpty ? name : key,
-            id: mid,
-            info: spec,
-            pinned: data.pinnedModels.contains('$key::$mid'),
-            selected: data.currentModelKey == '$key::$mid',
-            asset: _assetForNameStatic(spec.upstreamId),
-          );
-        }(),
-    ];
+    final list = <_ModelItem>[];
+    for (final mid in cfg.enabledModels) {
+      final spec = ModelSpecResolver.instance.spec(cfg, mid);
+      final slot = data.creationSlot;
+      if (slot == null) {
+        if (spec.type.isMedia || spec.type == ModelType.other) continue;
+      } else if (slot.mode case final mode?) {
+        if (resolveMediaModel(cfg, mid, mode, resolvedSpec: spec) == null) {
+          continue;
+        }
+      } else if (spec.type != ModelType.chat ||
+          cfg.isOAuth && cfg.oauthCredentials?.requiresLogin != false) {
+        continue;
+      }
+      list.add(
+        _ModelItem(
+          providerKey: key,
+          providerName: name.isNotEmpty ? name : key,
+          id: mid,
+          info: spec,
+          pinned: data.pinnedModels.contains('$key::$mid'),
+          selected: data.currentModelKey == '$key::$mid',
+        ),
+      );
+    }
+    if (list.isEmpty) return;
     groups[key] = _ProviderGroup(
       name: name.isNotEmpty ? name : key,
       items: list,
     );
   });
-
-  // Build favorites group (duplicate items)
-  final favItems = <_ModelItem>[];
-  for (final k in data.pinnedModels) {
-    final parts = k.split('::');
-    if (parts.length < 2) continue;
-    final pk = parts[0];
-    final mid = parts.sublist(1).join('::');
-    if (data.providerConfigs[pk]?.disabledModels.contains(mid) == true) {
-      continue;
-    }
-    final g = groups[pk];
-    if (g == null) continue;
-    final found = g.items.firstWhere(
-      (e) => e.id == mid,
-      orElse: () {
-        final cfg = data.providerConfigs[pk];
-        return _ModelItem(
-          providerKey: pk,
-          providerName: g.name,
-          id: mid,
-          info: cfg == null
-              ? ModelSpec(id: mid, displayName: mid)
-              : ModelSpecResolver.instance.spec(cfg, mid),
-          pinned: true,
-          selected: data.currentModelKey == '$pk::$mid',
-        );
-      },
-    );
-    favItems.add(found.copyWith(pinned: true));
-  }
 
   // Provider sections ordered by ProvidersPage order
   final orderedKeys = <String>[];
@@ -178,11 +173,7 @@ _ModelProcessingResult _processModelsInBackground(_ModelProcessingData data) {
     if (!orderedKeys.contains(k)) orderedKeys.add(k);
   }
 
-  return _ModelProcessingResult(
-    groups: groups,
-    favItems: favItems,
-    orderedKeys: orderedKeys,
-  );
+  return _ModelProcessingResult(groups: groups, orderedKeys: orderedKeys);
 }
 
 /// Opens the model picker and returns the chosen model.
@@ -195,6 +186,7 @@ _ModelProcessingResult _processModelsInBackground(_ModelProcessingData data) {
 Future<ModelSelection?> showModelSelector(
   BuildContext context, {
   String? limitProviderKey,
+  CreationModelSlot? creationSlot,
   String? initialProviderKey,
   String? initialModelId,
   bool allowInherit = false,
@@ -211,6 +203,7 @@ Future<ModelSelection?> showModelSelector(
       return await _showDesktopModelSelector(
         context,
         limitProviderKey: limitProviderKey,
+        creationSlot: creationSlot,
         initialProviderKey: initialProviderKey,
         initialModelId: initialModelId,
         allowInherit: allowInherit,
@@ -226,6 +219,7 @@ Future<ModelSelection?> showModelSelector(
       ),
       builder: (ctx) => _ModelSelectSheet(
         limitProviderKey: limitProviderKey,
+        creationSlot: creationSlot,
         initialProviderKey: initialProviderKey,
         initialModelId: initialModelId,
         allowInherit: allowInherit,
@@ -331,12 +325,14 @@ Future<void> showModelSelectSheet(
 class _ModelSelectSheet extends StatefulWidget {
   const _ModelSelectSheet({
     this.limitProviderKey,
+    this.creationSlot,
     this.initialProviderKey,
     this.initialModelId,
     this.allowInherit = false,
     this.inheritLabel,
   });
   final String? limitProviderKey;
+  final CreationModelSlot? creationSlot;
   final String? initialProviderKey;
   final String? initialModelId;
   final bool allowInherit;
@@ -409,6 +405,7 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
   ) {
     final hasInitial =
         widget.initialProviderKey != null && widget.initialModelId != null;
+    if (!hasInitial && widget.creationSlot != null) return '';
     final provider = hasInitial
         ? widget.initialProviderKey
         : assistantProvider.currentAssistant?.chatModelProvider ??
@@ -451,6 +448,7 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
           providerConfigs.keys,
         ),
         limitProviderKey: widget.limitProviderKey,
+        creationSlot: widget.creationSlot,
       );
 
       final result = _processModelsInBackground(processingData);
@@ -507,6 +505,7 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
         providerConfigs.keys,
       ),
       limitProviderKey: widget.limitProviderKey,
+      creationSlot: widget.creationSlot,
     );
 
     final result = _processModelsInBackground(processingData);
@@ -559,30 +558,51 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
     final targetIndex = _currentSelectionTargetIndex();
 
     if (targetIndex != null) {
-      final alignment = _currentSelectionScrollAlignment(targetIndex);
       try {
-        await _itemScrollController.scrollTo(
-          index: targetIndex,
-          alignment: alignment,
-          duration: const Duration(milliseconds: 360),
-          curve: Curves.easeOutCubic,
-        );
+        await _scrollCurrentSelectionIntoView(targetIndex);
         _autoScrolled = true;
       } catch (_) {
         // If scroll fails for any reason, try again once.
         Future.delayed(const Duration(milliseconds: 80), () async {
           if (!mounted || _autoScrolled) return;
           try {
-            await _itemScrollController.scrollTo(
-              index: targetIndex,
-              alignment: alignment,
-              duration: const Duration(milliseconds: 360),
-              curve: Curves.easeOutCubic,
-            );
+            await _scrollCurrentSelectionIntoView(targetIndex);
             _autoScrolled = true;
           } catch (_) {}
         });
       }
+    }
+  }
+
+  Future<void> _scrollCurrentSelectionIntoView(int targetIndex) async {
+    await _itemScrollController.scrollTo(
+      index: targetIndex,
+      alignment: _currentSelectionScrollAlignment(targetIndex),
+      duration: const Duration(milliseconds: 360),
+      curve: Curves.easeOutCubic,
+    );
+    // Wrapped names can make the target taller than the initial estimate.
+    // Wait for the list to publish its measured bounds before correcting it.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted ||
+        !_itemScrollController.isAttached ||
+        _listViewportHeight <= 0 ||
+        _currentSelectionTargetIndex() != targetIndex) {
+      return;
+    }
+    for (final position in _itemPositionsListener.itemPositions.value) {
+      if (position.index != targetIndex) continue;
+      if (position.itemTrailingEdge <= 1) return;
+      final extent = position.itemTrailingEdge - position.itemLeadingEdge;
+      final alignment = (1 - extent - _listBottomPadding / _listViewportHeight)
+          .clamp(_currentSelectionTopAlignment, 1.0);
+      await _itemScrollController.scrollTo(
+        index: targetIndex,
+        alignment: alignment,
+        duration: const Duration(milliseconds: 160),
+        curve: Curves.easeOutCubic,
+      );
+      return;
     }
   }
 
@@ -614,9 +634,7 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
     if (_listViewportHeight <= 0) {
       return 0;
     }
-    final topAlignment = widget.limitProviderKey == null
-        ? (_stickyProviderHeaderHeight / _listViewportHeight).clamp(0.0, 0.3)
-        : 0.0;
+    final topAlignment = _currentSelectionTopAlignment;
     if (_rows.length <= 1) return topAlignment;
 
     final remainingExtent = _estimatedRemainingExtentFrom(targetIndex);
@@ -626,6 +644,11 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
     final tailAlignment = 1.0 - (remainingExtent / _listViewportHeight);
     return tailAlignment.clamp(topAlignment, 0.72);
   }
+
+  double get _currentSelectionTopAlignment =>
+      widget.limitProviderKey == null && _listViewportHeight > 0
+      ? (_stickyProviderHeaderHeight / _listViewportHeight).clamp(0.0, 0.3)
+      : 0.0;
 
   double _estimatedRemainingExtentFrom(int targetIndex) {
     var extent = _listBottomPadding;
@@ -1027,21 +1050,14 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
           }
           final g = _groups[pk];
           if (g == null) continue;
-          final found = g.items.firstWhere(
-            (e) => e.id == mid,
-            orElse: () => _ModelItem(
-              providerKey: pk,
-              providerName: g.name,
-              id: mid,
-              info: ModelSpecResolver.instance.spec(
-                settings.getProviderConfig(pk),
-                mid,
-              ),
-              pinned: true,
-              selected: false,
-            ),
+          final found = _favoriteModel(
+            g,
+            mid,
+            settings.getProviderConfig(pk),
+            widget.creationSlot,
           );
-          if (_matchesSearch(query, found, found.providerName)) {
+          if (found != null &&
+              _matchesSearch(query, found, found.providerName)) {
             favs.add(found.copyWith(pinned: true));
             favMatchedKeys.add('$pk::$mid');
           }
@@ -1402,7 +1418,12 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
             width: double.infinity,
             child: Row(
               children: [
-                _BrandAvatar(name: m.id, assetOverride: m.asset, size: 28),
+                CurrentModelIcon(
+                  providerKey: m.providerKey,
+                  modelId: m.id,
+                  size: 28,
+                  iconScale: .62,
+                ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Column(
@@ -1411,8 +1432,6 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
                       if (!showProviderLabel)
                         Text(
                           m.info.displayName,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: AppFontWeights.semibold,
@@ -1436,8 +1455,6 @@ class _ModelSelectSheetState extends State<_ModelSelectSheet> {
                               ),
                             ],
                           ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                         ),
                       const SizedBox(height: 4),
                       ModelTagWrap(model: m.info),
@@ -1657,7 +1674,6 @@ class _ModelItem {
   final ModelSpec info;
   final bool pinned;
   final bool selected;
-  final String? asset; // pre-resolved avatar asset for performance
   _ModelItem({
     required this.providerKey,
     required this.providerName,
@@ -1665,7 +1681,6 @@ class _ModelItem {
     required this.info,
     this.pinned = false,
     this.selected = false,
-    this.asset,
   });
   _ModelItem copyWith({bool? pinned, bool? selected}) => _ModelItem(
     providerKey: providerKey,
@@ -1674,7 +1689,6 @@ class _ModelItem {
     info: info,
     pinned: pinned ?? this.pinned,
     selected: selected ?? this.selected,
-    asset: asset,
   );
 }
 
@@ -1704,68 +1718,12 @@ class _InheritRow extends _ListRow {
   _InheritRow(this.label);
 }
 
-// Reuse badges and avatars similar to provider detail
-class _BrandAvatar extends StatelessWidget {
-  const _BrandAvatar({required this.name, this.size = 20, this.assetOverride});
-  final String name;
-  final double size;
-  final String? assetOverride;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final asset = assetOverride ?? BrandAssets.assetForName(name);
-    Widget inner;
-    if (asset != null) {
-      if (asset.endsWith('.svg')) {
-        final dark = Theme.of(context).brightness == Brightness.dark;
-        final ColorFilter? tint =
-            (dark && BrandAssets.assetNeedsDarkInvert(asset))
-            ? ColorFilter.mode(cs.onSurface, BlendMode.srcIn)
-            : null;
-        inner = SvgPicture.asset(
-          asset,
-          width: size * 0.62,
-          height: size * 0.62,
-          colorFilter: tint,
-        );
-      } else {
-        inner = Image.asset(
-          asset,
-          width: size * 0.62,
-          height: size * 0.62,
-          fit: BoxFit.contain,
-        );
-      }
-    } else {
-      inner = Text(
-        name.isNotEmpty ? name.characters.first.toUpperCase() : '?',
-        style: TextStyle(
-          color: cs.primary,
-          fontWeight: AppFontWeights.emphasis,
-          fontSize: size * 0.42,
-        ),
-      );
-    }
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: cs.primary.withValues(alpha: isDark ? 0.18 : 0.1),
-        shape: BoxShape.circle,
-      ),
-      alignment: Alignment.center,
-      child: inner,
-    );
-  }
-}
-
 // ===== Desktop dialog implementation =====
 
 Future<ModelSelection?> _showDesktopModelSelector(
   BuildContext context, {
   String? limitProviderKey,
+  CreationModelSlot? creationSlot,
   String? initialProviderKey,
   String? initialModelId,
   bool allowInherit = false,
@@ -1778,6 +1736,7 @@ Future<ModelSelection?> _showDesktopModelSelector(
     barrierColor: Theme.of(context).colorScheme.scrim.withValues(alpha: 0.25),
     pageBuilder: (ctx, _, __) => _DesktopModelSelectDialogBody(
       limitProviderKey: limitProviderKey,
+      creationSlot: creationSlot,
       initialProviderKey: initialProviderKey,
       initialModelId: initialModelId,
       allowInherit: allowInherit,
@@ -1799,12 +1758,14 @@ Future<ModelSelection?> _showDesktopModelSelector(
 class _DesktopModelSelectDialogBody extends StatefulWidget {
   const _DesktopModelSelectDialogBody({
     this.limitProviderKey,
+    this.creationSlot,
     this.initialProviderKey,
     this.initialModelId,
     this.allowInherit = false,
     this.inheritLabel,
   });
   final String? limitProviderKey;
+  final CreationModelSlot? creationSlot;
   final String? initialProviderKey;
   final String? initialModelId;
   final bool allowInherit;
@@ -1871,6 +1832,7 @@ class _DesktopModelSelectDialogBodyState
   ) {
     final hasInitial =
         widget.initialProviderKey != null && widget.initialModelId != null;
+    if (!hasInitial && widget.creationSlot != null) return '';
     final provider = hasInitial
         ? widget.initialProviderKey
         : assistantProvider.currentAssistant?.chatModelProvider ??
@@ -1897,6 +1859,7 @@ class _DesktopModelSelectDialogBodyState
         providerConfigs.keys,
       ),
       limitProviderKey: widget.limitProviderKey,
+      creationSlot: widget.creationSlot,
     );
     // Synchronous processing is fast enough here
     final result = _processModelsInBackground(data);
@@ -1978,21 +1941,14 @@ class _DesktopModelSelectDialogBodyState
           }
           final g = _groups[pk];
           if (g == null) continue;
-          final found = g.items.firstWhere(
-            (e) => e.id == mid,
-            orElse: () => _ModelItem(
-              providerKey: pk,
-              providerName: g.name,
-              id: mid,
-              info: ModelSpecResolver.instance.spec(
-                settings.getProviderConfig(pk),
-                mid,
-              ),
-              pinned: true,
-              selected: false,
-            ),
+          final found = _favoriteModel(
+            g,
+            mid,
+            settings.getProviderConfig(pk),
+            widget.creationSlot,
           );
-          if (_matchesSearch(query, found, found.providerName)) {
+          if (found != null &&
+              _matchesSearch(query, found, found.providerName)) {
             favs.add(found.copyWith(pinned: true));
             favMatchedKeys.add('$pk::$mid');
           }
@@ -2335,70 +2291,82 @@ class _DesktopModelSelectDialogBodyState
             Navigator.of(context).pop(ModelSelection(m.providerKey, m.id)),
         child: Row(
           children: [
-            _BrandAvatar(name: m.id, assetOverride: m.asset, size: 18),
+            CurrentModelIcon(
+              providerKey: m.providerKey,
+              modelId: m.id,
+              size: 18,
+              iconScale: .62,
+            ),
             const SizedBox(width: 6),
             Expanded(
-              child: Text.rich(
-                TextSpan(
-                  text: m.info.displayName,
-                  style: TextStyle(fontSize: 12.5),
+              child: LayoutBuilder(
+                builder: (context, constraints) => Row(
                   children: [
-                    if (showProviderLabel)
-                      TextSpan(
-                        text: ' | ${m.providerName}',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: cs.onSurface.withValues(alpha: 0.6),
+                    Expanded(
+                      child: Text.rich(
+                        TextSpan(
+                          text: m.info.displayName,
+                          style: TextStyle(fontSize: 12.5),
+                          children: [
+                            if (showProviderLabel)
+                              TextSpan(
+                                text: ' | ${m.providerName}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: cs.onSurface.withValues(alpha: 0.6),
+                                ),
+                              ),
+                          ],
                         ),
                       ),
+                    ),
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      // Keep room for the full name; extra capabilities wrap
+                      // within the trailing half instead of squeezing it out.
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth / 2,
+                      ),
+                      child: ModelCapsulesRow(
+                        model: m.info,
+                        alignment: WrapAlignment.end,
+                        pillPadding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 2,
+                        ),
+                        bgOpacityDark: 0.18,
+                        bgOpacityLight: 0.14,
+                        borderOpacity: 0.22,
+                        itemSpacing: 4,
+                      ),
+                    ),
                   ],
                 ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
               ),
             ),
-            const SizedBox(width: 8),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                ModelCapsulesRow(
-                  model: m.info,
-                  alignment: WrapAlignment.end,
-                  pillPadding: const EdgeInsets.symmetric(
-                    horizontal: 5,
-                    vertical: 2,
+            const SizedBox(width: 4),
+            Builder(
+              builder: (context) {
+                final pinnedNow = context.select<SettingsProvider, bool>(
+                  (s) => s.isModelPinned(m.providerKey, m.id),
+                );
+                final icon = pinnedNow ? Icons.favorite : Icons.favorite_border;
+                return IosIconButton(
+                  key: ValueKey(
+                    'desktop-model-favorite-${m.providerKey}::${m.id}',
                   ),
-                  bgOpacityDark: 0.18,
-                  bgOpacityLight: 0.14,
-                  borderOpacity: 0.22,
-                  itemSpacing: 4,
-                ),
-                const SizedBox(width: 4),
-                Builder(
-                  builder: (context) {
-                    final pinnedNow = context.select<SettingsProvider, bool>(
-                      (s) => s.isModelPinned(m.providerKey, m.id),
-                    );
-                    final icon = pinnedNow
-                        ? Icons.favorite
-                        : Icons.favorite_border;
-                    return IosIconButton(
-                      key: ValueKey(
-                        'desktop-model-favorite-${m.providerKey}::${m.id}',
-                      ),
-                      icon: icon,
-                      size: 16,
-                      color: cs.primary,
-                      tooltip: l10n.modelSelectSheetFavoriteTooltip,
-                      onTap: () => context
-                          .read<SettingsProvider>()
-                          .togglePinModel(m.providerKey, m.id),
-                      padding: const EdgeInsets.all(3),
-                      minSize: 26,
-                    );
-                  },
-                ),
-              ],
+                  icon: icon,
+                  size: 16,
+                  color: cs.primary,
+                  tooltip: l10n.modelSelectSheetFavoriteTooltip,
+                  onTap: () => context.read<SettingsProvider>().togglePinModel(
+                    m.providerKey,
+                    m.id,
+                  ),
+                  padding: const EdgeInsets.all(3),
+                  minSize: 26,
+                );
+              },
             ),
           ],
         ),
@@ -2480,7 +2448,7 @@ class _DesktopModelSelectDialogBodyState
                     nav.push(
                       PageRouteBuilder(
                         pageBuilder: (_, __, ___) => DesktopHomePage(
-                          initialTabIndex: 3,
+                          initialTab: DesktopTab.settings,
                           initialProviderKey: providerKey,
                         ),
                         transitionDuration: const Duration(milliseconds: 220),

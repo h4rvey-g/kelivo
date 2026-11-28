@@ -102,24 +102,30 @@ void main() {
     expect(parser.parse(':smile:').map(textOf).join(), ':smile:');
     expect(parser.parse(':bad-[]').whereType<NamedInlineNode>(), isEmpty);
   });
-  test('native inline HTML keeps supported tags and strips unknown shells', () {
-    const source =
-        'Before <b>bold <u>under</u></b> <custom>plain</custom> <br> after';
-    final nodes = parser.parse(source);
-    expect(nodes.whereType<HtmlElementNode>().map((n) => n.tag), ['b', 'br']);
-    expect(
-      (nodes.whereType<HtmlElementNode>().first.children.last
-              as HtmlElementNode)
-          .tag,
-      'u',
-    );
-    expect(nodes.map(textOf).join(), 'Before bold under plain  after');
-    expect(
-      parser.parse('<script>hidden</script>visible').map(textOf).join(),
-      'visible',
-    );
-    expect(parser.parse('x <iframe>secret').map(textOf).join(), 'x ');
-  });
+  test(
+    'native inline HTML renders supported tags and retains unknown tags',
+    () {
+      const source =
+          'Before <b>bold <u>under</u></b> <custom>plain</custom> <br> after';
+      final nodes = parser.parse(source);
+      expect(nodes.whereType<HtmlElementNode>().map((n) => n.tag), ['b', 'br']);
+      expect(
+        (nodes.whereType<HtmlElementNode>().first.children.last
+                as HtmlElementNode)
+            .tag,
+        'u',
+      );
+      expect(
+        nodes.map(textOf).join(),
+        'Before bold under <custom>plain</custom>  after',
+      );
+      expect(
+        parser.parse('<script>hidden</script>visible').map(textOf).join(),
+        'visible',
+      );
+      expect(parser.parse('x <iframe>secret').map(textOf).join(), 'x ');
+    },
+  );
   test('HTML attributes and entity spans stay source mapped', () {
     const source = 'x <span style="color:red" onclick="bad()">&amp;</span> y';
     final node = parser.parse(source).whereType<HtmlElementNode>().single;

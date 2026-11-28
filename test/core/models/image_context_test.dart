@@ -20,6 +20,27 @@ Set<String> omitted(List<ImageContextCandidate> items, {int bytes = 100}) =>
     );
 
 void main() {
+  test('recall is opt-in and survives JSON and pin changes independently', () {
+    expect(const ImageContextSettings().allowRecall, isFalse);
+    expect(ImageContextSettings.fromJson(const {}).allowRecall, isFalse);
+    expect(
+      ImageContextSettings.fromJson(const {'allowRecall': false}).allowRecall,
+      isFalse,
+    );
+    const settings = ImageContextSettings(allowRecall: true);
+    final restored = ImageContextSettings.fromJson(settings.toJson());
+    expect(restored.allowRecall, isTrue);
+    expect(restored.automatic, isTrue);
+    final pinned = restored.pin('message|part:1|0', true);
+    expect(pinned.pinned, {'message|part:1|0'});
+    expect(pinned.allowRecall, isTrue);
+    expect(pinned.automatic, isTrue);
+    final unpinned = pinned.pin('message|part:1|0', false);
+    expect(unpinned.pinned, isEmpty);
+    expect(unpinned.allowRecall, isTrue);
+    expect(unpinned.automatic, isTrue);
+  });
+
   test(
     'tool images retire in batches; user attachments have a separate lifetime',
     () {
@@ -99,9 +120,15 @@ void main() {
       const a = ContextImageIdentity('version-a', 'part:1');
       const b = ContextImageIdentity('version-b', 'part:1');
       expect(a.handle, isNot(b.handle));
-      final settings = ImageContextSettings(pinned: {a.key, b.key});
+      final settings = ImageContextSettings(
+        automatic: false,
+        allowRecall: false,
+        pinned: {a.key, b.key},
+      );
       final mapped = settings.remap({'version-a': 'fork-a'});
       expect(mapped.pinned, {'fork-a|part:1|0'});
+      expect(mapped.automatic, isFalse);
+      expect(mapped.allowRecall, isFalse);
       expect(
         ImageContextSettings.fromJson(mapped.toJson()).pinned,
         mapped.pinned,

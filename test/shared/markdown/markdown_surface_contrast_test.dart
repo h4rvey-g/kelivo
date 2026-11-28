@@ -8,11 +8,13 @@ import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/features/chat/widgets/chat_surface.dart';
 import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:Kelivo/shared/markdown/highlight_adapter.dart';
+import 'package:Kelivo/shared/markdown/diagram_code_blocks.dart';
 import 'package:Kelivo/shared/markdown/kelivo_markdown_extensions.dart';
 import 'package:Kelivo/shared/markdown/markdown_surface_scope.dart';
 import 'package:Kelivo/shared/markdown/markdown_with_code_highlight.dart';
 import 'package:Kelivo/shared/widgets/export_capture_scope.dart';
 import 'package:Kelivo/shared/widgets/plantuml_block.dart';
+import 'package:Kelivo/theme/app_semantic_colors.dart';
 import 'package:Kelivo/theme/chat_bubble_style.dart';
 import 'package:Kelivo/theme/palettes.dart';
 import 'package:Kelivo/utils/svg_image_provider.dart';
@@ -62,12 +64,15 @@ Future<MarkstreamCodeBlock> _mount(
   bool wallpaper = true,
   bool user = false,
   bool exporting = false,
+  Color? canvasColor,
 }) async {
   Widget child = SingleChildScrollView(
     child: Builder(
       builder: (context) => buildSharedChatSurface(
         context,
-        isUser: user,
+        target: user
+            ? ChatBubbleStyleTarget.user
+            : ChatBubbleStyleTarget.assistant,
         borderRadius: BorderRadius.circular(16),
         padding: const EdgeInsets.all(12),
         defaultColor: user
@@ -75,7 +80,7 @@ Future<MarkstreamCodeBlock> _mount(
                 alpha: scheme.brightness == Brightness.dark ? .15 : .08,
               )
             : null,
-        bareOnDefault: !user,
+        bare: !user && !settings.assistantBodyBubbleVisible,
         child: MarkdownWithCodeHighlight(text: source),
       ),
     ),
@@ -89,6 +94,7 @@ Future<MarkstreamCodeBlock> _mount(
         localizationsDelegates: AppLocalizations.localizationsDelegates,
         supportedLocales: AppLocalizations.supportedLocales,
         home: Scaffold(
+          backgroundColor: canvasColor,
           body: ExportCaptureScope(enabled: exporting, child: child),
         ),
       ),
@@ -104,6 +110,162 @@ void main() {
     final scheme = dark
         ? ThemePalettes.defaultPalette.dark
         : ThemePalettes.defaultPalette.light;
+    testWidgets(
+      'custom bubbles keep code readable in the app brightness, dark=$dark',
+      (tester) async {
+        final settings = SettingsProvider(createBusinessTestPreferences());
+        await settings.loaded;
+        addTearDown(settings.dispose);
+        for (final style in [
+          ChatMessageBackgroundStyle.frosted,
+          ChatMessageBackgroundStyle.solid,
+        ]) {
+          await settings.setChatMessageBackgroundStyle(style);
+          for (final legacy in [false, true]) {
+            await settings.setUseLegacyCodeBlockStyle(legacy);
+            for (final background in [0xff80a6ad, 0xffffffff, 0xff000000]) {
+              await settings.setChatBubbleStyleOverrides(
+                ChatBubbleStyleOverrides(
+                  backgroundArgbLight: background,
+                  backgroundArgbDark: background,
+                  frostedOpacity: .66,
+                  solidOpacity: 1,
+                ),
+              );
+              for (final wallpaper in [false, true]) {
+                final code = await _mount(
+                  tester,
+                  settings,
+                  scheme,
+                  wallpaper: wallpaper,
+                  source:
+                      "```dart\n// comment\nfinal count = 1;\nfinal text = 'value';\n```",
+                );
+                final reason =
+                    '$style legacy=$legacy background=$background wallpaper=$wallpaper';
+                expect(
+                  code.theme.brightness,
+                  scheme.brightness,
+                  reason: reason,
+                );
+                final surface = tester.widget<Container>(
+                  find.byKey(const ValueKey('markstream-code-surface')),
+                );
+                final fill = (surface.decoration! as BoxDecoration).color!;
+                expect(
+                  ThemeData.estimateBrightnessForColor(fill),
+                  scheme.brightness,
+                  reason: reason,
+                );
+                final highlighted =
+                    renderParagraphs(
+                          find.byType(MarkstreamCodeContent),
+                        ).single.text
+                        as TextSpan;
+                final bubble = resolveBubbleStyle(
+                  scheme,
+                  scheme.brightness,
+                  style,
+                  settings.chatBubbleStyleOverrides,
+                ).background;
+                for (final underlay in [Colors.black, Colors.white]) {
+                  final visibleFill = Color.alphaBlend(
+                    fill,
+                    Color.alphaBlend(bubble, underlay),
+                  );
+                  expect(
+                    _contrast(code.theme.code.text.color!, visibleFill),
+                    greaterThanOrEqualTo(7),
+                    reason: reason,
+                  );
+                  for (final (text, ink) in _textInks(highlighted)) {
+                    if (text.trim().isEmpty) continue;
+                    expect(
+                      _contrast(ink, visibleFill),
+                      greaterThanOrEqualTo(4.5),
+                      reason: '$reason text=$text',
+                    );
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+    );
+    testWidgets(
+      'SVG source keeps syntax readable on custom bubbles, dark=$dark',
+      (tester) async {
+        final settings = SettingsProvider(createBusinessTestPreferences());
+        await settings.loaded;
+        addTearDown(settings.dispose);
+        debugMermaidBitmapRenderOverride = (_, __, ___) async =>
+            MermaidBitmapRenderResult.unsupported();
+        addTearDown(() => debugMermaidBitmapRenderOverride = null);
+        await settings.setChatMessageBackgroundStyle(
+          ChatMessageBackgroundStyle.solid,
+        );
+        final background = dark ? Colors.white : Colors.black;
+        await settings.setChatBubbleStyleOverrides(
+          ChatBubbleStyleOverrides(
+            backgroundArgbLight: background.toARGB32(),
+            backgroundArgbDark: background.toARGB32(),
+            solidOpacity: 1,
+          ),
+        );
+        for (final legacy in [false, true]) {
+          await settings.setUseLegacyCodeBlockStyle(legacy);
+          for (final wallpaper in [false, true]) {
+            await _mount(
+              tester,
+              settings,
+              scheme,
+              wallpaper: wallpaper,
+              source:
+                  '```dart\nfinal value = 1;\n```\n\n```svg\n<svg viewBox="0 0 20 20"><circle r="5" /></svg>\n```',
+            );
+            await tester.pump(const Duration(milliseconds: 240));
+            await tester.pumpAndSettle();
+            await tester.ensureVisible(find.text('Code'));
+            await tester.tap(find.text('Code'));
+            await tester.pumpAndSettle();
+            final diagramFinder = find.byType(KelivoDiagramBlock);
+            final diagram = tester.widget<KelivoDiagramBlock>(diagramFinder);
+            final surface = tester.widget<Container>(
+              find
+                  .descendant(
+                    of: diagramFinder,
+                    matching: find.byWidgetPredicate(
+                      (widget) =>
+                          widget is Container &&
+                          widget.decoration is BoxDecoration &&
+                          (widget.decoration! as BoxDecoration).color ==
+                              diagram.theme.colors.fillBlock,
+                    ),
+                  )
+                  .first,
+            );
+            final fill = (surface.decoration! as BoxDecoration).color!;
+            final content = find.descendant(
+              of: diagramFinder,
+              matching: find.byType(MarkstreamCodeContent),
+            );
+            final highlighted =
+                renderParagraphs(content).single.text as TextSpan;
+            expect(highlighted.toPlainText(), contains('<svg'));
+            final visibleFill = Color.alphaBlend(fill, background);
+            for (final (text, ink) in _textInks(highlighted)) {
+              if (text.trim().isEmpty) continue;
+              expect(
+                _contrast(ink, visibleFill),
+                greaterThanOrEqualTo(4.5),
+                reason: 'legacy=$legacy wallpaper=$wallpaper text=$text',
+              );
+            }
+          }
+        }
+      },
+    );
     testWidgets('real bubble contexts retain contrast, dark=$dark', (
       tester,
     ) async {
@@ -193,11 +355,12 @@ void main() {
       ('blue', 0xff1e40af, 0xffffffff),
       ('amber', 0xffc57d22, 0xff000000),
     ]) {
-      testWidgets('bubble overrides keep code readable, '
+      testWidgets('bubble overrides keep modern code readable, '
           'dark=$dark colors=$name', (tester) async {
         final settings = SettingsProvider(createBusinessTestPreferences());
         await settings.loaded;
         addTearDown(settings.dispose);
+        await settings.setUseLegacyCodeBlockStyle(false);
         for (final style in [
           ChatMessageBackgroundStyle.frosted,
           ChatMessageBackgroundStyle.solid,
@@ -273,16 +436,16 @@ void main() {
                   reason: reason,
                 );
                 final header = Color.alphaBlend(
-                  code.theme.chrome.background,
+                  code.theme.code.chrome.background,
                   background,
                 );
                 expect(
-                  _contrast(code.theme.code.label.color!, header),
+                  _contrast(code.theme.code.chrome.label.color!, header),
                   greaterThanOrEqualTo(4.5),
                   reason: reason,
                 );
                 expect(
-                  _contrast(code.theme.chrome.actionColor, header),
+                  _contrast(code.theme.code.chrome.actionColor, header),
                   greaterThanOrEqualTo(3),
                   reason: reason,
                 );
@@ -325,7 +488,7 @@ void main() {
                 as TextSpan;
         expect(rendered.toPlainText(), '分镜脚本\n镜头 01-1');
         expect(_textInks(rendered).map((s) => s.$2).toSet(), {
-          dark ? Colors.black : Colors.white,
+          dark ? Colors.white : Colors.black,
         });
         final image = tester.widget<Image>(find.byType(Image).first);
         final provider =
@@ -445,11 +608,105 @@ Code
     );
 
     testWidgets(
-      'custom bubble colors pair ink, syntax and opaque capture, dark=$dark',
+      'legacy inline code follows the ink of its bubble or block, dark=$dark',
+      (tester) async {
+        final settings = SettingsProvider(createBusinessTestPreferences());
+        addTearDown(settings.dispose);
+        await settings.loaded;
+        await settings.setUseLegacyInlineCodeStyle(true);
+        await settings.setChatMessageBackgroundStyle(
+          ChatMessageBackgroundStyle.solid,
+        );
+        const overrides = ChatBubbleStyleOverrides(
+          backgroundArgbLight: 0xff000000,
+          textArgbLight: 0xffffffff,
+          backgroundArgbDark: 0xffffffff,
+          textArgbDark: 0xff000000,
+        );
+        const source = '''
+`bubble`
+
+| Header |
+| --- |
+| `table` |
+
+<details open>
+<summary>More</summary>
+
+`details`
+
+</details>
+
+```text
+fenced
+```
+''';
+        final bubbleInk = dark ? Colors.black : Colors.white;
+        final bubbleFill = dark ? Colors.white : Colors.black;
+        for (final (exporting, visible, opacity) in const [
+          (false, true, 1.0),
+          (true, true, 1.0),
+          (true, false, 1.0),
+          (true, true, 0.0),
+        ]) {
+          await settings.setShowAssistantBodyBubble(visible);
+          await settings.setChatBubbleStyleOverrides(
+            overrides.copyWith(solidOpacity: () => opacity),
+          );
+          final code = await _mount(
+            tester,
+            settings,
+            scheme,
+            wallpaper: !exporting,
+            exporting: exporting,
+            source: source,
+          );
+          final paintedBubble = visible && opacity == 1;
+          for (final (label, ink, surface) in [
+            (
+              'bubble',
+              paintedBubble ? bubbleInk : scheme.onSurface,
+              paintedBubble ? bubbleFill : scheme.surface,
+            ),
+            (
+              'table',
+              code.theme.colors.ink,
+              code.theme.table.bodyBackgroundColor,
+            ),
+            (
+              'details',
+              code.theme.colors.ink,
+              code.theme.details.backgroundColor,
+            ),
+          ]) {
+            final capsule = tester.widget<InlineCodeCapsule>(
+              find.byWidgetPredicate(
+                (w) => w is InlineCodeCapsule && w.text == label,
+              ),
+            );
+            final reason =
+                '$label exporting=$exporting visible=$visible opacity=$opacity';
+            expect(capsule.style.color, ink, reason: reason);
+            expect(
+              _contrast(
+                ink,
+                Color.alphaBlend(capsule.backgroundColor, surface),
+              ),
+              greaterThanOrEqualTo(4.5),
+              reason: reason,
+            );
+          }
+        }
+      },
+    );
+
+    testWidgets(
+      'custom bubble colors pair modern ink, syntax and opaque capture, dark=$dark',
       (tester) async {
         final settings = SettingsProvider(createBusinessTestPreferences());
         await settings.loaded;
         addTearDown(settings.dispose);
+        await settings.setUseLegacyCodeBlockStyle(false);
         const overrides = ChatBubbleStyleOverrides(
           backgroundArgbLight: 0xff000000,
           textArgbLight: 0xffffffff,
@@ -474,14 +731,11 @@ Code
             expect(code.theme.body.color, customInk);
             expect(
               code.theme.code.text.color,
-              wallpaper ? customInk : scheme.onSurface,
-            );
-            expect(
-              code.theme.brightness,
               wallpaper
-                  ? (dark ? Brightness.light : Brightness.dark)
-                  : scheme.brightness,
+                  ? (dark ? Colors.white : Colors.black)
+                  : scheme.onSurface,
             );
+            expect(code.theme.brightness, scheme.brightness);
             expect(code.theme.colors.fillBlockOpaque.a, 1);
             final bubble = resolveBubbleStyle(
               scheme,
@@ -500,11 +754,18 @@ Code
                 code.theme.colors.fillBlock,
                 Color.alphaBlend(bubble, underlay),
               );
+              final codeBackground = Color.alphaBlend(
+                code.theme.code.backgroundColor,
+                Color.alphaBlend(bubble, underlay),
+              );
               expect(
                 _contrast(code.theme.colors.ink, background),
                 greaterThanOrEqualTo(7),
               );
-              expect(_contrast(keyword, background), greaterThanOrEqualTo(4.5));
+              expect(
+                _contrast(keyword, codeBackground),
+                greaterThanOrEqualTo(4.5),
+              );
               expect(
                 _contrast(code.theme.table.body.color!, background),
                 greaterThanOrEqualTo(4.5),
@@ -649,6 +910,148 @@ Code
     );
   }
 
+  testWidgets('legacy inline code keeps readable ink on a midtone bubble', (
+    tester,
+  ) async {
+    final settings = SettingsProvider(createBusinessTestPreferences());
+    addTearDown(settings.dispose);
+    await settings.loaded;
+    await settings.setUseLegacyInlineCodeStyle(true);
+    const bubbleColor = Color(0xff555555);
+    const bodyColor = Color(0xffcccccc);
+    await settings.setChatBubbleStyleOverrides(
+      const ChatBubbleStyleOverrides(
+        backgroundArgbLight: 0xff555555,
+        textArgbLight: 0xffcccccc,
+        frostedOpacity: .98,
+      ),
+    );
+    expect(_contrast(bodyColor, bubbleColor), greaterThanOrEqualTo(4.5));
+    for (final style in [
+      ChatMessageBackgroundStyle.solid,
+      ChatMessageBackgroundStyle.frosted,
+    ]) {
+      await settings.setChatMessageBackgroundStyle(style);
+      for (final wallpaper in [false, true]) {
+        final code = await _mount(
+          tester,
+          settings,
+          ThemePalettes.defaultPalette.light,
+          wallpaper: wallpaper,
+          source: '`inline`\n\n$_source',
+        );
+        final capsule = tester.widget<InlineCodeCapsule>(
+          find.byType(InlineCodeCapsule),
+        );
+        expect(capsule.style.color, code.theme.colors.ink);
+        final bubble = bubbleColor.withValues(
+          alpha: style == ChatMessageBackgroundStyle.solid ? 1 : .98,
+        );
+        for (final wallpaperColor in [Colors.white, Colors.black]) {
+          final background = Color.alphaBlend(
+            capsule.backgroundColor,
+            Color.alphaBlend(bubble, wallpaperColor),
+          );
+          expect(
+            _contrast(capsule.style.color!, background),
+            greaterThanOrEqualTo(4.5),
+          );
+        }
+      }
+    }
+  });
+
+  testWidgets('legacy code prefers ink readable across a translucent bubble', (
+    tester,
+  ) async {
+    final settings = SettingsProvider(createBusinessTestPreferences());
+    addTearDown(settings.dispose);
+    await settings.loaded;
+    await settings.setUseLegacyInlineCodeStyle(true);
+    await settings.setChatMessageBackgroundStyle(
+      ChatMessageBackgroundStyle.frosted,
+    );
+    final scheme = ThemePalettes.defaultPalette.light;
+    for (final background in [0xff303030, null]) {
+      final overrides = ChatBubbleStyleOverrides(
+        backgroundArgbLight: background,
+        textArgbLight: 0xffffffff,
+        frostedOpacity: .70,
+      );
+      await settings.setChatBubbleStyleOverrides(overrides);
+      final code = await _mount(
+        tester,
+        settings,
+        scheme,
+        source: '`inline`\n\n$_source',
+      );
+      final capsule = tester.widget<InlineCodeCapsule>(
+        find.byType(InlineCodeCapsule),
+      );
+      expect(capsule.style.color, code.theme.colors.ink);
+      final bubble = resolveBubbleStyle(
+        scheme,
+        scheme.brightness,
+        ChatMessageBackgroundStyle.frosted,
+        overrides,
+      ).background;
+      for (final wallpaper in [Colors.black, Colors.white]) {
+        final surface = Color.alphaBlend(
+          capsule.backgroundColor,
+          Color.alphaBlend(bubble, wallpaper),
+        );
+        expect(
+          _contrast(capsule.style.color!, surface),
+          greaterThanOrEqualTo(4.5),
+        );
+      }
+    }
+  });
+
+  testWidgets('legacy inline code keeps readable ink on a dark export card', (
+    tester,
+  ) async {
+    final settings = SettingsProvider(createBusinessTestPreferences());
+    addTearDown(settings.dispose);
+    await settings.loaded;
+    await settings.setUseLegacyInlineCodeStyle(true);
+    await settings.setChatMessageBackgroundStyle(
+      ChatMessageBackgroundStyle.solid,
+    );
+    const overrides = ChatBubbleStyleOverrides(
+      backgroundArgbDark: 0xff181818,
+      textArgbDark: 0xff999999,
+      solidOpacity: .10,
+    );
+    await settings.setChatBubbleStyleOverrides(overrides);
+    final scheme = ThemePalettes.defaultPalette.dark;
+    final card = AppSemanticColors.dark(scheme).surfaceCard;
+    final code = await _mount(
+      tester,
+      settings,
+      scheme,
+      exporting: true,
+      wallpaper: false,
+      canvasColor: card,
+      source: '`inline`\n\n$_source',
+    );
+    final capsule = tester.widget<InlineCodeCapsule>(
+      find.byType(InlineCodeCapsule),
+    );
+    final bubble = resolveBubbleStyle(
+      scheme,
+      scheme.brightness,
+      ChatMessageBackgroundStyle.solid,
+      overrides,
+    ).background;
+    final surface = Color.alphaBlend(
+      capsule.backgroundColor,
+      Color.alphaBlend(bubble, card),
+    );
+    expect(capsule.style.color, code.theme.colors.ink);
+    expect(_contrast(capsule.style.color!, surface), greaterThanOrEqualTo(4.5));
+  });
+
   testWidgets(
     'custom background changes notify even when surface kind stays equal',
     (tester) async {
@@ -659,7 +1062,7 @@ Code
       final child = Builder(
         builder: (context) {
           builds++;
-          resolved = MarkdownSurfaceScope.maybeOf(context)?.customBackground;
+          resolved = MarkdownSurfaceScope.maybeOf(context)?.backgroundColor;
           return const SizedBox();
         },
       );
@@ -668,7 +1071,8 @@ Code
           valueListenable: background,
           builder: (_, color, _) => MarkdownSurfaceScope(
             kind: MarkdownSurfaceKind.solid,
-            customBackground: color,
+            backgroundColor: color,
+            hasCustomBackground: true,
             child: child,
           ),
         ),

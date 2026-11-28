@@ -10,6 +10,7 @@ import 'package:Kelivo/shared/markdown/citation_syntax.dart';
 import 'package:Kelivo/shared/markdown/highlight_adapter.dart';
 import 'package:Kelivo/shared/markdown/link_image_handlers.dart';
 import 'package:Kelivo/shared/markdown/markdown_image_sources.dart';
+import 'package:Kelivo/shared/markdown/markdown_surface_scope.dart';
 import 'package:Kelivo/shared/markdown/markdown_with_code_highlight.dart';
 import 'package:Kelivo/shared/markdown/math_adapter.dart';
 import 'package:Kelivo/shared/widgets/export_capture_scope.dart';
@@ -56,10 +57,15 @@ List<MarkdownNode> nodes(MarkdownNode root) {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   for (final dark in [false, true]) {
-    for (final wallpaper in [false, true]) {
+    for (final (backdrop, surface) in const [
+      (MarkstreamBackdrop.plain, null),
+      (MarkstreamBackdrop.wallpaper, null),
+      (MarkstreamBackdrop.frostedBubble, MarkdownSurfaceKind.frosted),
+      (MarkstreamBackdrop.solidBubble, MarkdownSurfaceKind.solid),
+    ]) {
       for (final streaming in [false, true]) {
         testWidgets('inline code style switches live and preserves content: '
-            'dark=$dark wallpaper=$wallpaper streaming=$streaming', (
+            'dark=$dark backdrop=$backdrop streaming=$streaming', (
           tester,
         ) async {
           final settings = SettingsProvider(createBusinessTestPreferences());
@@ -78,18 +84,28 @@ void main() {
             ),
           );
           await tester.pumpWidget(
-            host(child, settings: settings, dark: dark, wallpaper: wallpaper),
+            host(
+              surface == null
+                  ? child
+                  : MarkdownSurfaceScope(kind: surface, child: child),
+              settings: settings,
+              dark: dark,
+              wallpaper: backdrop != MarkstreamBackdrop.plain,
+            ),
           );
           await tester.pumpAndSettle();
           final view = find.byType(MarkstreamView);
           final state = tester.state(view);
           final current = tester.widget<MarkstreamView>(view).theme!;
-          InlineCodeCapsule keyboard() => tester.widget<InlineCodeCapsule>(
-            find.byWidgetPredicate(
-              (widget) => widget is InlineCodeCapsule && widget.text == 'Ctrl',
-            ),
-          );
-          final originalKeyboard = keyboard();
+          expect(current.backdrop, backdrop);
+          InlineCodeCapsule capsule(String text) =>
+              tester.widget<InlineCodeCapsule>(
+                find.byWidgetPredicate(
+                  (widget) =>
+                      widget is InlineCodeCapsule && widget.text == text,
+                ),
+              );
+          final originalKeyboard = capsule('Ctrl');
           expect(current.inlineCode.text.height, 1);
           expect(current.inlineCode.borderColor, Colors.transparent);
 
@@ -100,7 +116,7 @@ void main() {
             final updated = tester.widget<MarkstreamView>(view).theme!;
             expect(tester.state(view), same(state));
             expect(updated.copyWith(inlineCode: current.inlineCode), current);
-            final key = keyboard();
+            final key = capsule('Ctrl');
             expect(
               (
                 key.style,
@@ -121,12 +137,10 @@ void main() {
             if (enabled) {
               expect(updated.inlineCode.text.height, 1.4);
               expect(updated.inlineCode.borderColor.a, greaterThan(0));
-              if (wallpaper) {
-                expect(
-                  updated.inlineCode.backgroundColor,
-                  updated.colors.fillBlock,
-                );
-              }
+              expect(
+                capsule(code).backgroundColor,
+                dark ? Colors.white12 : const Color(0x66F1F3F5),
+              );
             } else {
               expect(updated, current);
             }
@@ -252,17 +266,17 @@ void main() {
   });
   test(
     'highlight trees survive aliases and themes, and errors retain source',
-    () {
+    () async {
       debugResetHighlightNodeCache();
       const highlighter = KelivoCodeHighlighter();
       const source = 'const value = 42;';
-      final light = highlighter.highlight(
+      final light = await highlighter.highlight(
         source,
         language: 'js',
         style: const TextStyle(fontSize: 13),
         brightness: Brightness.light,
       );
-      final dark = highlighter.highlight(
+      final dark = await highlighter.highlight(
         source,
         language: 'javascript',
         style: const TextStyle(fontSize: 13),
@@ -272,24 +286,22 @@ void main() {
       expect(dark.toPlainText(), source);
       expect(debugHighlightParseCount, 1);
       expect(
-        highlighter
-            .highlight(
-              source,
-              language: 'unknown-language',
-              style: const TextStyle(),
-              brightness: Brightness.dark,
-            )
-            .toPlainText(),
+        (await highlighter.highlight(
+          source,
+          language: 'unknown-language',
+          style: const TextStyle(),
+          brightness: Brightness.dark,
+        )).toPlainText(),
         source,
       );
     },
   );
-  test('SVG reuses styled XML syntax trees', () {
+  test('SVG reuses styled XML syntax trees', () async {
     debugResetHighlightNodeCache();
     const highlighter = KelivoCodeHighlighter();
     const code = '<svg><rect /></svg>';
     for (final language in ['svg', 'xml']) {
-      final span = highlighter.highlight(
+      final span = await highlighter.highlight(
         code,
         language: language,
         style: const TextStyle(),
@@ -300,51 +312,57 @@ void main() {
     }
     expect(debugHighlightParseCount, 1);
   });
-  test('cached syntax resolves platform weights without changing source', () {
-    debugResetHighlightNodeCache();
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    const source = '**strong** and *italic*';
-    for (final platform in [
-      TargetPlatform.android,
-      TargetPlatform.iOS,
-      TargetPlatform.macOS,
-    ]) {
-      debugDefaultTargetPlatformOverride = platform;
-      for (final brightness in Brightness.values) {
-        for (final wallpaper in [false, true]) {
-          final span = KelivoCodeHighlighter(wallpaper: wallpaper).highlight(
-            source,
-            language: 'markdown',
-            style: TextStyle(fontWeight: AppFontWeights.semibold),
-            brightness: brightness,
-          );
-          final pending = [...?span.children];
-          final weights = <FontWeight>[];
-          var italic = false;
-          while (pending.isNotEmpty) {
-            final node = pending.removeLast();
-            if (node.style?.fontWeight case final weight?) weights.add(weight);
-            italic |= node.style?.fontStyle == FontStyle.italic;
-            if (node is TextSpan) pending.addAll(node.children ?? const []);
+  test(
+    'cached syntax resolves platform weights without changing source',
+    () async {
+      debugResetHighlightNodeCache();
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const source = '**strong** and *italic*';
+      for (final platform in [
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+        TargetPlatform.macOS,
+      ]) {
+        debugDefaultTargetPlatformOverride = platform;
+        for (final brightness in Brightness.values) {
+          for (final wallpaper in [false, true]) {
+            final span = await KelivoCodeHighlighter(wallpaper: wallpaper)
+                .highlight(
+                  source,
+                  language: 'markdown',
+                  style: TextStyle(fontWeight: AppFontWeights.semibold),
+                  brightness: brightness,
+                );
+            final pending = [...?span.children];
+            final weights = <FontWeight>[];
+            var italic = false;
+            while (pending.isNotEmpty) {
+              final node = pending.removeLast();
+              if (node.style?.fontWeight case final weight?) {
+                weights.add(weight);
+              }
+              italic |= node.style?.fontStyle == FontStyle.italic;
+              if (node is TextSpan) pending.addAll(node.children ?? const []);
+            }
+            expect(span.toPlainText(), source);
+            expect(weights, isNotEmpty);
+            expect(
+              weights,
+              everyElement(
+                platform == TargetPlatform.android
+                    ? FontWeight.w500
+                    : FontWeight.w700,
+              ),
+            );
+            expect(italic, isTrue);
+            // The caller's style is already normalized; do not reduce it again.
+            expect(span.style!.fontWeight, AppFontWeights.semibold);
           }
-          expect(span.toPlainText(), source);
-          expect(weights, isNotEmpty);
-          expect(
-            weights,
-            everyElement(
-              platform == TargetPlatform.android
-                  ? FontWeight.w500
-                  : FontWeight.w700,
-            ),
-          );
-          expect(italic, isTrue);
-          // The caller's style is already normalized; do not reduce it again.
-          expect(span.style!.fontWeight, AppFontWeights.semibold);
         }
       }
-    }
-    expect(debugHighlightParseCount, 1);
-  });
+      expect(debugHighlightParseCount, 1);
+    },
+  );
   test('math normalization repairs visuals and preserves color arguments', () {
     expect(normalizeMathTex(r'\# + #'), r'\# + \#');
     expect(

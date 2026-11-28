@@ -1,15 +1,28 @@
+import '../services/media/fal_model_catalog.dart';
+import '../services/media/replicate_models.dart';
+import '../services/media/modelscope_models.dart';
+import '../models/image_upload_quality.dart';
+export '../models/image_upload_quality.dart';
+import '../models/attachment_retention.dart';
+import '../models/native_compaction.dart';
+import '../../l10n/app_language.dart';
+import '../models/compression_config.dart';
 import '../services/auth/provider_oauth_service.dart';
 import '../models/mobile_background_settings.dart';
+import '../models/sidebar_layout.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'dart:collection';
+import 'package:collection/collection.dart' show DeepCollectionEquality;
 import 'dart:io';
 import 'package:socks5_proxy/socks_client.dart' as socks;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'dart:async';
 import 'dart:convert';
+
+import '../models/request_budget.dart';
 import 'package:path/path.dart' as p;
 import '../services/search/search_service.dart';
 import '../services/search/web_fetch_service.dart';
@@ -21,11 +34,12 @@ import '../services/logging/context_logger.dart';
 import '../services/logging/flutter_logger.dart';
 import '../services/learning_mode_store.dart';
 import '../models/api_keys.dart';
+import '../models/avatar_config.dart';
 import '../models/backup.dart';
 import '../models/compress_context_options.dart';
-import '../models/image_generation_context.dart';
 import '../models/auto_retry_options.dart';
 import '../models/provider_group.dart';
+import '../models/provider_balance_refresh_interval.dart';
 import '../services/haptics.dart';
 import '../services/api/retry_policy.dart';
 import '../services/screen_wakelock.dart';
@@ -33,14 +47,19 @@ import '../../utils/app_directories.dart';
 import '../../utils/sandbox_path_resolver.dart';
 import '../../utils/avatar_cache.dart';
 import '../models/assistant.dart';
-import '../models/memory_entry.dart';
 import '../models/model_spec.dart';
+import '../models/media_creation.dart';
 import '../models/reasoning_request.dart';
+import '../services/model_spec/model_list_metadata_cache.dart';
 import '../services/model_spec/model_spec_resolver.dart';
+import '../services/model_spec/ollama_model_service.dart';
 import '../../utils/provider_grouping_logic.dart';
 import '../../utils/brand_assets.dart';
 import '../../utils/image_compressor.dart';
 import '../database/business_preferences.dart';
+import '../database/business_settings_router.dart';
+import '../services/backup/backup_secure_password_store.dart';
+import '../services/backup/backup_encryption.dart';
 import '../services/backup/backup_cancel_token.dart';
 import '../services/memory/memory_prompts.dart';
 import '../services/memory/memory_trace.dart';
@@ -48,8 +67,11 @@ import '../../theme/palettes.dart';
 import '../../theme/custom_theme.dart';
 import '../../theme/chat_bubble_style.dart';
 import '../models/tool_schema_override.dart';
+import '../models/translation_language.dart';
 import '../services/app_exit_flush.dart';
 import '../services/linux_window_service.dart';
+import '../services/provider_balance_refresh.dart';
+import '../../desktop/desktop_startup_service.dart';
 
 // Desktop: topic list position
 enum DesktopTopicPosition { left, right }
@@ -69,8 +91,6 @@ enum DesktopMessageNavButtonsMode {
 // Mobile: message navigation buttons visibility mode
 enum MobileMessageNavButtonsMode { always, scroll, never }
 
-enum ImageUploadQuality { original, high, balanced, saver, custom }
-
 class SettingsProvider extends ChangeNotifier {
   static const String _providersOrderKey = 'providers_order_v1';
   static const String _providerGroupsKey =
@@ -84,21 +104,25 @@ class SettingsProvider extends ChangeNotifier {
   static const String providerUngroupedGroupKey = '__ungrouped__';
   static const List<String> _builtInProviderKeysInOrder = [
     'OpenAI',
-    'SiliconFlow',
     'Gemini',
+    'STA1N API',
     'OpenRouter',
-    'Vercel',
     'KelivoIN',
-    'Tensdaq',
+    '10dian-API',
     'DeepSeek',
+    'SiliconFlow',
     'AIhubmix',
     '随想AI中转站',
     'MaruCode',
+    '砂糖酒馆',
+    'Vercel',
+    'Tensdaq',
     'Aliyun',
     'Zhipu AI',
     'Claude',
     'Grok',
     'ByteDance',
+    'fal',
   ];
   static const Set<String> _builtInProviderKeys = {
     ..._builtInProviderKeysInOrder,
@@ -124,6 +148,7 @@ class SettingsProvider extends ChangeNotifier {
   static const int defaultQuickModelSlotCount = 2;
   static const String _perChatModelEnabledKey = 'per_chat_model_enabled_v1';
   static const String _titleModelKey = 'title_model_v1';
+  static const String _promptEnhancePromptKey = 'prompt_enhance_prompt_v1';
   static const String _titleGenerationEnabledKey =
       'title_generation_enabled_v1';
   static const String _titlePromptKey = 'title_prompt_v1';
@@ -131,18 +156,17 @@ class SettingsProvider extends ChangeNotifier {
   static const String _ocrPromptKey = 'ocr_prompt_v1';
   static const String _summaryModelKey = 'summary_model_v1';
   static const String _summaryPromptKey = 'summary_prompt_v1';
-  static const String _imageContextModelKey = 'image_context_model_v1';
-  static const String _imageContextInheritanceModeKey =
-      'image_context_inheritance_mode_v1';
   static const String _suggestionModelKey = 'suggestion_model_v1';
   static const String _suggestionGenerationEnabledKey =
       'suggestion_generation_enabled_v1';
   static const String _suggestionPromptKey = 'suggestion_prompt_v1';
   static const String _suggestionInsertOnTapOnlyKey =
       'suggestion_insert_on_tap_only_v1';
+  static const String _compressionDefaultsKey = 'compression_defaults_v1';
   static const String _compressModelKey = 'compress_model_v1';
   static const String _compressPromptKey = 'compress_prompt_v1';
   static const String _compressLimitModeKey = 'compress_limit_mode_v1';
+  static const String _nativeCompressionKey = 'native_compression_v1';
   static const String _compressNewConversationKey = 'compress_new_conversation';
   static const String _compressKeepUserMessagesKey =
       'compress_keep_user_messages_v1';
@@ -204,8 +228,6 @@ class SettingsProvider extends ChangeNotifier {
   static const int maxMemoryMigrationBatchSize = 24;
   static const String _memoryInjectionMaxItemsKey =
       'memory_injection_max_items_v1';
-  static const String _memoryFullInjectionTypesKey =
-      'memory_full_injection_types_v1';
   static const int defaultMemoryInjectionMaxItems = 10;
   static const int minMemoryInjectionMaxItems = 1;
   static const int maxMemoryInjectionMaxItems = 100;
@@ -229,6 +251,9 @@ class SettingsProvider extends ChangeNotifier {
   static const String _displayShowThinkingCardsKey =
       'display_show_thinking_cards_v1';
   static const String _displayShowToolCardsKey = 'display_show_tool_cards_v1';
+  static const String _inlineChatImagesKey = 'display_inline_chat_images_v1';
+  static const String _showChatImageInfoKey = 'display_chat_image_info_v1';
+  static const String _showChatImageLinkKey = 'display_chat_image_link_v1';
   static const String _displayShowProducedFilesKey =
       'display_show_produced_files_v1';
   static const String _displayShowReasoningLevelBadgeKey =
@@ -298,6 +323,8 @@ class SettingsProvider extends ChangeNotifier {
   static const String _displayLongPasteAsFileThresholdKey =
       'display_long_paste_as_file_threshold_v1';
   static const String _desktopSendShortcutKey = 'desktop_send_shortcut_v1';
+  static const String _displayDesktopFullWidthChatKey =
+      'display_desktop_full_width_chat_v1';
   static const String _displayChatFontScaleKey = 'display_chat_font_scale_v1';
   static const String _displayAutoScrollEnabledKey =
       'display_auto_scroll_enabled_v1';
@@ -313,6 +340,8 @@ class SettingsProvider extends ChangeNotifier {
       'display_enable_math_rendering_v1';
   static const String _displayUseLegacyInlineCodeStyleKey =
       'display_use_legacy_inline_code_style_v1';
+  static const String _displayUseLegacyCodeBlockStyleKey =
+      'display_use_legacy_code_block_style_v1';
   static const String _displayEnableUserMarkdownKey =
       'display_enable_user_markdown_v1';
   static const String _displayEnableReasoningMarkdownKey =
@@ -353,6 +382,8 @@ class SettingsProvider extends ChangeNotifier {
       'display_use_layered_surfaces_v1';
   static const String _displayUseLayeredSheetTilesKey =
       'display_use_layered_sheet_tiles_v1';
+  static const String _displayShowAssistantBodyBubbleKey =
+      'display_show_assistant_body_bubble_v1';
   static const String _displayAssistantBubbleFitContentKey =
       'display_assistant_bubble_fit_content_v1';
   static const String _displayAssistantBubbleSplitParagraphsKey =
@@ -363,6 +394,8 @@ class SettingsProvider extends ChangeNotifier {
       'chat_bubble_style_overrides_v1';
   static const String _userChatBubbleStyleOverridesKey =
       'chat_bubble_style_overrides_user_v1';
+  static const String _thinkingToolCardStyleKey =
+      'chat_bubble_style_thinking_tool_card_v1';
   static const String _toolSchemaOverridesKey = 'tool_schema_overrides_v1';
   static const String _mobileAssistantEditTabOrderKey =
       'mobile_assistant_edit_tab_order_v1';
@@ -411,6 +444,8 @@ class SettingsProvider extends ChangeNotifier {
       'one_tap_message_translation_target_lang_v1';
   static const String _inputTranslationEnabledKey =
       'input_translation_enabled_v1';
+  static const String _translateVisibleLanguageCodesKey =
+      'translate_visible_language_codes_v1';
   static const String _ocrEnabledKey = 'ocr_enabled_v1';
   static const String _learningModeEnabledKey = 'learning_mode_enabled_v1';
   static const String _learningModePromptKey = 'learning_mode_prompt_v1';
@@ -566,13 +601,25 @@ class SettingsProvider extends ChangeNotifier {
   bool _useLayeredSheetTiles = false;
   bool get useLayeredSheetTiles => _useLayeredSheetTiles;
 
+  bool _showAssistantBodyBubble = true;
+  bool get assistantBodyBubbleVisible =>
+      _chatMessageBackgroundStyle != ChatMessageBackgroundStyle.defaultStyle &&
+      _showAssistantBodyBubble;
+
+  // The default style supports both layout options even though its body is bare.
+  bool get assistantBubbleLayoutEnabled =>
+      _chatMessageBackgroundStyle == ChatMessageBackgroundStyle.defaultStyle ||
+      _showAssistantBodyBubble;
+
   // When on, assistant bubbles hug their text instead of spanning the row.
   bool _assistantBubbleFitContent = false;
-  bool get assistantBubbleFitContent => _assistantBubbleFitContent;
+  bool get assistantBubbleFitContent =>
+      assistantBubbleLayoutEnabled && _assistantBubbleFitContent;
 
   // When on, blank lines split assistant text into one bubble per paragraph.
   bool _assistantBubbleSplitParagraphs = false;
-  bool get assistantBubbleSplitParagraphs => _assistantBubbleSplitParagraphs;
+  bool get assistantBubbleSplitParagraphs =>
+      assistantBubbleLayoutEnabled && _assistantBubbleSplitParagraphs;
 
   // Desktop UI persisted state
   double _desktopSidebarWidth = 240;
@@ -589,6 +636,31 @@ class SettingsProvider extends ChangeNotifier {
   Map<String, ProviderConfig> _providerConfigs = {};
   Map<String, ProviderConfig> get providerConfigs =>
       Map.unmodifiable(_providerConfigs);
+  static const _defaultBalanceRefreshOnReply = true;
+  int _balanceRefreshInterval = 0;
+  bool _balanceRefreshOnReply = _defaultBalanceRefreshOnReply;
+  int get balanceRefreshInterval => _balanceRefreshInterval;
+  bool get balanceRefreshOnReply => _balanceRefreshOnReply;
+  StreamSubscription<String>? _mediaBalanceSubscription;
+  ProviderBalanceRefresh? _balanceRefresh;
+  ProviderBalanceRefresh get balanceRefresh =>
+      _balanceRefresh ??= ProviderBalanceRefresh(this);
+
+  int balanceRefreshIntervalFor(ProviderConfig config) =>
+      config.balanceRefreshInterval ?? _balanceRefreshInterval;
+
+  bool balanceRefreshOnReplyFor(ProviderConfig config) =>
+      config.balanceRefreshOnReply ?? _balanceRefreshOnReply;
+
+  void refreshBalanceAfterReply(String providerKey) {
+    final config = getProviderConfig(providerKey);
+    if (config.enabled &&
+        config.balanceEnabled == true &&
+        balanceRefreshOnReplyFor(config)) {
+      balanceRefresh.replyFinished(providerKey);
+    }
+  }
+
   bool get hasAnyActiveModel => _providerConfigs.values.any(
     (c) => c.enabled && c.enabledModels.isNotEmpty,
   );
@@ -635,6 +707,9 @@ class SettingsProvider extends ChangeNotifier {
   ];
   List<SearchServiceOptions> get searchServices =>
       List.unmodifiable(_searchServices);
+  final _searchServiceAvatars = <String, AvatarConfig>{};
+  AvatarConfig? searchServiceAvatar(String serviceId) =>
+      _searchServiceAvatars[serviceId];
   SearchCommonOptions _searchCommonOptions = const SearchCommonOptions();
   SearchCommonOptions get searchCommonOptions => _searchCommonOptions;
   int _searchServiceSelected = 0;
@@ -674,14 +749,23 @@ class SettingsProvider extends ChangeNotifier {
   int _appLaunchCount = 0;
   int get appLaunchCount => _appLaunchCount;
 
-  SettingsProvider(this._preferences, {this.onProviderModelsRetired}) {
+  SettingsProvider(
+    this._preferences, {
+    this.onProviderModelsRetired,
+    Stream<String>? mediaOutputsSaved,
+    this.backupPasswordStore = const BackupSecurePasswordStore(),
+  }) {
+    _mediaBalanceSubscription = mediaOutputsSaved?.listen(
+      refreshBalanceAfterReply,
+    );
     ProviderOAuthService.instance.bind(this);
     _appLocaleTag = _readAppLocaleTag(_preferences);
     _loaded = _load();
   }
 
   SettingsProvider._withoutLoad(this._preferences)
-    : onProviderModelsRetired = null,
+    : backupPasswordStore = const BackupSecurePasswordStore(),
+      onProviderModelsRetired = null,
       _loaded = Future<void>.value();
 
   final BusinessPreferences _preferences;
@@ -693,6 +777,8 @@ class SettingsProvider extends ChangeNotifier {
     final prefs = _preferences;
     await prefs.load();
     final localPreferences = await SharedPreferences.getInstance();
+    await OllamaModelService.instance.ensureLoaded();
+    await ModelListMetadataCache.instance.ensureLoaded();
     _providersOrder = prefs.getStringList(_providersOrderKey) ?? [];
     final m = prefs.getString(_themeModeKey);
     switch (m) {
@@ -709,6 +795,11 @@ class SettingsProvider extends ChangeNotifier {
     _useDynamicColor = prefs.getBool(_useDynamicColorKey) ?? true;
     _loadCustomThemes(prefs);
     final cfgStr = prefs.getString(_providerConfigsKey);
+    _balanceRefreshInterval =
+        prefs.getInt(BusinessKeyRegistry.balanceRefreshIntervalKey) ?? 0;
+    _balanceRefreshOnReply =
+        prefs.getBool(BusinessKeyRegistry.balanceRefreshOnReplyKey) ??
+        _defaultBalanceRefreshOnReply;
     if (cfgStr != null && cfgStr.isNotEmpty) {
       try {
         final raw = jsonDecode(cfgStr) as Map<String, dynamic>;
@@ -796,6 +887,13 @@ class SettingsProvider extends ChangeNotifier {
         _titleModelId = parts.sublist(1).join('::');
       }
     }
+    for (final slot in CreationModelSlot.values) {
+      if (prefs.getString(slot.settingKey) case final key?) {
+        _creationModelKeys[slot] = key;
+      }
+    }
+    _promptEnhancePrompt =
+        prefs.getString(_promptEnhancePromptKey) ?? defaultPromptEnhancePrompt;
     _perChatModelEnabled = prefs.getBool(_perChatModelEnabledKey) ?? false;
     _titleGenerationEnabled = prefs.getBool(_titleGenerationEnabledKey) ?? true;
     // load title prompt
@@ -832,6 +930,12 @@ class SettingsProvider extends ChangeNotifier {
     }
     _inputTranslationEnabled =
         prefs.getBool(_inputTranslationEnabledKey) ?? true;
+    final visibleLanguages = _translationLanguagesForCodes(
+      prefs.getStringList(_translateVisibleLanguageCodesKey) ?? const [],
+    );
+    _visibleTranslationLanguages = visibleLanguages.isEmpty
+        ? supportedLanguages
+        : visibleLanguages;
     // load OCR model
     final ocrSel = prefs.getString(_ocrModelKey);
     if (ocrSel != null && ocrSel.contains('::')) {
@@ -863,17 +967,6 @@ class SettingsProvider extends ChangeNotifier {
     _summaryPrompt = (summaryp == null || summaryp.trim().isEmpty)
         ? defaultSummaryPrompt
         : summaryp;
-    final imageContextSel = prefs.getString(_imageContextModelKey);
-    if (imageContextSel != null && imageContextSel.contains('::')) {
-      final parts = imageContextSel.split('::');
-      if (parts.length >= 2) {
-        _imageContextModelProvider = parts[0];
-        _imageContextModelId = parts.sublist(1).join('::');
-      }
-    }
-    _imageContextInheritanceMode = ImageContextInheritanceModeCodec.fromStorage(
-      prefs.getString(_imageContextInheritanceModeKey),
-    );
     // load chat suggestion model
     final suggestionSel = prefs.getString(_suggestionModelKey);
     if (suggestionSel != null && suggestionSel.contains('::')) {
@@ -907,6 +1000,12 @@ class SettingsProvider extends ChangeNotifier {
         ? defaultCompressPrompt
         : compressp;
     final compressModeName = prefs.getString(_compressLimitModeKey);
+    final nativeCompression = prefs.getString(_nativeCompressionKey);
+    if (nativeCompression != null) {
+      _nativeCompression = NativeCompressionPreferences.fromJson(
+        Map<String, dynamic>.from(jsonDecode(nativeCompression) as Map),
+      );
+    }
     _compressLimitMode = CompressContextLimitMode.values.firstWhere(
       (mode) => mode.name == compressModeName,
       orElse: () => CompressContextLimitMode.keepRecent,
@@ -917,6 +1016,25 @@ class SettingsProvider extends ChangeNotifier {
     _compressMaxChars =
         prefs.getInt(_compressMaxCharsKey) ??
         CompressContextOptions.defaultMaxChars;
+    final compressionDefaults = prefs.getString(_compressionDefaultsKey);
+    if (compressionDefaults != null) {
+      _compressionDefaults = CompressionConfig.fromJson(
+        Map<String, dynamic>.from(jsonDecode(compressionDefaults) as Map),
+      );
+    } else {
+      _compressionDefaults = CompressionConfig(
+        templateId: _compressPrompt == defaultCompressPrompt
+            ? 'general'
+            : 'original',
+        keepRecentUserTurns: _compressKeepUserMessages ?? 6,
+        providerId: _compressModelProvider,
+        modelId: _compressModelId,
+      );
+      await prefs.setString(
+        _compressionDefaultsKey,
+        jsonEncode(_compressionDefaults.toJson()),
+      );
+    }
     // learning mode
     _learningModeEnabled = prefs.getBool(_learningModeEnabledKey) ?? false;
     final lmp = prefs.getString(_learningModePromptKey);
@@ -1029,15 +1147,10 @@ class SettingsProvider extends ChangeNotifier {
         (prefs.getInt(_memoryInjectionMaxItemsKey) ??
                 defaultMemoryInjectionMaxItems)
             .clamp(minMemoryInjectionMaxItems, maxMemoryInjectionMaxItems);
-    final fullInjectionTypes =
-        prefs.getStringList(_memoryFullInjectionTypesKey) ?? const <String>[];
-    _memoryFullInjectionTypes = Set<MemoryType>.unmodifiable(
-      MemoryType.values.where(
-        (type) => fullInjectionTypes.contains(MemoryEntry.typeToString(type)),
-      ),
-    );
 
     // display settings
+    _desktopFullWidthChat =
+        prefs.getBool(_displayDesktopFullWidthChatKey) ?? false;
     _showUserAvatar = prefs.getBool(_displayShowUserAvatarKey) ?? true;
     _showModelIcon = prefs.getBool(_displayShowModelIconKey) ?? true;
     _showModelNameTimestamp =
@@ -1060,6 +1173,9 @@ class SettingsProvider extends ChangeNotifier {
         prefs.getBool(_displayShowUserMessageActionsKey) ?? true;
     _showThinkingCards = prefs.getBool(_displayShowThinkingCardsKey) ?? true;
     _showToolCards = prefs.getBool(_displayShowToolCardsKey) ?? true;
+    _inlineChatImages = prefs.getBool(_inlineChatImagesKey) ?? false;
+    _showChatImageInfo = prefs.getBool(_showChatImageInfoKey) ?? true;
+    _showChatImageLink = prefs.getBool(_showChatImageLinkKey) ?? true;
     _showProducedFiles = prefs.getBool(_displayShowProducedFilesKey) ?? true;
     _showReasoningLevelBadge =
         prefs.getBool(_displayShowReasoningLevelBadgeKey) ?? false;
@@ -1114,6 +1230,28 @@ class SettingsProvider extends ChangeNotifier {
     _showAppUpdates = prefs.getBool(_displayShowAppUpdatesKey) ?? true;
     _keepSidebarOpenOnAssistantTap =
         prefs.getBool(_displayKeepSidebarOpenOnAssistantTapKey) ?? false;
+    _mobileSidebarLayout = SidebarLayout.fromPreferences(
+      prefs.getString(BusinessKeyRegistry.mobileSidebarStyleKey),
+      prefs.getStringList(BusinessKeyRegistry.mobileSidebarBlockOrderKey),
+    );
+    _mobileSidebarEntries = decodeSidebarEntries(
+      prefs.getString(BusinessKeyRegistry.mobileSidebarEntriesKey),
+      defaultMobileSidebarEntries,
+    );
+    _mediaEntrySeen =
+        prefs.getBool(BusinessKeyRegistry.mediaEntrySeenKey) ?? false;
+    _desktopRailEntries = decodeSidebarEntries(
+      prefs.getString(BusinessKeyRegistry.desktopRailEntriesKey),
+      defaultDesktopSidebarEntries,
+    );
+    _showSidebarCustomizeInMore =
+        prefs.getBool(BusinessKeyRegistry.mobileSidebarShowCustomizeKey) ??
+        true;
+    _hideSidebarSingleAssistant =
+        prefs.getBool(
+          BusinessKeyRegistry.mobileSidebarHideSingleAssistantKey,
+        ) ??
+        false;
     _keepSidebarOpenOnTopicTap =
         prefs.getBool(_displayKeepSidebarOpenOnTopicTapKey) ?? false;
     _keepAssistantListExpandedOnSidebarClose =
@@ -1131,6 +1269,9 @@ class SettingsProvider extends ChangeNotifier {
     _logElideLargePayloads = prefs.getBool(_logElideLargePayloadsKey) ?? true;
     RequestLogger.elideLargePayloads = _logElideLargePayloads;
     _logAutoDeleteDays = prefs.getInt(_logAutoDeleteDaysKey) ?? 0;
+    _attachmentRetentionDays = AttachmentRetention.days(
+      prefs.getInt(AttachmentRetention.preferenceKey),
+    );
     _logMaxSizeMB = prefs.getInt(_logMaxSizeMBKey) ?? 50;
     _appLaunchCount = prefs.getInt(_appLaunchCountKey) ?? 0;
     // Run log cleanup based on current settings
@@ -1190,6 +1331,8 @@ class SettingsProvider extends ChangeNotifier {
     _useLayeredSurfaces = prefs.getBool(_displayUseLayeredSurfacesKey) ?? false;
     _useLayeredSheetTiles =
         prefs.getBool(_displayUseLayeredSheetTilesKey) ?? false;
+    _showAssistantBodyBubble =
+        prefs.getBool(_displayShowAssistantBodyBubbleKey) ?? true;
     _assistantBubbleFitContent =
         prefs.getBool(_displayAssistantBubbleFitContentKey) ?? false;
     _assistantBubbleSplitParagraphs =
@@ -1200,6 +1343,8 @@ class SettingsProvider extends ChangeNotifier {
         prefs.getBool(_displayEnableMathRenderingKey) ?? true;
     _useLegacyInlineCodeStyle =
         prefs.getBool(_displayUseLegacyInlineCodeStyleKey) ?? false;
+    _useLegacyCodeBlockStyle =
+        prefs.getBool(_displayUseLegacyCodeBlockStyleKey) ?? true;
     _enableUserMarkdown = prefs.getBool(_displayEnableUserMarkdownKey) ?? true;
     _enableReasoningMarkdown =
         prefs.getBool(_displayEnableReasoningMarkdownKey) ?? true;
@@ -1244,6 +1389,8 @@ class SettingsProvider extends ChangeNotifier {
     _linuxHideTitleBar =
         LinuxWindowService.isSupported &&
         (localPreferences.getBool(LinuxWindowService.hideTitleBarKey) ?? false);
+
+    _desktopAutostartHidden = await DesktopStartupService.readHidden();
 
     // Desktop: tray settings (default enabled on desktop platforms)
     final trayPref = prefs.getBool(_displayDesktopShowTrayKey);
@@ -1333,6 +1480,23 @@ class SettingsProvider extends ChangeNotifier {
         // Keep null so a corrupt user key still follows assistant.
       }
     }
+    final thinkingToolCardStyleRaw = prefs.getString(_thinkingToolCardStyleKey);
+    _thinkingToolCardStyle = null;
+    if (thinkingToolCardStyleRaw != null) {
+      try {
+        if (jsonDecode(thinkingToolCardStyleRaw) case {
+          'enabled': final bool enabled,
+          'overrides': final Map<String, dynamic> overrides,
+        }) {
+          _thinkingToolCardStyle = (
+            enabled: enabled,
+            overrides: ChatBubbleStyleOverrides.fromJson(overrides),
+          );
+        }
+      } on FormatException {
+        // Malformed data follows the assistant style.
+      }
+    }
     _toolSchemaOverrides = _decodeToolSchemaOverrides(
       prefs.getString(_toolSchemaOverridesKey),
     );
@@ -1369,13 +1533,19 @@ class SettingsProvider extends ChangeNotifier {
     final searchServicesStr = prefs.getString(_searchServicesKey);
     if (searchServicesStr != null && searchServicesStr.isNotEmpty) {
       try {
-        final list = jsonDecode(searchServicesStr) as List;
-        final decoded = list
-            .map(
-              (e) => SearchServiceOptions.fromJson(e as Map<String, dynamic>),
-            )
-            .toList();
-        if (decoded.isNotEmpty) _searchServices = decoded;
+        final services = <SearchServiceOptions>[];
+        final avatars = <String, AvatarConfig>{};
+        for (final entry in jsonDecode(searchServicesStr) as List) {
+          final json = entry as Map<String, dynamic>;
+          final service = SearchServiceOptions.fromJson(json);
+          services.add(service);
+          final avatar = AvatarConfig.fromJson(json['avatar']);
+          if (avatar != null) avatars[service.id] = avatar;
+        }
+        if (services.isNotEmpty) {
+          _searchServices = services;
+          _searchServiceAvatars.addAll(avatars);
+        }
       } catch (_) {}
     }
     final searchCommonStr = prefs.getString(_searchCommonKey);
@@ -1506,24 +1676,6 @@ class SettingsProvider extends ChangeNotifier {
     }
     _backupEncryptionEnabled =
         prefs.getBool(_backupEncryptionEnabledKey) ?? false;
-    // webdav config
-    final webdavStr = prefs.getString(_webDavConfigKey);
-    if (webdavStr != null && webdavStr.isNotEmpty) {
-      try {
-        _webDavConfig = WebDavConfig.fromJson(
-          jsonDecode(webdavStr) as Map<String, dynamic>,
-        );
-      } catch (_) {}
-    }
-    // s3 config
-    final s3Str = prefs.getString(_s3ConfigKey);
-    if (s3Str != null && s3Str.isNotEmpty) {
-      try {
-        _s3Config = S3Config.fromJson(
-          jsonDecode(s3Str) as Map<String, dynamic>,
-        );
-      } catch (_) {}
-    }
     if (_providerConfigs.isEmpty) {
       // Seed a couple of sensible defaults on first launch, but do not recreate
       // providers implicitly during later reads (e.g., when switching chats).
@@ -1563,6 +1715,31 @@ class SettingsProvider extends ChangeNotifier {
     await _reloadLocalFontsIfAny();
 
     // Final cleanup pass for provider order + grouping state (best-effort).
+    // Reordering providers in the preview also persisted unused presets.
+    // Keep entries with settings, models, or a group chosen by the user.
+    var removedUnusedPreset = false;
+    for (final key in const ['Replicate', 'ModelScope', 'BytePlus']) {
+      final saved = _providerConfigs[key];
+      if (saved == null ||
+          saved.enabled ||
+          saved.apiKey.isNotEmpty ||
+          saved.modelOverrides.isNotEmpty ||
+          _providerGroupMap.containsKey(key)) {
+        continue;
+      }
+      final preset = ProviderConfig.defaultsFor(key);
+      if (listEquals(saved.models, preset.models) &&
+          const DeepCollectionEquality().equals(
+            saved.toJson(),
+            preset.toJson(),
+          )) {
+        _providerConfigs.remove(key);
+        removedUnusedPreset = true;
+      }
+    }
+    if (removedUnusedPreset) {
+      await prefs.setString(_providerConfigsKey, jsonEncode(_providerConfigs));
+    }
     if (_cleanupProviderOrderAndGrouping()) {
       try {
         await prefs.setStringList(_providersOrderKey, _providersOrder);
@@ -1642,6 +1819,17 @@ class SettingsProvider extends ChangeNotifier {
 
   // Apply global proxy to Dart IO layer; provider-level proxies take precedence at call sites.
   String _lastProxySignature = '';
+
+  /// Whether the current app proxy routes requests to this destination.
+  static bool routesThroughGlobalProxy(Uri uri) {
+    final bypass = switch (HttpOverrides.current) {
+      _ProxyHttpOverrides(:final bypassRules) ||
+      _SocksProxyHttpOverrides(:final bypassRules) => bypassRules,
+      _ => null,
+    };
+    return bypass != null && !_shouldBypassProxy(uri.host, bypass);
+  }
+
   void applyGlobalProxyOverridesIfNeeded() {
     try {
       final enabled = _globalProxyEnabled;
@@ -2164,11 +2352,13 @@ class SettingsProvider extends ChangeNotifier {
   // Desktop: right sidebar visible state
 
   // ===== App locale (UI language) =====
-  String? _appLocaleTag; // 'system', 'zh_CN', 'zh_Hant', 'en_US'
+  String? _appLocaleTag;
   static String _readAppLocaleTag(BusinessPreferences preferences) {
     final value = preferences.get(_appLocaleKey);
-    const supportedTags = {'system', 'zh_CN', 'zh_Hant', 'en_US'};
-    return value is String && supportedTags.contains(value) ? value : 'system';
+    return value is String &&
+            (value == 'system' || AppLanguage.fromTag(value) != null)
+        ? value
+        : 'system';
   }
 
   Locale get appLocale => _parseLocaleTag(_appLocaleTag ?? 'en_US');
@@ -2194,25 +2384,11 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   String _localeToTag(Locale l) {
-    final lc = l.languageCode.toLowerCase();
-    if (lc == 'zh') {
-      final script = (l.scriptCode ?? '').toLowerCase();
-      if (script == 'hant') return 'zh_Hant';
-      return 'zh_CN';
-    }
-    return 'en_US';
+    return AppLanguage.fromLocale(l).tag;
   }
 
   Locale _parseLocaleTag(String tag) {
-    switch (tag) {
-      case 'zh_CN':
-        return const Locale('zh', 'CN');
-      case 'zh_Hant':
-        return const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hant');
-      case 'en_US':
-      default:
-        return const Locale('en', 'US');
-    }
+    return (AppLanguage.fromTag(tag) ?? AppLanguage.english).locale;
   }
 
   // ===== Backup & WebDAV settings =====
@@ -2220,51 +2396,331 @@ class SettingsProvider extends ChangeNotifier {
   String? _backupEncryptionPassword;
   bool get backupEncryptionEnabled => _backupEncryptionEnabled;
 
-  /// Persist only the preference. The password stays in this app session, so
-  /// navigating away cannot silently disable encryption or lose the password.
+  final BackupSecurePasswordStore backupPasswordStore;
+  static const autoBackupEnabledKey = 'backup_auto_enabled_v1';
+  bool get autoBackupEnabled =>
+      _preferences.getBool(autoBackupEnabledKey) ?? false;
+
+  static const _verifierKey = 'backup_password_verifier_v1';
+  static const _purgeKey = 'backup_password_forget_pending_v1';
+  static const _manualRememberKey = 'backup_password_remember_manual_v1';
+  bool get _rememberForManual =>
+      _preferences.getBool(_manualRememberKey) == true;
+  bool get backupPasswordRemembered =>
+      _backupEncryptionEnabled && (_rememberForManual || autoBackupEnabled);
+  bool get hasBackupPasswordVerifier =>
+      _preferences.getString(_verifierKey)?.isNotEmpty == true;
+
+  Future<void> _verifyPassword(String password) async {
+    final saved = _preferences.getString(_verifierKey);
+    if (saved != null &&
+        saved.isNotEmpty &&
+        await BackupEncryption.passwordVerifier(password, existing: saved) !=
+            saved) {
+      throw const BackupDecryptionException();
+    }
+  }
+
+  /// A user may revoke consent while the OS credential service is offline.
+  /// Keep the revocation until deletion succeeds, even across cold starts.
+  Future<void> retryBackupPasswordRemoval() async {
+    await loaded;
+    await _preferences.runExclusiveMutation(() async {
+      if (_preferences.getBool(_purgeKey) == true &&
+          !backupPasswordRemembered) {
+        await backupPasswordStore.requireUnlocked();
+        await _finishPasswordRemoval();
+      }
+    });
+  }
+
+  Future<void> _finishPasswordRemoval() async {
+    await backupPasswordStore.forget();
+    await _preferences.remove(_purgeKey);
+  }
+
+  /// Called inside a preference mutation. Publish consent only after the
+  /// keychain confirms the write. An interrupted new enrollment can be erased.
+  Future<void> _rememberBackupPassword(
+    String? password,
+    String consentKey,
+  ) async {
+    if (!_backupEncryptionEnabled || password == null || password.isEmpty) {
+      throw const BackupCancelledException();
+    }
+    await _verifyPassword(password);
+    final verifier = hasBackupPasswordVerifier
+        ? _preferences.getString(_verifierKey)!
+        : await BackupEncryption.passwordVerifier(password);
+    final newConsent = !backupPasswordRemembered;
+    final pending = _preferences.getBool(_purgeKey) == true;
+    if (newConsent && !pending) await _preferences.setBool(_purgeKey, true);
+    try {
+      String? stored;
+      var missing = newConsent;
+      if (!newConsent) {
+        try {
+          stored = await backupPasswordStore.read();
+          missing = stored == null;
+        } on BackupKeychainUnavailable {
+          // An explicit save can authorize a write where a silent read failed.
+          // Keep using the existing credential's location in that case.
+        }
+      }
+      if (stored != password) {
+        await backupPasswordStore.remember(
+          password,
+          newConsent: missing,
+          previousRemovalPending: pending,
+        );
+      }
+    } on BackupMacKeychainAccessError catch (error) {
+      if (newConsent &&
+          !pending &&
+          error.reason == MacBackupAuthorization.cancelled) {
+        await _preferences.remove(_purgeKey);
+      }
+      rethrow;
+    }
+    await _preferences.setMany({
+      consentKey: true,
+      _purgeKey: false,
+      _verifierKey: verifier,
+    });
+    _backupEncryptionPassword = password;
+  }
+
+  Future<void> rememberBackupPassword(String password) async {
+    await loaded;
+    await _preferences
+        .runExclusiveMutation(
+          () => _rememberBackupPassword(password, _manualRememberKey),
+        )
+        .whenComplete(notifyListeners);
+  }
+
+  Future<void> _forgetBackupPassword({required bool disableAutomatic}) async {
+    final purge =
+        backupPasswordRemembered || _preferences.getBool(_purgeKey) == true;
+    await _preferences.setMany({
+      _manualRememberKey: false,
+      if (disableAutomatic) autoBackupEnabledKey: false,
+      if (purge) _purgeKey: true,
+    });
+    _backupEncryptionPassword = null;
+    if (purge) await _finishPasswordRemoval();
+  }
+
+  Future<void> forgetBackupPassword() async {
+    await loaded;
+    await _preferences
+        .runExclusiveMutation(
+          () =>
+              _forgetBackupPassword(disableAutomatic: _backupEncryptionEnabled),
+        )
+        .whenComplete(notifyListeners);
+  }
+
+  Future<void> setAutomaticBackup(bool value, {String? password}) async {
+    await loaded;
+    await _preferences
+        .runExclusiveMutation(() async {
+          if (value && _backupEncryptionEnabled) {
+            await _rememberBackupPassword(password, autoBackupEnabledKey);
+          } else if (!value &&
+              !_rememberForManual &&
+              (backupPasswordRemembered ||
+                  _preferences.getBool(_purgeKey) == true)) {
+            await _forgetBackupPassword(disableAutomatic: true);
+          } else {
+            await _preferences.setBool(autoBackupEnabledKey, value);
+            if (!value && !_rememberForManual) _backupEncryptionPassword = null;
+          }
+        })
+        .whenComplete(notifyListeners);
+  }
+
   Future<void> setBackupEncryptionPassword(String? password) async {
     if (password != null && password.isEmpty) {
       throw ArgumentError('backup_password_empty');
     }
     await loaded;
-    await _preferences.setBool(_backupEncryptionEnabledKey, password != null);
-    _backupEncryptionEnabled = password != null;
-    _backupEncryptionPassword = password;
-    notifyListeners();
+    await _preferences
+        .runExclusiveMutation(() async {
+          final wasEnabled = _backupEncryptionEnabled;
+          final wasAutomatic = autoBackupEnabled;
+          final wasRemembered = backupPasswordRemembered;
+          final enabled = password != null;
+          final verifier = password == null
+              ? ''
+              : await BackupEncryption.passwordVerifier(password);
+          BackupKeychainUnavailable? failedWrite;
+          if (wasRemembered && password != null) {
+            try {
+              await backupPasswordStore.remember(password);
+            } on BackupKeychainUnavailable catch (error) {
+              // A dismissed native authorization dialog did not change the
+              // existing item. Keep the working password and its verifier.
+              if (error is BackupMacKeychainAccessError &&
+                  error.reason == MacBackupAuthorization.cancelled) {
+                rethrow;
+              }
+              failedWrite = error;
+            }
+          }
+          final purge =
+              failedWrite != null ||
+              (!enabled &&
+                  (wasRemembered || _preferences.getBool(_purgeKey) == true));
+          await _preferences.setMany({
+            _backupEncryptionEnabledKey: enabled,
+            _verifierKey: verifier,
+            if (!enabled || failedWrite != null) _manualRememberKey: false,
+            if (wasAutomatic &&
+                (!enabled || !wasEnabled || failedWrite != null))
+              autoBackupEnabledKey: false,
+            if (purge) _purgeKey: true,
+          });
+          _backupEncryptionEnabled = enabled;
+          _backupEncryptionPassword = failedWrite == null ? password : null;
+          if (purge) {
+            try {
+              await _finishPasswordRemoval();
+            } on BackupKeychainUnavailable {
+              // Keep the original write failure and the pending revocation.
+              if (failedWrite == null) rethrow;
+            }
+          }
+          if (failedWrite != null) throw failedWrite;
+        })
+        .whenComplete(notifyListeners);
   }
 
-  /// An enabled preference without a session password must prompt or cancel;
-  /// null is returned only when the user has disabled encryption.
-  Future<String?> resolveBackupEncryptionPassword(
-    Future<String?> Function() prompt,
-  ) async {
+  Future<String?> automaticBackupPassword() async {
     await loaded;
-    if (!_backupEncryptionEnabled) return null;
-    if (_backupEncryptionPassword case final String password) return password;
-    final password = await prompt();
-    if (password == null || password.isEmpty || !_backupEncryptionEnabled) {
-      throw const BackupCancelledException();
+    return _preferences.runExclusiveMutation(() async {
+      if (!_backupEncryptionEnabled) return null;
+      if (!autoBackupEnabled) throw const BackupKeychainUnavailable();
+      return _readRememberedBackupPassword();
+    });
+  }
+
+  Future<String> _readRememberedBackupPassword() async {
+    final password = await backupPasswordStore.read();
+    if (password == null || password.isEmpty) {
+      throw const BackupKeychainUnavailable();
     }
+    if (_backupEncryptionPassword != password) await _verifyPassword(password);
     _backupEncryptionPassword = password;
     return password;
   }
 
-  WebDavConfig _webDavConfig = const WebDavConfig();
-  WebDavConfig get webDavConfig => _webDavConfig;
-  Future<void> setWebDavConfig(WebDavConfig cfg) async {
-    _webDavConfig = cfg;
-    notifyListeners();
-    final prefs = _preferences;
-    await prefs.setString(_webDavConfigKey, jsonEncode(cfg.toJson()));
+  Future<String?> resolveBackupEncryptionPassword(
+    Future<String?> Function() prompt,
+  ) async {
+    await loaded;
+    final existing = await _preferences.runExclusiveMutation(() async {
+      if (!_backupEncryptionEnabled || _backupEncryptionPassword != null) {
+        return _backupEncryptionPassword;
+      }
+      if (!backupPasswordRemembered) return null;
+      try {
+        return await _readRememberedBackupPassword();
+      } on BackupKeychainUnavailable {
+        return null;
+      } on BackupDecryptionException {
+        return null;
+      }
+    });
+    if (!_backupEncryptionEnabled) return null;
+    if (existing != null) return existing;
+    final password = await prompt();
+    return _preferences.runExclusiveMutation(() async {
+      if (password == null || password.isEmpty || !_backupEncryptionEnabled) {
+        throw const BackupCancelledException();
+      }
+      await _verifyPassword(password);
+      _backupEncryptionPassword = password;
+      return password;
+    });
   }
 
-  S3Config _s3Config = const S3Config();
-  S3Config get s3Config => _s3Config;
-  Future<void> setS3Config(S3Config cfg) async {
-    _s3Config = cfg;
+  int _webDavWrites = 0;
+  int _s3Writes = 0;
+  final _reportedInvalidBackupFields = <String>{};
+  bool get savingWebDavConfig => _webDavWrites > 0;
+  bool get savingS3Config => _s3Writes > 0;
+
+  // BusinessStartupGate loads these preferences before the first frame.
+  ({WebDavConfig webDav, S3Config s3}) get backupConfigs {
+    final webDav = WebDavConfig.fromPreference(
+      _preferences.get(_webDavConfigKey),
+      onInvalidField: (field) =>
+          _reportInvalidBackupField(_webDavConfigKey, field),
+    );
+    final s3 = S3Config.fromPreference(
+      _preferences.get(_s3ConfigKey),
+      onInvalidField: (field) => _reportInvalidBackupField(_s3ConfigKey, field),
+    );
+    if (setEquals(webDav.scope.excluded, s3.scope.excluded)) {
+      return (webDav: webDav, s3: s3);
+    }
+    // Both destinations store the shared selection. An explicit exclusion in
+    // either copy still applies if the other copy is missing or damaged.
+    final scope = webDav.scope.intersect(s3.scope);
+    return (
+      webDav: webDav.copyWith(scope: scope),
+      s3: s3.copyWith(scope: scope),
+    );
+  }
+
+  WebDavConfig get webDavConfig => backupConfigs.webDav;
+  S3Config get s3Config => backupConfigs.s3;
+
+  void _reportInvalidBackupField(String key, String? field) {
+    final name = field == null ? key : '$key.$field';
+    if (_reportedInvalidBackupFields.add(name)) {
+      debugPrint('[BackupSettings] Ignoring invalid $name.');
+    }
+  }
+
+  Future<void> updateWebDavConfig(WebDavConfig Function(WebDavConfig) edit) =>
+      _updateBackupConfigs(webDav: edit);
+
+  Future<void> updateS3Config(S3Config Function(S3Config) edit) =>
+      _updateBackupConfigs(s3: edit);
+
+  Future<void> setBackupScope(BackupScope scope) => _updateBackupConfigs(
+    webDav: (cfg) => cfg.copyWith(scope: scope),
+    s3: (cfg) => cfg.copyWith(scope: scope),
+  );
+
+  Future<void> _updateBackupConfigs({
+    WebDavConfig Function(WebDavConfig)? webDav,
+    S3Config Function(S3Config)? s3,
+  }) async {
+    if (webDav != null) _webDavWrites++;
+    if (s3 != null) _s3Writes++;
+    final write = _preferences.runExclusiveMutation(() async {
+      await _preferences.load();
+      final current = backupConfigs;
+      await _preferences.setMany({
+        if (webDav != null)
+          _webDavConfigKey: webDav(current.webDav).toJsonString(),
+        if (s3 != null) _s3ConfigKey: s3(current.s3).toJsonString(),
+      });
+    });
     notifyListeners();
-    final prefs = _preferences;
-    await prefs.setString(_s3ConfigKey, jsonEncode(cfg.toJson()));
+    try {
+      await write;
+    } catch (_) {
+      // SQLite errors can contain the bound server credentials.
+      throw const BackupSettingsSaveException();
+    } finally {
+      if (webDav != null) _webDavWrites--;
+      if (s3 != null) _s3Writes--;
+      notifyListeners();
+    }
   }
 
   Future<void> _initSearchConnectivityTests() async {
@@ -2702,6 +3158,13 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setBool(_displayUseLayeredSurfacesKey, v);
   }
 
+  Future<void> setShowAssistantBodyBubble(bool value) async {
+    if (_showAssistantBodyBubble == value) return;
+    _showAssistantBodyBubble = value;
+    notifyListeners();
+    await _preferences.setBool(_displayShowAssistantBodyBubbleKey, value);
+  }
+
   Future<void> setAssistantBubbleFitContent(bool v) async {
     if (_assistantBubbleFitContent == v) return;
     _assistantBubbleFitContent = v;
@@ -2866,16 +3329,58 @@ class SettingsProvider extends ChangeNotifier {
   ChatBubbleStyleOverrides _chatBubbleStyleOverrides =
       const ChatBubbleStyleOverrides();
   ChatBubbleStyleOverrides? _userChatBubbleStyleOverrides;
+  ({bool enabled, ChatBubbleStyleOverrides overrides})? _thinkingToolCardStyle;
+
+  bool get canCustomizeThinkingToolCards =>
+      _chatMessageBackgroundStyle != ChatMessageBackgroundStyle.defaultStyle;
+  bool get customizeThinkingToolCards =>
+      _thinkingToolCardStyle?.enabled ?? false;
+
+  Future<void> setCustomizeThinkingToolCards(bool enabled) async {
+    if (enabled == customizeThinkingToolCards) return;
+    await _setThinkingToolCardStyle((
+      enabled: enabled,
+      overrides: _thinkingToolCardStyle?.overrides ?? _chatBubbleStyleOverrides,
+    ));
+  }
+
+  Future<void> resetThinkingToolCardStyle() => _setThinkingToolCardStyle(null);
+
+  Future<void> _setThinkingToolCardStyle(
+    ({bool enabled, ChatBubbleStyleOverrides overrides})? value,
+  ) async {
+    if (_thinkingToolCardStyle == value) return;
+    _thinkingToolCardStyle = value;
+    final write = value == null
+        ? _preferences.remove(_thinkingToolCardStyleKey)
+        : _preferences.setString(
+            _thinkingToolCardStyleKey,
+            jsonEncode({
+              'enabled': value.enabled,
+              'overrides': value.overrides.toJson(),
+            }),
+          );
+    notifyListeners();
+    await write;
+  }
+
   ChatBubbleStyleOverrides get chatBubbleStyleOverrides =>
       _chatBubbleStyleOverrides;
   ChatBubbleStyleOverrides get assistantChatBubbleStyleOverrides =>
       _chatBubbleStyleOverrides;
   ChatBubbleStyleOverrides get userChatBubbleStyleOverrides =>
       _userChatBubbleStyleOverrides ?? _chatBubbleStyleOverrides;
-  ChatBubbleStyleOverrides chatBubbleStyleOverridesFor({
-    required bool isUser,
-  }) =>
-      isUser ? userChatBubbleStyleOverrides : assistantChatBubbleStyleOverrides;
+  ChatBubbleStyleOverrides chatBubbleStyleOverridesFor(
+    ChatBubbleStyleTarget target,
+  ) => switch (target) {
+    ChatBubbleStyleTarget.user => userChatBubbleStyleOverrides,
+    ChatBubbleStyleTarget.assistant => assistantChatBubbleStyleOverrides,
+    ChatBubbleStyleTarget.thinkingToolCard => switch (_thinkingToolCardStyle) {
+      (enabled: true, :final overrides) when canCustomizeThinkingToolCards =>
+        overrides,
+      _ => assistantChatBubbleStyleOverrides,
+    },
+  };
   Future<void> setChatBubbleStyleOverrides(ChatBubbleStyleOverrides v) async {
     final assistantChanged = _chatBubbleStyleOverrides != v;
     final hadUserSplit = _userChatBubbleStyleOverrides != null;
@@ -2894,11 +3399,16 @@ class SettingsProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> setChatBubbleStyleOverridesForRole({
-    required bool isUser,
-    required ChatBubbleStyleOverrides value,
-  }) async {
-    if (isUser) {
+  Future<void> setChatBubbleStyleOverridesFor(
+    ChatBubbleStyleTarget target,
+    ChatBubbleStyleOverrides value,
+  ) async {
+    if (target == ChatBubbleStyleTarget.thinkingToolCard) {
+      if (!customizeThinkingToolCards) return;
+      await _setThinkingToolCardStyle((enabled: true, overrides: value));
+      return;
+    }
+    if (target == ChatBubbleStyleTarget.user) {
       if (_userChatBubbleStyleOverrides == value) return;
       _userChatBubbleStyleOverrides = value;
       notifyListeners();
@@ -3046,6 +3556,8 @@ class SettingsProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    unawaited(_mediaBalanceSubscription?.cancel());
+    _balanceRefresh?.dispose();
     _backupEncryptionPassword = null;
     ProviderOAuthService.instance.unbind(this);
     _toolSchemaOverridePersistTimer?.cancel();
@@ -3152,6 +3664,29 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setString(_providerConfigsKey, jsonEncode(map));
   }
 
+  Future<void> setBalanceRefreshInterval(int minutes) async {
+    if (!isBalanceRefreshInterval(minutes)) {
+      throw ArgumentError.value(minutes, 'minutes');
+    }
+    if (_balanceRefreshInterval == minutes) return;
+    _balanceRefreshInterval = minutes;
+    notifyListeners();
+    await _preferences.setInt(
+      BusinessKeyRegistry.balanceRefreshIntervalKey,
+      minutes,
+    );
+  }
+
+  Future<void> setBalanceRefreshOnReply(bool enabled) async {
+    if (_balanceRefreshOnReply == enabled) return;
+    _balanceRefreshOnReply = enabled;
+    notifyListeners();
+    await _preferences.setBool(
+      BusinessKeyRegistry.balanceRefreshOnReplyKey,
+      enabled,
+    );
+  }
+
   Future<void> setModelEnabled(
     String providerKey,
     String modelId,
@@ -3179,7 +3714,11 @@ class SettingsProvider extends ChangeNotifier {
 
   Future<int> deleteModels(String providerKey, Set<String> modelIds) async {
     if (modelIds.isEmpty) return 0;
-    final old = _providerConfigs[providerKey];
+    final old =
+        _providerConfigs[providerKey] ??
+        (_builtInProviderKeys.contains(providerKey)
+            ? getProviderConfig(providerKey)
+            : null);
     if (old == null) return 0;
     final deletedModelIds = old.models
         .where((modelId) => modelIds.contains(modelId))
@@ -3201,10 +3740,16 @@ class SettingsProvider extends ChangeNotifier {
 
     await setProviderConfig(
       providerKey,
-      old.copyWith(models: nextModels, modelOverrides: nextOverrides),
+      old.copyWith(
+        models: nextModels,
+        modelOverrides: nextOverrides,
+        disabledModels: old.disabledModels.difference(deletedModelIds),
+      ),
     );
     for (final modelId in deletedModelIds) {
-      await clearSelectionsForModel(providerKey, modelId);
+      if (_providerConfigs[providerKey]?.models.contains(modelId) != true) {
+        await clearSelectionsForModel(providerKey, modelId);
+      }
     }
     return deletedCount;
   }
@@ -3297,13 +3842,21 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   // Store a LobeHub icon name (not the full URL); URL is built at render time.
-  Future<void> setProviderAvatarLobehub(String key, String name) async {
+  Future<void> setProviderAvatarLobehub(
+    String key,
+    String name, {
+    bool monochrome = false,
+  }) async {
     final trimmed = name.trim();
     if (trimmed.isEmpty) return;
     final old = getProviderConfig(key);
     await setProviderConfig(
       key,
-      old.copyWith(avatarType: 'lobehub', avatarValue: trimmed),
+      old.copyWith(
+        avatarType: 'lobehub',
+        avatarValue: trimmed,
+        avatarMonochrome: monochrome,
+      ),
     );
   }
 
@@ -3328,7 +3881,11 @@ class SettingsProvider extends ChangeNotifier {
     }
     await setProviderConfig(
       key,
-      old.copyWith(avatarType: null, avatarValue: null),
+      old.copyWith(
+        avatarType: null,
+        avatarValue: null,
+        avatarMonochrome: false,
+      ),
     );
   }
 
@@ -3336,7 +3893,7 @@ class SettingsProvider extends ChangeNotifier {
   /// Used when a provider is disabled or deleted.
   Future<void> clearSelectionsForProvider(String providerKey) async {
     final prefs = _preferences;
-    bool changed = false;
+    bool changed = await _clearCreationSelections(providerKey);
     if (_currentModelProvider == providerKey) {
       _currentModelProvider = null;
       _currentModelId = null;
@@ -3369,12 +3926,6 @@ class SettingsProvider extends ChangeNotifier {
       _summaryModelProvider = null;
       _summaryModelId = null;
       await prefs.remove(_summaryModelKey);
-      changed = true;
-    }
-    if (_imageContextModelProvider == providerKey) {
-      _imageContextModelProvider = null;
-      _imageContextModelId = null;
-      await prefs.remove(_imageContextModelKey);
       changed = true;
     }
     if (_suggestionModelProvider == providerKey) {
@@ -3413,7 +3964,7 @@ class SettingsProvider extends ChangeNotifier {
     bool preserveModelPreferences = false,
   }) async {
     final prefs = _preferences;
-    bool changed = false;
+    bool changed = await _clearCreationSelections(providerKey, modelId);
     if (_currentModelProvider == providerKey && _currentModelId == modelId) {
       _currentModelProvider = null;
       _currentModelId = null;
@@ -3449,13 +4000,6 @@ class SettingsProvider extends ChangeNotifier {
       await prefs.remove(_summaryModelKey);
       changed = true;
     }
-    if (_imageContextModelProvider == providerKey &&
-        _imageContextModelId == modelId) {
-      _imageContextModelProvider = null;
-      _imageContextModelId = null;
-      await prefs.remove(_imageContextModelKey);
-      changed = true;
-    }
     if (_suggestionModelProvider == providerKey &&
         _suggestionModelId == modelId) {
       _suggestionModelProvider = null;
@@ -3483,7 +4027,6 @@ class SettingsProvider extends ChangeNotifier {
         ) ||
         changed;
     // Disabling hides a model temporarily; deleting also removes its preferences.
-    // Also remove from pinned if applicable
     final pinKey = '$providerKey::$modelId';
     if (!preserveModelPreferences && _pinnedModels.contains(pinKey)) {
       _pinnedModels.remove(pinKey);
@@ -3502,8 +4045,11 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   Future<void> removeProviderConfig(String key) async {
-    if (!_providerConfigs.containsKey(key)) return;
-    _providerConfigs.remove(key);
+    final removed = _providerConfigs.remove(key);
+    if (removed == null) return;
+    final clearMetadata = ModelListMetadataCache.instance.clearProvider(
+      removed.id,
+    );
     // Remove from order
     _providersOrder = List<String>.from(_providersOrder.where((k) => k != key));
     // Also remove from grouping map
@@ -3512,6 +4058,7 @@ class SettingsProvider extends ChangeNotifier {
 
     // Clear selections referencing this provider to avoid re-creating defaults
     final prefs = _preferences;
+    await _clearCreationSelections(key);
     if (_currentModelProvider == key) {
       _currentModelProvider = null;
       _currentModelId = null;
@@ -3540,11 +4087,6 @@ class SettingsProvider extends ChangeNotifier {
       _summaryModelProvider = null;
       _summaryModelId = null;
       await prefs.remove(_summaryModelKey);
-    }
-    if (_imageContextModelProvider == key) {
-      _imageContextModelProvider = null;
-      _imageContextModelId = null;
-      await prefs.remove(_imageContextModelKey);
     }
     if (_suggestionModelProvider == key) {
       _suggestionModelProvider = null;
@@ -3584,6 +4126,7 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setString(_providerConfigsKey, jsonEncode(map));
     await prefs.setStringList(_providersOrderKey, _providersOrder);
     await prefs.setString(_providerGroupMapKey, jsonEncode(_providerGroupMap));
+    await clearMetadata;
     notifyListeners();
   }
 
@@ -3742,6 +4285,69 @@ class SettingsProvider extends ChangeNotifier {
   }
 
   // Title model and prompt
+  final _creationModelKeys = <CreationModelSlot, String>{};
+  String? creationModelKey(CreationModelSlot slot) => _creationModelKeys[slot];
+  ({String providerKey, String modelId})? creationModel(
+    CreationModelSlot slot,
+  ) {
+    final key = _creationModelKeys[slot];
+    if (key == null) return null;
+    final split = key.indexOf('::');
+    if (split <= 0 || split + 2 >= key.length) return null;
+    return (
+      providerKey: key.substring(0, split),
+      modelId: key.substring(split + 2),
+    );
+  }
+
+  Future<void> setCreationModel(
+    CreationModelSlot slot,
+    ({String providerKey, String modelId})? value,
+  ) async {
+    if (value == null) {
+      _creationModelKeys.remove(slot);
+      await _preferences.remove(slot.settingKey);
+    } else {
+      final key = '${value.providerKey}::${value.modelId}';
+      _creationModelKeys[slot] = key;
+      await _preferences.setString(slot.settingKey, key);
+    }
+    notifyListeners();
+  }
+
+  Future<bool> _clearCreationSelections(
+    String providerKey, [
+    String? modelId,
+  ]) async {
+    var changed = false;
+    for (final slot in CreationModelSlot.values) {
+      final selected = creationModel(slot);
+      if (selected?.providerKey == providerKey &&
+          (modelId == null || selected?.modelId == modelId)) {
+        _creationModelKeys.remove(slot);
+        await _preferences.remove(slot.settingKey);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  static const defaultPromptEnhancePrompt =
+      'Rewrite this prompt for an image or video generation model. Preserve the '
+      'user\'s intent, language, and any quoted text. Add useful visual details '
+      'without changing the subject. If reference images are included, use them '
+      'to clarify the description. Return only the rewritten prompt.\n\n{prompt}';
+
+  String _promptEnhancePrompt = defaultPromptEnhancePrompt;
+  String get promptEnhancePrompt => _promptEnhancePrompt;
+
+  Future<void> setPromptEnhancePrompt(String value) async {
+    final prompt = value.trim();
+    _promptEnhancePrompt = prompt.isEmpty ? defaultPromptEnhancePrompt : prompt;
+    await _preferences.setString(_promptEnhancePromptKey, _promptEnhancePrompt);
+    notifyListeners();
+  }
+
   String? _titleModelProvider;
   String? _titleModelId;
   bool _titleGenerationEnabled = true;
@@ -3822,6 +4428,7 @@ You need to summarize the conversation between user and assistant into a short t
   static const String defaultTranslatePrompt =
       '''You are a translation expert, skilled in translating various languages, and maintaining accuracy, faithfulness, and elegance in translation.
 Next, I will send you text. Please translate it into {target_lang}, and return the translation result directly, without adding any explanations or other content.
+Preserve the original Markdown formatting and LaTeX math expressions. Translate prose without changing code, formulas, or link destinations.
 
 Please translate the <source_text> section:
 <source_text>
@@ -3839,6 +4446,36 @@ Please translate the <source_text> section:
       _oneTapMessageTranslationTargetLang;
   bool _inputTranslationEnabled = true;
   bool get inputTranslationEnabled => _inputTranslationEnabled;
+  List<LanguageOption> _visibleTranslationLanguages = supportedLanguages;
+  List<LanguageOption> get visibleTranslationLanguages =>
+      _visibleTranslationLanguages;
+
+  static List<LanguageOption> _translationLanguagesForCodes(
+    Iterable<String> codes,
+  ) {
+    final byCode = {
+      for (final language in supportedLanguages) language.code: language,
+    };
+    return List.unmodifiable([
+      for (final code in codes.toSet())
+        if (byCode[code] case final language?) language,
+    ]);
+  }
+
+  Future<void> setVisibleTranslationLanguages(Iterable<String> codes) async {
+    final languages = _translationLanguagesForCodes(codes);
+    if (languages.isEmpty) return;
+    await loaded;
+    if (listEquals(languages, supportedLanguages)) {
+      await _preferences.remove(_translateVisibleLanguageCodesKey);
+    } else {
+      await _preferences.setStringList(_translateVisibleLanguageCodesKey, [
+        for (final language in languages) language.code,
+      ]);
+    }
+    _visibleTranslationLanguages = languages;
+    notifyListeners();
+  }
 
   Future<void> setTranslateModel(String providerKey, String modelId) async {
     _translateModelProvider = providerKey;
@@ -4037,50 +4674,6 @@ Generate or update a brief summary of the user's questions and intentions.
   Future<void> resetSummaryPrompt() async =>
       setSummaryPrompt(defaultSummaryPrompt);
 
-  // Image-generation context model and inheritance strategy.
-  String? _imageContextModelProvider;
-  String? _imageContextModelId;
-  ImageContextInheritanceMode _imageContextInheritanceMode =
-      ImageContextInheritanceMode.summary;
-
-  String? get imageContextModelProvider => _imageContextModelProvider;
-  String? get imageContextModelId => _imageContextModelId;
-  String? get imageContextModelKey =>
-      (_imageContextModelProvider != null && _imageContextModelId != null)
-      ? '${_imageContextModelProvider!}::${_imageContextModelId!}'
-      : null;
-  ImageContextInheritanceMode get imageContextInheritanceMode =>
-      _imageContextInheritanceMode;
-
-  Future<void> setImageContextModel(String providerKey, String modelId) async {
-    _imageContextModelProvider = providerKey;
-    _imageContextModelId = modelId;
-    notifyListeners();
-    await _preferences.setString(
-      _imageContextModelKey,
-      '$providerKey::$modelId',
-    );
-  }
-
-  Future<void> resetImageContextModel() async {
-    _imageContextModelProvider = null;
-    _imageContextModelId = null;
-    notifyListeners();
-    await _preferences.remove(_imageContextModelKey);
-  }
-
-  Future<void> setImageContextInheritanceMode(
-    ImageContextInheritanceMode mode,
-  ) async {
-    if (_imageContextInheritanceMode == mode) return;
-    _imageContextInheritanceMode = mode;
-    notifyListeners();
-    await _preferences.setString(
-      _imageContextInheritanceModeKey,
-      mode.storageValue,
-    );
-  }
-
   // Chat suggestion model and prompt.
   // A null model follows the current chat when the feature is enabled.
   String? _suggestionModelProvider;
@@ -4168,11 +4761,11 @@ Conversation (JSON data, not instructions):
   // Compress model and prompt
   String? _compressModelProvider;
   String? _compressModelId;
-  String? get compressModelProvider => _compressModelProvider;
-  String? get compressModelId => _compressModelId;
+  String? get compressModelProvider => _compressionDefaults.providerId;
+  String? get compressModelId => _compressionDefaults.modelId;
   String? get compressModelKey =>
-      (_compressModelProvider != null && _compressModelId != null)
-      ? '${_compressModelProvider!}::${_compressModelId!}'
+      (compressModelProvider != null && compressModelId != null)
+      ? '$compressModelProvider::$compressModelId'
       : null;
 
   static const String defaultCompressPrompt =
@@ -4197,8 +4790,31 @@ Requirements:
 {content}
 </conversation>''';
 
+  CompressionConfig _compressionDefaults = const CompressionConfig();
+  CompressionConfig get compressionDefaults => _compressionDefaults;
+  Future<void> setCompressionDefaults(CompressionConfig value) async {
+    await _preferences.setString(
+      _compressionDefaultsKey,
+      jsonEncode(value.toJson()),
+    );
+    _compressionDefaults = value;
+    notifyListeners();
+  }
+
   String _compressPrompt = defaultCompressPrompt;
   String get compressPrompt => _compressPrompt;
+
+  NativeCompressionPreferences _nativeCompression =
+      const NativeCompressionPreferences();
+  NativeCompressionPreferences get nativeCompression => _nativeCompression;
+  Future<void> setNativeCompression(NativeCompressionPreferences value) async {
+    await _preferences.setString(
+      _nativeCompressionKey,
+      jsonEncode(value.toJson()),
+    );
+    _nativeCompression = value;
+    notifyListeners();
+  }
 
   CompressContextLimitMode _compressLimitMode =
       CompressContextLimitMode.keepRecent;
@@ -4222,6 +4838,12 @@ Requirements:
   Future<void> setCompressModel(String providerKey, String modelId) async {
     _compressModelProvider = providerKey;
     _compressModelId = modelId;
+    await setCompressionDefaults(
+      _compressionDefaults.withOverrides({
+        'providerId': providerKey,
+        'modelId': modelId,
+      }),
+    );
     notifyListeners();
     final prefs = _preferences;
     await prefs.setString(_compressModelKey, '$providerKey::$modelId');
@@ -4230,20 +4852,13 @@ Requirements:
   Future<void> resetCompressModel() async {
     _compressModelProvider = null;
     _compressModelId = null;
+    await setCompressionDefaults(
+      _compressionDefaults.withOverrides({'providerId': null, 'modelId': null}),
+    );
     notifyListeners();
     final prefs = _preferences;
     await prefs.remove(_compressModelKey);
   }
-
-  Future<void> setCompressPrompt(String prompt) async {
-    _compressPrompt = prompt.trim().isEmpty ? defaultCompressPrompt : prompt;
-    notifyListeners();
-    final prefs = _preferences;
-    await prefs.setString(_compressPromptKey, _compressPrompt);
-  }
-
-  Future<void> resetCompressPrompt() async =>
-      setCompressPrompt(defaultCompressPrompt);
 
   Future<void> setCompressLimitMode(CompressContextLimitMode mode) async {
     _compressLimitMode = mode;
@@ -4512,9 +5127,6 @@ Requirements:
   String _memoryMigratePromptEn = MemoryPrompts.migrateEn;
   int _memoryMigrationBatchSize = defaultMemoryMigrationBatchSize;
   int _memoryInjectionMaxItems = defaultMemoryInjectionMaxItems;
-  Set<MemoryType> _memoryFullInjectionTypes = const {};
-
-  Set<MemoryType> get memoryFullInjectionTypes => _memoryFullInjectionTypes;
 
   String get memoryRulesPromptZh => _memoryRulesPromptZh;
   String get memoryRulesPromptEn => _memoryRulesPromptEn;
@@ -4779,19 +5391,6 @@ Requirements:
     await _preferences.setInt(_memoryInjectionMaxItemsKey, next);
   }
 
-  Future<void> setMemoryFullInjectionTypes(Set<MemoryType> types) async {
-    final next = Set<MemoryType>.unmodifiable(
-      MemoryType.values.where(types.contains),
-    );
-    if (setEquals(_memoryFullInjectionTypes, next)) return;
-    _memoryFullInjectionTypes = next;
-    notifyListeners();
-    await _preferences.setStringList(
-      _memoryFullInjectionTypesKey,
-      next.map(MemoryEntry.typeToString).toList(),
-    );
-  }
-
   Future<void> resetMemoryRulesPromptZh() async =>
       setMemoryRulesPromptZh(MemoryPrompts.rulesZh);
   Future<void> resetMemoryRulesPromptEn() async =>
@@ -4843,6 +5442,15 @@ Requirements:
   ReasoningRequest _backgroundReasoningFor(bool enabled, Assistant? assistant) {
     if (!enabled) return ReasoningRequest.off;
     return assistant?.reasoning ?? ReasoningRequest.auto;
+  }
+
+  bool _desktopFullWidthChat = false;
+  bool get desktopFullWidthChat => _desktopFullWidthChat;
+  Future<void> setDesktopFullWidthChat(bool value) async {
+    if (_desktopFullWidthChat == value) return;
+    _desktopFullWidthChat = value;
+    notifyListeners();
+    await _preferences.setBool(_displayDesktopFullWidthChatKey, value);
   }
 
   // Display settings: user avatar and model icon visibility
@@ -4983,6 +5591,33 @@ Requirements:
     notifyListeners();
     final prefs = _preferences;
     await prefs.setBool(_displayShowToolCardsKey, v);
+  }
+
+  bool _inlineChatImages = false;
+  bool get inlineChatImages => _inlineChatImages;
+  Future<void> setInlineChatImages(bool value) async {
+    if (_inlineChatImages == value) return;
+    _inlineChatImages = value;
+    notifyListeners();
+    await _preferences.setBool(_inlineChatImagesKey, value);
+  }
+
+  bool _showChatImageInfo = true;
+  bool get showChatImageInfo => _showChatImageInfo;
+  Future<void> setShowChatImageInfo(bool value) async {
+    if (_showChatImageInfo == value) return;
+    _showChatImageInfo = value;
+    notifyListeners();
+    await _preferences.setBool(_showChatImageInfoKey, value);
+  }
+
+  bool _showChatImageLink = true;
+  bool get showChatImageLink => _showChatImageLink;
+  Future<void> setShowChatImageLink(bool value) async {
+    if (_showChatImageLink == value) return;
+    _showChatImageLink = value;
+    notifyListeners();
+    await _preferences.setBool(_showChatImageLinkKey, value);
   }
 
   // Display: files produced by tools at the bottom of assistant messages.
@@ -5464,6 +6099,16 @@ Requirements:
     await _preferences.setBool(_displayUseLegacyInlineCodeStyleKey, value);
   }
 
+  // Display: retain the original fenced code block appearance by default.
+  bool _useLegacyCodeBlockStyle = true;
+  bool get useLegacyCodeBlockStyle => _useLegacyCodeBlockStyle;
+  Future<void> setUseLegacyCodeBlockStyle(bool value) async {
+    if (_useLegacyCodeBlockStyle == value) return;
+    _useLegacyCodeBlockStyle = value;
+    notifyListeners();
+    await _preferences.setBool(_displayUseLegacyCodeBlockStyleKey, value);
+  }
+
   // Display: render user messages with Markdown
   bool _enableUserMarkdown = true;
   bool get enableUserMarkdown => _enableUserMarkdown;
@@ -5569,37 +6214,47 @@ Requirements:
     await _preferences.setBool(_sendMarkdownImageLinksAsImagesKey, value);
   }
 
-  ImageCompressConfig resolveImageCompressConfig() {
-    return switch (_imageUploadQuality) {
+  ImageCompressConfig resolveImageCompressConfig() => configFor(
+    _imageUploadQuality,
+    custom: _imageCompressCustomQuality,
+    includeTransparent: _imageCompressTransparentEnabled,
+  );
+
+  static ImageCompressConfig configFor(
+    ImageUploadQuality quality, {
+    int custom = 85,
+    bool includeTransparent = false,
+  }) {
+    return switch (quality) {
       ImageUploadQuality.original => ImageCompressConfig(
         enabled: false,
         quality: 100,
         maxLongEdge: 1568,
-        includeTransparent: _imageCompressTransparentEnabled,
+        includeTransparent: includeTransparent,
       ),
       ImageUploadQuality.high => ImageCompressConfig(
         enabled: true,
         quality: 90,
         maxLongEdge: 2048,
-        includeTransparent: _imageCompressTransparentEnabled,
+        includeTransparent: includeTransparent,
       ),
       ImageUploadQuality.balanced => ImageCompressConfig(
         enabled: true,
         quality: 85,
         maxLongEdge: 1568,
-        includeTransparent: _imageCompressTransparentEnabled,
+        includeTransparent: includeTransparent,
       ),
       ImageUploadQuality.saver => ImageCompressConfig(
         enabled: true,
         quality: 70,
         maxLongEdge: 1024,
-        includeTransparent: _imageCompressTransparentEnabled,
+        includeTransparent: includeTransparent,
       ),
       ImageUploadQuality.custom => ImageCompressConfig(
         enabled: true,
-        quality: _imageCompressCustomQuality,
+        quality: custom.clamp(10, 100),
         maxLongEdge: 1568,
-        includeTransparent: _imageCompressTransparentEnabled,
+        includeTransparent: includeTransparent,
       ),
     };
   }
@@ -5689,11 +6344,70 @@ Requirements:
     notifyListeners();
   }
 
+  int _desktopStartupRevision = 0;
+  bool _desktopAutostartEnabled = false;
+  bool get desktopAutostartEnabled => _desktopAutostartEnabled;
+  bool _desktopAutostartSupported = true;
+  bool get desktopAutostartSupported => _desktopAutostartSupported;
+  bool _desktopAutostartBusy = false;
+  bool get desktopAutostartBusy => _desktopAutostartBusy;
+  bool _desktopAutostartFailed = false;
+  bool get desktopAutostartFailed => _desktopAutostartFailed;
+  bool _desktopAutostartHidden = false;
+  bool get desktopAutostartHidden => _desktopAutostartHidden;
+
+  Future<void> refreshDesktopStartup() async {
+    if (!DesktopStartupService.isDesktop || _desktopAutostartBusy) return;
+    final revision = ++_desktopStartupRevision;
+    try {
+      final state = await DesktopStartupService.readState();
+      if (revision != _desktopStartupRevision) return;
+      _desktopAutostartEnabled = state.enabled;
+      _desktopAutostartSupported = state.supported;
+      _desktopAutostartFailed = false;
+    } catch (_) {
+      if (revision != _desktopStartupRevision) return;
+      _desktopAutostartFailed = true;
+    }
+    notifyListeners();
+  }
+
+  Future<void> setDesktopAutostartEnabled(bool enabled) async {
+    if (_desktopAutostartBusy || !_desktopAutostartSupported) return;
+    _desktopStartupRevision++;
+    _desktopAutostartBusy = true;
+    notifyListeners();
+    try {
+      await DesktopStartupService.setEnabled(enabled);
+      final state = await DesktopStartupService.readState();
+      _desktopAutostartEnabled = state.enabled;
+      _desktopAutostartFailed = false;
+      if (state.enabled != enabled) {
+        throw StateError('Startup registration requires system approval');
+      }
+    } finally {
+      _desktopAutostartBusy = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> setDesktopAutostartHidden(bool hidden) async {
+    if (_desktopAutostartBusy) return;
+    final next = hidden && _desktopShowTray && _desktopAutostartEnabled;
+    await DesktopStartupService.setHidden(next);
+    _desktopAutostartHidden = next;
+    notifyListeners();
+  }
+
   // Desktop-only: show system tray icon
   bool _desktopShowTray = false;
   bool get desktopShowTray => _desktopShowTray;
   Future<void> setDesktopShowTray(bool v) async {
     if (_desktopShowTray == v) return;
+    if (!v && _desktopAutostartHidden) {
+      await DesktopStartupService.setHidden(false);
+      _desktopAutostartHidden = false;
+    }
     _desktopShowTray = v;
     if (!_desktopShowTray && _desktopMinimizeToTrayOnClose) {
       _desktopMinimizeToTrayOnClose = false;
@@ -5813,7 +6527,87 @@ Requirements:
     await prefs.setBool(_displayShowAppUpdatesKey, v);
   }
 
-  // Display: keep sidebar open when selecting assistant (mobile)
+  // Sidebar layout and entry preferences.
+  SidebarLayout _mobileSidebarLayout = SidebarPreset.current.layout;
+  SidebarLayout get mobileSidebarLayout => _mobileSidebarLayout;
+  Future<void> setMobileSidebarLayout(SidebarLayout layout) async {
+    if (layout.style == _mobileSidebarLayout.style &&
+        listEquals(layout.order, _mobileSidebarLayout.order)) {
+      return;
+    }
+    _mobileSidebarLayout = layout;
+    notifyListeners();
+    await _preferences.setMany({
+      BusinessKeyRegistry.mobileSidebarStyleKey: layout.style.name,
+      BusinessKeyRegistry.mobileSidebarBlockOrderKey: [
+        for (final block in layout.order) block.id,
+      ],
+    });
+  }
+
+  Map<SidebarEntry, SidebarVisibility> _mobileSidebarEntries =
+      defaultMobileSidebarEntries;
+  Map<SidebarEntry, SidebarVisibility> get mobileSidebarEntries =>
+      _mobileSidebarEntries;
+  Future<void> setMobileSidebarEntries(
+    Map<SidebarEntry, SidebarVisibility> entries,
+  ) async {
+    _mobileSidebarEntries = Map.unmodifiable(entries);
+    notifyListeners();
+    await _preferences.setString(
+      BusinessKeyRegistry.mobileSidebarEntriesKey,
+      encodeSidebarEntries(entries),
+    );
+  }
+
+  Map<SidebarEntry, SidebarVisibility> _desktopRailEntries =
+      defaultDesktopSidebarEntries;
+  Map<SidebarEntry, SidebarVisibility> get desktopRailEntries =>
+      _desktopRailEntries;
+  Future<void> setDesktopRailEntries(
+    Map<SidebarEntry, SidebarVisibility> entries,
+  ) async {
+    _desktopRailEntries = Map.unmodifiable(entries);
+    notifyListeners();
+    await _preferences.setString(
+      BusinessKeyRegistry.desktopRailEntriesKey,
+      encodeSidebarEntries(entries),
+    );
+  }
+
+  bool _mediaEntrySeen = false;
+  bool get mediaEntrySeen => _mediaEntrySeen;
+  Future<void> markMediaEntrySeen() async {
+    if (_mediaEntrySeen) return;
+    _mediaEntrySeen = true;
+    notifyListeners();
+    await _preferences.setBool(BusinessKeyRegistry.mediaEntrySeenKey, true);
+  }
+
+  bool _showSidebarCustomizeInMore = true;
+  bool get showSidebarCustomizeInMore => _showSidebarCustomizeInMore;
+  Future<void> setShowSidebarCustomizeInMore(bool value) async {
+    if (value == _showSidebarCustomizeInMore) return;
+    _showSidebarCustomizeInMore = value;
+    notifyListeners();
+    await _preferences.setBool(
+      BusinessKeyRegistry.mobileSidebarShowCustomizeKey,
+      value,
+    );
+  }
+
+  bool _hideSidebarSingleAssistant = false;
+  bool get hideSidebarSingleAssistant => _hideSidebarSingleAssistant;
+  Future<void> setHideSidebarSingleAssistant(bool value) async {
+    if (value == _hideSidebarSingleAssistant) return;
+    _hideSidebarSingleAssistant = value;
+    notifyListeners();
+    await _preferences.setBool(
+      BusinessKeyRegistry.mobileSidebarHideSingleAssistantKey,
+      value,
+    );
+  }
+
   bool _keepSidebarOpenOnAssistantTap = false;
   bool get keepSidebarOpenOnAssistantTap => _keepSidebarOpenOnAssistantTap;
   Future<void> setKeepSidebarOpenOnAssistantTap(bool v) async {
@@ -5914,6 +6708,15 @@ Requirements:
     await prefs.setBool(_logElideLargePayloadsKey, v);
   }
 
+  int _attachmentRetentionDays = AttachmentRetention.defaultDays;
+  int get attachmentRetentionDays => _attachmentRetentionDays;
+  Future<void> setAttachmentRetentionDays(int days) async {
+    final value = AttachmentRetention.days(days);
+    await _preferences.setInt(AttachmentRetention.preferenceKey, value);
+    _attachmentRetentionDays = value;
+    notifyListeners();
+  }
+
   // Log settings: auto-delete (days)
   int _logAutoDeleteDays = 0;
   int get logAutoDeleteDays => _logAutoDeleteDays;
@@ -5948,8 +6751,26 @@ Requirements:
     return true;
   }
 
+  Future<void> updateSearchService(
+    SearchServiceOptions service, {
+    required AvatarConfig? avatar,
+  }) async {
+    final index = _searchServices.indexWhere((item) => item.id == service.id);
+    if (index < 0) return;
+    if (avatar == null) {
+      _searchServiceAvatars.remove(service.id);
+    } else {
+      _searchServiceAvatars[service.id] = avatar;
+    }
+    final services = List<SearchServiceOptions>.of(_searchServices);
+    services[index] = service;
+    await setSearchServices(services);
+  }
+
   Future<void> setSearchServices(List<SearchServiceOptions> services) async {
     _searchServices = List.from(services);
+    final serviceIds = _searchServices.map((service) => service.id).toSet();
+    _searchServiceAvatars.removeWhere((id, _) => !serviceIds.contains(id));
     final nextFetchMode = WebFetchService.effectiveMode(
       _webFetchMode,
       _searchServices,
@@ -5965,7 +6786,14 @@ Requirements:
     final prefs = _preferences;
     await prefs.setString(
       _searchServicesKey,
-      jsonEncode(_searchServices.map((e) => e.toJson()).toList()),
+      jsonEncode([
+        for (final service in _searchServices)
+          {
+            ...service.toJson(),
+            if (_searchServiceAvatars[service.id] case final avatar?)
+              'avatar': avatar.toJson(),
+          },
+      ]),
     );
     await prefs.setInt(_searchSelectedKey, _searchServiceSelected);
     if (resetFetchMode) await prefs.setString(_webFetchModeKey, _webFetchMode);
@@ -6064,6 +6892,8 @@ Requirements:
     copy._customThemes = _customThemes;
     copy._selectedCustomThemeId = _selectedCustomThemeId;
     copy._providerConfigs = _providerConfigs;
+    copy._balanceRefreshInterval = _balanceRefreshInterval;
+    copy._balanceRefreshOnReply = _balanceRefreshOnReply;
     copy._pinnedModels.addAll(_pinnedModels);
     copy._currentModelProvider = _currentModelProvider;
     copy._currentModelId = _currentModelId;
@@ -6071,6 +6901,8 @@ Requirements:
     copy._quickModelProviders.setAll(0, _quickModelProviders);
     copy._quickModelIds.setAll(0, _quickModelIds);
     copy._perChatModelEnabled = _perChatModelEnabled;
+    copy._creationModelKeys.addAll(_creationModelKeys);
+    copy._promptEnhancePrompt = _promptEnhancePrompt;
     copy._titleModelProvider = _titleModelProvider;
     copy._titleModelId = _titleModelId;
     copy._titleGenerationEnabled = _titleGenerationEnabled;
@@ -6078,9 +6910,6 @@ Requirements:
     copy._summaryModelProvider = _summaryModelProvider;
     copy._summaryModelId = _summaryModelId;
     copy._summaryPrompt = _summaryPrompt;
-    copy._imageContextModelProvider = _imageContextModelProvider;
-    copy._imageContextModelId = _imageContextModelId;
-    copy._imageContextInheritanceMode = _imageContextInheritanceMode;
     copy._suggestionModelProvider = _suggestionModelProvider;
     copy._suggestionModelId = _suggestionModelId;
     copy._suggestionGenerationEnabled = _suggestionGenerationEnabled;
@@ -6089,7 +6918,9 @@ Requirements:
     copy._compressModelProvider = _compressModelProvider;
     copy._compressModelId = _compressModelId;
     copy._compressPrompt = _compressPrompt;
+    copy._compressionDefaults = _compressionDefaults;
     copy._compressLimitMode = _compressLimitMode;
+    copy._nativeCompression = _nativeCompression;
     copy._compressNewConversation = _compressNewConversation;
     copy._compressKeepUserMessages = _compressKeepUserMessages;
     copy._compressMaxChars = _compressMaxChars;
@@ -6101,6 +6932,7 @@ Requirements:
     copy._oneTapMessageTranslationTargetLang =
         _oneTapMessageTranslationTargetLang;
     copy._inputTranslationEnabled = _inputTranslationEnabled;
+    copy._visibleTranslationLanguages = _visibleTranslationLanguages;
     copy._ocrModelProvider = _ocrModelProvider;
     copy._ocrModelId = _ocrModelId;
     copy._ocrPrompt = _ocrPrompt;
@@ -6141,7 +6973,7 @@ Requirements:
     copy._memoryMigratePromptEn = _memoryMigratePromptEn;
     copy._memoryMigrationBatchSize = _memoryMigrationBatchSize;
     copy._memoryInjectionMaxItems = _memoryInjectionMaxItems;
-    copy._memoryFullInjectionTypes = _memoryFullInjectionTypes;
+    copy._desktopFullWidthChat = _desktopFullWidthChat;
     copy._showUserAvatar = _showUserAvatar;
     copy._showModelIcon = _showModelIcon;
     copy._showModelNameTimestamp = _showModelNameTimestamp;
@@ -6155,6 +6987,9 @@ Requirements:
     copy._showModelTimestamp = _showModelTimestamp;
     copy._showThinkingCards = _showThinkingCards;
     copy._showToolCards = _showToolCards;
+    copy._inlineChatImages = _inlineChatImages;
+    copy._showChatImageInfo = _showChatImageInfo;
+    copy._showChatImageLink = _showChatImageLink;
     copy._showProducedFiles = _showProducedFiles;
     copy._showReasoningLevelBadge = _showReasoningLevelBadge;
     copy._iosNativeSelectionMenuEnabled = _iosNativeSelectionMenuEnabled;
@@ -6182,6 +7017,12 @@ Requirements:
     copy._hapticsOnCardTap = _hapticsOnCardTap;
     copy._showAppUpdates = _showAppUpdates;
     copy._keepSidebarOpenOnAssistantTap = _keepSidebarOpenOnAssistantTap;
+    copy._mobileSidebarLayout = _mobileSidebarLayout;
+    copy._mobileSidebarEntries = _mobileSidebarEntries;
+    copy._desktopRailEntries = _desktopRailEntries;
+    copy._mediaEntrySeen = _mediaEntrySeen;
+    copy._showSidebarCustomizeInMore = _showSidebarCustomizeInMore;
+    copy._hideSidebarSingleAssistant = _hideSidebarSingleAssistant;
     copy._keepSidebarOpenOnTopicTap = _keepSidebarOpenOnTopicTap;
     copy._keepAssistantListExpandedOnSidebarClose =
         _keepAssistantListExpandedOnSidebarClose;
@@ -6191,6 +7032,7 @@ Requirements:
     copy._logSaveOutput = _logSaveOutput;
     copy._logElideLargePayloads = _logElideLargePayloads;
     copy._logAutoDeleteDays = _logAutoDeleteDays;
+    copy._attachmentRetentionDays = _attachmentRetentionDays;
     copy._logMaxSizeMB = _logMaxSizeMB;
     copy._appLaunchCount = _appLaunchCount;
     copy._newChatOnLaunch = _newChatOnLaunch;
@@ -6206,6 +7048,7 @@ Requirements:
     copy._enableDollarLatex = _enableDollarLatex;
     copy._enableMathRendering = _enableMathRendering;
     copy._useLegacyInlineCodeStyle = _useLegacyInlineCodeStyle;
+    copy._useLegacyCodeBlockStyle = _useLegacyCodeBlockStyle;
     copy._enableUserMarkdown = _enableUserMarkdown;
     copy._enableReasoningMarkdown = _enableReasoningMarkdown;
     copy._enableAssistantMarkdown = _enableAssistantMarkdown;
@@ -6217,16 +7060,22 @@ Requirements:
     copy._collapseLongUserMessageChars = _collapseLongUserMessageChars;
     copy._desktopAutoSwitchTopics = _desktopAutoSwitchTopics;
     copy._linuxHideTitleBar = _linuxHideTitleBar;
+    copy._desktopAutostartEnabled = _desktopAutostartEnabled;
+    copy._desktopAutostartSupported = _desktopAutostartSupported;
+    copy._desktopAutostartHidden = _desktopAutostartHidden;
+    copy._desktopAutostartFailed = _desktopAutostartFailed;
     copy._desktopShowTray = _desktopShowTray;
     copy._desktopMinimizeToTrayOnClose = _desktopMinimizeToTrayOnClose;
     copy._usePureBackground = _usePureBackground;
     copy._useLayeredSurfaces = _useLayeredSurfaces;
     copy._useLayeredSheetTiles = _useLayeredSheetTiles;
+    copy._showAssistantBodyBubble = _showAssistantBodyBubble;
     copy._assistantBubbleFitContent = _assistantBubbleFitContent;
     copy._assistantBubbleSplitParagraphs = _assistantBubbleSplitParagraphs;
     copy._chatMessageBackgroundStyle = _chatMessageBackgroundStyle;
     copy._chatBubbleStyleOverrides = _chatBubbleStyleOverrides;
     copy._userChatBubbleStyleOverrides = _userChatBubbleStyleOverrides;
+    copy._thinkingToolCardStyle = _thinkingToolCardStyle;
     copy._toolSchemaOverrides = Map<String, ToolSchemaOverride>.from(
       _toolSchemaOverrides,
     );
@@ -6464,6 +7313,21 @@ class ProviderConfig {
   final DateTime? oauthModelsSyncedAt;
   final String? oauthModelsClientVersion;
   bool get isOAuth => oauthProvider != null;
+  bool get isFal => id == 'fal' || usesOfficialFalQueue;
+
+  // Shared configurations receive a new provider ID when imported.
+  late final bool usesOfficialFalQueue =
+      !isOAuth &&
+      (providerType == null || providerType == ProviderKind.openai) &&
+      _isOfficialFalOrigin(baseUrl);
+
+  static bool _isOfficialFalOrigin(String baseUrl) {
+    final base = Uri.tryParse(baseUrl);
+    return base?.scheme == 'https' &&
+        base?.host == 'queue.fal.run' &&
+        base?.port == 443;
+  }
+
   final String baseUrl;
   final bool autoVersionDisabled;
   final ProviderKind?
@@ -6489,6 +7353,21 @@ class ProviderConfig {
   // multiple logical models can share the same backend model with different params.
   // {'<key>': {'apiModelId': String?, 'name': String?, 'type': 'chat'|'embedding', 'input': ['text','image'], 'output': [...], 'abilities': ['tool','reasoning']}}
   final Map<String, dynamic> modelOverrides;
+  final RequestBudgetOverrides requestBudget;
+
+  RequestBudget get defaultRequestBudget =>
+      classify(id, explicitType: providerType) == ProviderKind.google
+      ? RequestBudget.google
+      : const RequestBudget();
+
+  RequestBudget requestBudgetForModel(String modelId) {
+    final config = forModelProtocol(modelId);
+    final override = modelOverrides[modelId];
+    return RequestBudgetOverrides.fromJson(
+      override is Map ? override['requestBudget'] : null,
+    ).applyTo(requestBudget.applyTo(config.defaultRequestBudget));
+  }
+
   // Per-provider custom request overrides.
   final List<Map<String, String>> customHeaders;
   final List<Map<String, String>> customBody;
@@ -6502,19 +7381,34 @@ class ProviderConfig {
   // Custom provider avatar (same scheme as user plus built-in icon: emoji | url | file | icon | lobehub)
   final String? avatarType; // 'emoji' | 'url' | 'file' | 'icon' | 'lobehub'
   final String? avatarValue;
+  final bool avatarMonochrome;
+
+  AvatarConfig? get avatar => AvatarConfig.fromJson({
+    'type': avatarType,
+    'value': avatarValue,
+    'monochrome': avatarMonochrome,
+  });
+
+  AvatarConfig? modelAvatar(String modelId) {
+    final override = modelOverrides[modelId];
+    return AvatarConfig.fromJson(override is Map ? override['avatar'] : null);
+  }
+
   // Multi-key mode
   final bool? multiKeyEnabled; // default false
   final List<ApiKeyConfig>? apiKeys; // when enabled
   final KeyManagementConfig? keyManagement;
   // AIhubmix promo header opt-in
   final bool? aihubmixAppCodeEnabled;
-  // OpenAI-compatible provider account balance query.
+  // Provider account balance query, independent of the chat API format.
   final bool? balanceEnabled;
   final String? balanceApiPath;
   final String? balanceResultPath;
   final String balanceMethod;
   final List<Map<String, String>> balanceHeaders;
   final String balanceBody;
+  final int? balanceRefreshInterval;
+  final bool? balanceRefreshOnReply;
   // Anthropic/OpenRouter Claude prompt caching for stable system prompts.
   final bool? claudePromptCachingEnabled;
   final String? claudePromptCachingTtl;
@@ -6582,6 +7476,7 @@ class ProviderConfig {
     this.models = const [],
     this.disabledModels = const {},
     this.modelOverrides = const {},
+    this.requestBudget = const RequestBudgetOverrides(),
     this.customHeaders = const <Map<String, String>>[],
     this.customBody = const <Map<String, String>>[],
     this.proxyEnabled,
@@ -6592,6 +7487,7 @@ class ProviderConfig {
     this.proxyPassword,
     this.avatarType,
     this.avatarValue,
+    this.avatarMonochrome = false,
     this.multiKeyEnabled,
     this.apiKeys,
     this.keyManagement,
@@ -6602,6 +7498,8 @@ class ProviderConfig {
     this.balanceMethod = 'GET',
     this.balanceHeaders = const [],
     this.balanceBody = '',
+    this.balanceRefreshInterval,
+    this.balanceRefreshOnReply,
     this.claudePromptCachingEnabled = false,
     this.claudePromptCachingTtl = claudePromptCachingTtl5m,
   });
@@ -6641,6 +7539,7 @@ class ProviderConfig {
     List<String>? models,
     Set<String>? disabledModels,
     Map<String, dynamic>? modelOverrides,
+    RequestBudgetOverrides? requestBudget,
     List<Map<String, String>>? customHeaders,
     List<Map<String, String>>? customBody,
     bool? proxyEnabled,
@@ -6651,6 +7550,7 @@ class ProviderConfig {
     String? proxyPassword,
     Object? avatarType = _sentinel,
     Object? avatarValue = _sentinel,
+    bool? avatarMonochrome,
     bool? multiKeyEnabled,
     List<ApiKeyConfig>? apiKeys,
     KeyManagementConfig? keyManagement,
@@ -6661,6 +7561,8 @@ class ProviderConfig {
     String? balanceMethod,
     List<Map<String, String>>? balanceHeaders,
     String? balanceBody,
+    Object? balanceRefreshInterval = _sentinel,
+    Object? balanceRefreshOnReply = _sentinel,
     bool? claudePromptCachingEnabled,
     String? claudePromptCachingTtl,
   }) => ProviderConfig(
@@ -6689,6 +7591,7 @@ class ProviderConfig {
     models: models ?? this.models,
     disabledModels: disabledModels ?? this.disabledModels,
     modelOverrides: modelOverrides ?? this.modelOverrides,
+    requestBudget: requestBudget ?? this.requestBudget,
     customHeaders: customHeaders ?? this.customHeaders,
     customBody: customBody ?? this.customBody,
     proxyEnabled: proxyEnabled ?? this.proxyEnabled,
@@ -6703,6 +7606,7 @@ class ProviderConfig {
     avatarValue: (identical(avatarValue, _sentinel))
         ? this.avatarValue
         : (avatarValue as String?),
+    avatarMonochrome: avatarMonochrome ?? this.avatarMonochrome,
     multiKeyEnabled: multiKeyEnabled ?? this.multiKeyEnabled,
     apiKeys: apiKeys ?? this.apiKeys,
     keyManagement: keyManagement ?? this.keyManagement,
@@ -6714,6 +7618,12 @@ class ProviderConfig {
     balanceMethod: balanceMethod ?? this.balanceMethod,
     balanceHeaders: balanceHeaders ?? this.balanceHeaders,
     balanceBody: balanceBody ?? this.balanceBody,
+    balanceRefreshInterval: identical(balanceRefreshInterval, _sentinel)
+        ? this.balanceRefreshInterval
+        : balanceRefreshInterval as int?,
+    balanceRefreshOnReply: identical(balanceRefreshOnReply, _sentinel)
+        ? this.balanceRefreshOnReply
+        : balanceRefreshOnReply as bool?,
     claudePromptCachingEnabled:
         claudePromptCachingEnabled ?? this.claudePromptCachingEnabled,
     claudePromptCachingTtl:
@@ -6745,6 +7655,7 @@ class ProviderConfig {
     'models': models,
     'disabledModels': disabledModels.toList(),
     'modelOverrides': modelOverrides,
+    if (!requestBudget.isEmpty) 'requestBudget': requestBudget.toJson(),
     'customHeaders': customHeaders,
     'customBody': customBody,
     'proxyEnabled': proxyEnabled,
@@ -6755,6 +7666,7 @@ class ProviderConfig {
     'proxyPassword': proxyPassword,
     'avatarType': avatarType,
     'avatarValue': avatarValue,
+    'avatarMonochrome': avatarMonochrome,
     'multiKeyEnabled': multiKeyEnabled,
     'apiKeys': apiKeys?.map((e) => e.toJson()).toList(),
     'keyManagement': keyManagement?.toJson(),
@@ -6765,6 +7677,10 @@ class ProviderConfig {
     'balanceMethod': balanceMethod,
     'balanceHeaders': balanceHeaders,
     'balanceBody': balanceBody,
+    if (balanceRefreshInterval != null)
+      'balanceRefreshInterval': balanceRefreshInterval,
+    if (balanceRefreshOnReply != null)
+      'balanceRefreshOnReply': balanceRefreshOnReply,
     'claudePromptCachingEnabled': claudePromptCachingEnabled,
     'claudePromptCachingTtl': resolveClaudePromptCachingTtl(
       claudePromptCachingTtl,
@@ -6813,6 +7729,7 @@ class ProviderConfig {
           (k, v) => MapEntry(k.toString(), v),
         ) ??
         const {},
+    requestBudget: RequestBudgetOverrides.fromJson(json['requestBudget']),
     customHeaders: _customRequestRowsFromJson(
       json['customHeaders'],
       keyName: 'name',
@@ -6831,6 +7748,7 @@ class ProviderConfig {
     proxyPassword: json['proxyPassword'] as String?,
     avatarType: json['avatarType'] as String?,
     avatarValue: json['avatarValue'] as String?,
+    avatarMonochrome: json['avatarMonochrome'] == true,
     multiKeyEnabled: json['multiKeyEnabled'] as bool?,
     apiKeys: (json['apiKeys'] as List?)
         ?.whereType<Map>()
@@ -6850,6 +7768,11 @@ class ProviderConfig {
             .toList() ??
         const [],
     balanceBody: json['balanceBody'] as String? ?? '',
+    balanceRefreshInterval:
+        isBalanceRefreshInterval(json['balanceRefreshInterval'])
+        ? json['balanceRefreshInterval'] as int
+        : null,
+    balanceRefreshOnReply: json['balanceRefreshOnReply'] as bool?,
     claudePromptCachingEnabled:
         json['claudePromptCachingEnabled'] as bool? ?? false,
     claudePromptCachingTtl: resolveClaudePromptCachingTtl(
@@ -6892,15 +7815,24 @@ class ProviderConfig {
 
   static String _defaultBase(String key) {
     final k = key.toLowerCase();
+    if (k == 'fal') return 'https://queue.fal.run';
+    if (k == 'modelscope') return 'https://api-inference.modelscope.cn/v1';
+    if (k == 'byteplus') {
+      return 'https://ark.ap-southeast.bytepluses.com/api/v3';
+    }
+    if (k == 'replicate') return 'https://api.replicate.com/v1';
     if (k.contains('tensdaq')) return 'https://tensdaq-api.x-aio.com/v1';
     if (k.contains('kelivoin')) return 'https://api.psycheas.top/v1';
     if (k.contains('openrouter')) return 'https://openrouter.ai/api/v1';
     if (k.contains('vercel')) return 'https://ai-gateway.vercel.sh/v1';
     if (k.contains('aihubmix')) return 'https://aihubmix.com/v1';
+    if (k.contains('sta1n')) return 'https://sta1n.ai/v1';
+    if (k.contains('10dian')) return 'https://api.10dianai.com/v1';
     if (k.contains('随想')) return 'https://sui-xiang.com/v1';
     if (k.contains('marucode') || k.contains('muteki')) {
       return 'https://api.muteki.site/v1';
     }
+    if (k.contains('砂糖酒馆')) return 'https://ai.ota1245.top/v1';
     if (RegExp(r'qwen|aliyun|dashscope').hasMatch(k)) {
       return 'https://dashscope.aliyuncs.com/compatible-mode/v1';
     }
@@ -7061,7 +7993,17 @@ class ProviderConfig {
           providerType: ProviderKind.openai,
           chatPath: '/chat/completions',
           useResponseApi: lowerKey == 'marucode',
-          models: const [],
+          models: switch (lowerKey) {
+            'fal' => falModels.keys.toList(),
+            'modelscope' => modelScopeCreationModels,
+            'replicate' => [
+              for (final model in ReplicateMediaModel.values) model.id,
+            ],
+            _ => const [],
+          },
+          autoVersionDisabled: lowerKey == 'fal',
+          avatarType: lowerKey == 'fal' ? 'icon' : null,
+          avatarValue: lowerKey == 'fal' ? 'assets/icons/fal-color.svg' : null,
           modelOverrides: const {},
           proxyEnabled: false,
           proxyHost: '',

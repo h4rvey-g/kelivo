@@ -10,6 +10,8 @@ import '../../core/serialize/to_markdown.dart';
 import '../../core/text_index/text_index.dart';
 import 'selected_document.dart' as selection_slice;
 import 'stable_selection_container.dart';
+import 'text_range_rect.dart';
+import '../render/source_highlights.dart';
 
 class MarkstreamCopyLimitException implements Exception {
   const MarkstreamCopyLimitException(this.bytes);
@@ -90,6 +92,65 @@ class MarkstreamSelectionController extends ChangeNotifier {
   ];
   List<DocumentNode> get selectedDocuments =>
       selections.map((selection) => selection.content).toList();
+
+  /// Locate source text without changing the user's native selection.
+  bool prepareSourceRange(SourceSpan range) {
+    for (final binding in _orderedDocuments) {
+      for (final preparer in binding.preparers.toList()) {
+        if (preparer.widget.span.contains(range.start) &&
+            !preparer.widget.prepare(range))
+          return false;
+      }
+      for (final fragment in binding._ordered) {
+        final ranges = SourceHighlights([
+          range,
+        ], const Color(0x00000000)).textRanges(fragment.widget.segments);
+        if (ranges.isEmpty) continue;
+        final textRange = TextRange(
+          start: ranges.first.start,
+          end: ranges.first.end,
+        );
+        if (!(fragment.widget.prepareRange?.call(textRange) ?? true))
+          return false;
+        final root = fragment.context.findRenderObject();
+        if (root == null) return false;
+        final rect = fragment.widget.rangeRect == null
+            ? textRangeRect(root, textRange)
+            : fragment.widget.rangeRect!(textRange);
+        return rect != null &&
+            revealRectInScrollables(
+              rect,
+              context: fragment.context,
+              boundary: binding.context,
+            );
+      }
+    }
+    return false;
+  }
+
+  /// Global geometry after [prepareSourceRange] has completed layout.
+  Rect? rectForSourceRange(SourceSpan range) {
+    for (final binding in _orderedDocuments) {
+      for (final fragment in binding._ordered) {
+        final ranges = SourceHighlights([
+          range,
+        ], const Color(0x00000000)).textRanges(fragment.widget.segments);
+        if (ranges.isEmpty) continue;
+        final root = fragment.context.findRenderObject();
+        if (root == null) continue;
+        final textRange = TextRange(
+          start: ranges.first.start,
+          end: ranges.first.end,
+        );
+        final rect = fragment.widget.rangeRect == null
+            ? textRangeRect(root, textRange)
+            : fragment.widget.rangeRect!(textRange);
+        if (rect != null) return rect;
+      }
+    }
+    return null;
+  }
+
   String get selectedMarkdown =>
       selections.map((selection) => selection.markdown).join('\n\n');
   Future<void> copySelectionAsMarkdown() async {
@@ -177,8 +238,9 @@ class SelectionProjectionRegistration {
 }
 
 class DocumentSelectionBinding {
-  DocumentSelectionBinding(this.document, this.controller, this.renderBox);
-  final RenderBox? Function() renderBox;
+  DocumentSelectionBinding(this.document, this.controller, this.context);
+  final BuildContext context;
+  RenderBox? renderBox() => context.findRenderObject() as RenderBox?;
   Offset get globalPosition {
     final box = renderBox();
     return box != null && box.hasSize
@@ -191,11 +253,12 @@ class DocumentSelectionBinding {
   final fragments = <_MarkstreamSelectionFragmentState>{};
   final groups = <SelectionGroupRegistration>{};
   final projections = <SelectionProjectionRegistration>{};
+  final preparers = <_SourceRangePreparerState>{};
   void changed() => controller.changed();
-  List<_MarkstreamSelectionFragmentState> get _ordered => fragments.toList()
-    ..sort(
-      (a, b) => a.widget.node.span.start.compareTo(b.widget.node.span.start),
-    );
+  List<_MarkstreamSelectionFragmentState> get _ordered =>
+      fragments.toList()..sort(
+        (a, b) => a.widget.node.span.start.compareTo(b.widget.node.span.start),
+      );
   TextIndex get textIndex => TextIndex.fromSegments(
     _ordered.expand((fragment) => fragment.widget.segments),
   );
@@ -229,28 +292,31 @@ class DocumentSelectionBinding {
       // between generated field characters and characters in source code.
       segments.add(TextSegment(text: text, sourceSpan: node.span, node: node));
     }
-    segments.sort((a, b) => a.sourceSpan.start.compareTo(b.sourceSpan.start));
     if (segments.isEmpty) return null;
+    // Rendered separators belong at their display offsets even when they
+    // share a source anchor with earlier content.
+    final content = selection_slice.selectedDocument(
+      document,
+      segments,
+      replacements: replacements,
+      visible: {
+        for (final fragment in fragments) fragment.widget.node,
+        for (final fragment in fragments)
+          for (final segment in fragment.widget.segments)
+            if (segment.node != null) segment.node!,
+        for (final group in groups)
+          if (group.node() != null) group.node()!,
+      },
+      complete: {
+        for (final group in groups)
+          if (group.node() != null && group.complete) group.node()!,
+      },
+    );
+    segments.sort((a, b) => a.sourceSpan.start.compareTo(b.sourceSpan.start));
     return MarkstreamSelection(
       document: document,
       segments: segments,
-      content: selection_slice.selectedDocument(
-        document,
-        segments,
-        replacements: replacements,
-        visible: {
-          for (final fragment in fragments) fragment.widget.node,
-          for (final fragment in fragments)
-            for (final segment in fragment.widget.segments)
-              if (segment.node != null) segment.node!,
-          for (final group in groups)
-            if (group.node() != null) group.node()!,
-        },
-        complete: {
-          for (final group in groups)
-            if (group.node() != null && group.complete) group.node()!,
-        },
-      ),
+      content: content,
     );
   }
 }
@@ -270,6 +336,42 @@ class DocumentSelectionScope extends InheritedWidget {
       oldWidget.binding != binding;
 }
 
+/// A paginated source container can expose its target before glyph lookup.
+class SourceRangePreparer extends StatefulWidget {
+  const SourceRangePreparer({
+    super.key,
+    required this.span,
+    required this.prepare,
+    required this.child,
+  });
+  final SourceSpan span;
+  final bool Function(SourceSpan) prepare;
+  final Widget child;
+  @override
+  State<SourceRangePreparer> createState() => _SourceRangePreparerState();
+}
+
+class _SourceRangePreparerState extends State<SourceRangePreparer> {
+  DocumentSelectionBinding? _binding;
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final binding = DocumentSelectionScope.maybeOf(context);
+    if (binding == _binding) return;
+    _binding?.preparers.remove(this);
+    _binding = binding;
+    binding?.preparers.add(this);
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
+  @override
+  void dispose() {
+    _binding?.preparers.remove(this);
+    super.dispose();
+  }
+}
+
 /// Explicit projection for extension widgets. Each fragment must describe
 /// exactly the selectable UTF-16 text underneath it, excluding nested fragments.
 class MarkstreamSelectionFragment extends StatefulWidget {
@@ -278,10 +380,14 @@ class MarkstreamSelectionFragment extends StatefulWidget {
     required this.node,
     required this.segments,
     required this.child,
+    this.rangeRect,
+    this.prepareRange,
   });
   final MarkdownNode node;
   final List<TextSegment> segments;
   final Widget child;
+  final Rect? Function(TextRange)? rangeRect;
+  final bool Function(TextRange)? prepareRange;
   @override
   State<MarkstreamSelectionFragment> createState() =>
       _MarkstreamSelectionFragmentState();

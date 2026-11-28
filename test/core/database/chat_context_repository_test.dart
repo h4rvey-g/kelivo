@@ -1,8 +1,11 @@
+import 'package:Kelivo/core/database/chat_database_observer.dart';
+import 'package:Kelivo/core/models/compress_context_options.dart';
 import 'package:Kelivo/core/models/image_context.dart';
 import 'dart:io';
 import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:Kelivo/core/models/request_budget.dart';
 import 'package:Kelivo/core/database/chat_database_repository.dart';
 import 'package:Kelivo/core/models/chat_message.dart';
 import 'package:Kelivo/core/models/conversation.dart';
@@ -14,10 +17,15 @@ import 'package:Kelivo/utils/mcp_structured_image.dart';
 void main() {
   late Directory dir;
   late ChatDatabaseRepository repo;
+  late ChatDatabaseObserver observer;
   final conversation = Conversation(id: 'chat', title: 'Keep my title');
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('context_nodes_');
-    repo = ChatDatabaseRepository.open(file: File('${dir.path}/chat.sqlite'));
+    observer = ChatDatabaseObserver();
+    repo = ChatDatabaseRepository.open(
+      file: File('${dir.path}/chat.sqlite'),
+      observer: observer,
+    );
     await repo.ensureReady();
     for (final id in ['u1', 'a1', 'u2', 'a2', 'u3', 'a3']) {
       await repo.appendLinearMessageToConversation(
@@ -35,6 +43,348 @@ void main() {
     await repo.close();
     await dir.delete(recursive: true);
   });
+
+  for (final count in [0, 1, 3, 4, 13, 25]) {
+    test(
+      'operation history pages $count records without hydrating details',
+      () async {
+        final operations = [
+          for (var i = 0; i < count; i++)
+            ContextOperation(
+              id: 'operation-$i',
+              kind: ContextOperationKind.compress,
+              anchorGroupId: 'u1',
+              appliedAfterGroupId: 'a3',
+              sourceGroups: const ['u1'],
+              dependencies: const [],
+              createdAt: DateTime.utc(2026, 1, 1, 0, i),
+              revoked: true,
+              summary: '${'a' * 239}😀${'body' * 25000}',
+              originalSummary: 'original',
+              compressionDetails: i == count - 1
+                  ? {
+                      'nativeCompaction': {'opaque': 'payload' * 25000},
+                      'nativeContextImported': true,
+                    }
+                  : const {},
+            ),
+        ];
+        await repo.restoreContextOperations(
+          'chat',
+          operations,
+          expectedFingerprint: (await repo.readContextSnapshot(
+            'chat',
+          )).fingerprint,
+        );
+        observer.reset();
+        final ids = <String>[];
+        var page = await repo.readContextOperationPage(
+          'chat',
+          offset: 0,
+          limit: 3,
+        );
+        expect(page.items.length, count < 3 ? count : 3);
+        while (true) {
+          for (final item in page.items) {
+            expect(item.summaryPreview.length, lessThanOrEqualTo(240));
+            expect(item.summaryPreview, item.isNative ? '' : 'a' * 239);
+          }
+          ids.addAll(page.items.map((item) => item.id));
+          expect(page.hasMore, ids.length < count);
+          if (!page.hasMore) break;
+          page = await repo.readContextOperationPage(
+            'chat',
+            offset: ids.length,
+            limit: 10,
+          );
+          expect(page.items.length, lessThanOrEqualTo(10));
+        }
+        expect(ids, operations.reversed.map((operation) => operation.id));
+        expect(
+          observer.snapshot().operations.containsKey(
+            ChatDatabaseOperation.queryMessagesByIds,
+          ),
+          isFalse,
+        );
+        expect(
+          (await repo.readContextOperationPage(
+            'chat',
+            offset: count,
+            limit: 10,
+          )).items,
+          isEmpty,
+        );
+        expect(await repo.readContextOperation('chat', 'missing'), isNull);
+        if (operations.isNotEmpty) {
+          final detail = await repo.readContextOperation(
+            'chat',
+            operations.last.id,
+          );
+          expect(detail!.toJson(), operations.last.toJson());
+        }
+      },
+    );
+  }
+
+  test(
+    'paged status matches full history, with stable timestamp ordering',
+    () async {
+      ContextOperation operation(
+        String id,
+        ContextOperationKind kind, {
+        List<String> dependencies = const [],
+        bool revoked = false,
+        DateTime? createdAt,
+      }) => ContextOperation(
+        id: id,
+        kind: kind,
+        anchorGroupId: 'u1',
+        appliedAfterGroupId: 'a3',
+        sourceGroups: const ['u1'],
+        dependencies: dependencies,
+        createdAt: createdAt ?? DateTime.utc(2026),
+        revoked: revoked,
+      );
+      final operations = [
+        operation(
+          'summary',
+          ContextOperationKind.compress,
+          createdAt: DateTime.utc(2027),
+        ),
+        operation(
+          'replacement',
+          ContextOperationKind.compress,
+          dependencies: ['summary'],
+        ),
+        operation('clear', ContextOperationKind.clear),
+        operation('pin', ContextOperationKind.start),
+        operation('revoked-clear', ContextOperationKind.clear, revoked: true),
+        operation(
+          'latest',
+          ContextOperationKind.compress,
+          createdAt: DateTime.utc(2028).toLocal(),
+        ),
+      ];
+      await repo.restoreContextOperations(
+        'chat',
+        operations,
+        expectedFingerprint: (await repo.readContextSnapshot(
+          'chat',
+        )).fingerprint,
+      );
+      final statuses = ContextHistory.operationStatuses(operations);
+      final ids = <String>[];
+      for (var i = 0; i < operations.length; i++) {
+        final item = (await repo.readContextOperationPage(
+          'chat',
+          offset: i,
+          limit: 1,
+        )).items.single;
+        ids.add(item.id);
+        expect((
+          hidden: item.hidden,
+          superseded: item.superseded,
+        ), statuses[item.id]);
+      }
+      expect(ids, [
+        'latest',
+        'summary',
+        'revoked-clear',
+        'pin',
+        'clear',
+        'replacement',
+      ]);
+    },
+  );
+
+  test(
+    'range metadata preserves Unicode and attachment selection without loading bodies',
+    () async {
+      final additions = [
+        ChatMessage(
+          id: 'unicode',
+          role: 'user',
+          conversationId: 'chat',
+          parts: const [TextPart('😀'), TextPart('文')],
+        ),
+        ChatMessage(
+          id: 'blank',
+          role: 'user',
+          conversationId: 'chat',
+          content: '\u2003\n',
+        ),
+        ChatMessage(
+          id: 'image',
+          role: 'user',
+          conversationId: 'chat',
+          parts: const [ImagePart(uri: 'https://example.com/image.png')],
+        ),
+        ChatMessage(
+          id: 'broken',
+          role: 'user',
+          conversationId: 'chat',
+          parts: const [
+            MalformedPart(
+              rawKind: 'file',
+              rawPayload: '{}',
+              parseError: 'missing_uri',
+            ),
+          ],
+        ),
+      ];
+      for (final message in additions) {
+        await repo.appendLinearMessageToConversation(
+          conversation: conversation,
+          message: message,
+        );
+      }
+      observer.reset();
+      final metadata = await repo.readCompressionHistory('chat');
+      final counts = await repo.getContextMessageCounts('chat', limit: 100);
+      expect(
+        observer.snapshot().operations.containsKey(
+          ChatDatabaseOperation.queryMessagesByIds,
+        ),
+        isFalse,
+      );
+      expect(
+        observer.snapshot().operations.containsKey(
+          ChatDatabaseOperation.queryMessageRange,
+        ),
+        isFalse,
+      );
+      expect(counts, (stored: 10, messages: 10, summaries: 0));
+      final byId = {for (final m in metadata.messages) m.id: m};
+      expect(byId['unicode']!.contentLength, 3);
+      expect(byId['blank']!.isUserMessage, isFalse);
+      expect(byId['image']!.isUserMessage, isTrue);
+      expect(byId['broken']!.isUserMessage, isFalse);
+      final history = await repo.readContextHistory('chat');
+      for (final mode in CompressContextLimitMode.values) {
+        final options = CompressContextOptions(
+          mode: mode,
+          maxChars: 14,
+          keepUserMessages: 2,
+        );
+        final range = selectCompressionRange(
+          metadata.messages,
+          metadata.operations,
+          options,
+        );
+        final full = selectCompressionHistory(
+          history.messages,
+          history.operations,
+          options,
+        );
+        expect(range.covered.map((m) => m.id), full.covered.map((m) => m.id));
+        expect(range.retained.map((m) => m.id), full.retained.map((m) => m.id));
+      }
+    },
+  );
+
+  test(
+    'fixed start persists, moves atomically and counts the full pinned range',
+    () async {
+      Future<void> pin(String group) async {
+        final snapshot = await repo.readContextSnapshot('chat');
+        await repo.appendContextOperation(
+          'chat',
+          ContextOperation(
+            id: 'pin-$group',
+            kind: ContextOperationKind.start,
+            anchorGroupId: group,
+            appliedAfterGroupId: group,
+            sourceGroups: [group],
+            dependencies: const [],
+            createdAt: DateTime.now(),
+          ),
+          expectedFingerprint: snapshot.fingerprint,
+        );
+      }
+
+      await pin('u2');
+      expect(
+        await repo.contextBoundaryIndex(
+          'chat',
+          await repo.readContextOperations('chat'),
+        ),
+        2,
+      );
+      expect(
+        (await repo.getEffectiveContextMessages(
+          'chat',
+          limit: 1,
+        )).map((m) => m.id),
+        ['u2', 'a2', 'u3', 'a3'],
+      );
+      expect(
+        (await repo.getContextMessageCounts('chat', limit: 1)).messages,
+        4,
+      );
+      await repo.close();
+      repo = ChatDatabaseRepository.open(file: File('${dir.path}/chat.sqlite'));
+      await repo.ensureReady();
+      expect(
+        (await repo.getEffectiveContextMessages('chat', limit: 1)).first.id,
+        'u2',
+      );
+      await pin('u3');
+      final operations = await repo.readContextOperations('chat');
+      expect(
+        operations
+            .where((op) => op.isFixedStart && !op.revoked)
+            .single
+            .anchorGroupId,
+        'u3',
+      );
+      expect(
+        (await repo.getEffectiveContextMessages(
+          'chat',
+          limit: 1,
+        )).map((m) => m.id),
+        ['u3', 'a3'],
+      );
+      expect(await repo.getMessageCount('chat'), 6);
+      final copy = (await repo.duplicateConversation('chat'))!;
+      expect(
+        (await repo.getEffectiveContextMessages(
+          copy.id,
+          limit: 1,
+        )).map((m) => m.content),
+        ['Original u3', 'Original a3'],
+      );
+      final fork = (await repo.forkConversationWithVersions(
+        sourceId: 'chat',
+        targetRevisionId: 'a2',
+      ))!;
+      expect(
+        ContextHistory.fixedStart(await repo.readContextOperations(fork.id)),
+        isNull,
+      );
+      final revision = (await repo.appendMessageVersion(
+        messageId: 'u3',
+        content: 'revised u3',
+      ))!;
+      expect(
+        (await repo.getEffectiveContextMessages('chat', limit: 1)).first.id,
+        revision.message.id,
+      );
+      await repo.deleteMessage('u3');
+      expect(
+        ContextHistory.fixedStart(await repo.readContextOperations('chat')),
+        isNotNull,
+      );
+      await repo.deleteMessage(revision.message.id);
+      expect(
+        ContextHistory.fixedStart(await repo.readContextOperations('chat')),
+        isNull,
+      );
+      expect(
+        (await repo.getEffectiveContextMessages('chat', limit: 1)).single.id,
+        'a3',
+      );
+    },
+  );
 
   Future<ContextOperation> compact(
     String id,
@@ -121,7 +471,7 @@ void main() {
         images: images,
         latestUserId: original.id,
         userTurns: RequestImageContext.userTurnsFor(history),
-        maxImageBytes: 16,
+        budget: RequestBudget(totalImageBytes: 16),
       );
       final omitted = await request.historyOmissions();
       expect(omitted, {images[1].key});
@@ -139,34 +489,66 @@ void main() {
         ),
         latestUserId: original.id,
         userTurns: RequestImageContext.userTurnsFor(history),
-        maxImageBytes: 16,
+        budget: RequestBudget(totalImageBytes: 16),
       );
       expect(await restored.historyOmissions(), omitted);
     },
   );
 
   test(
-    'image pins survive fork and backup, remap message ids, and delete with their conversation',
+    'image preferences survive fork and backup, remap pins and exclusions, and delete with their conversation',
     () async {
+      final originalKey = const ContextImageIdentity('u1', 'part:1').key;
+      await repo.setToolEvents('a1', [
+        {
+          'id': 'read1',
+          'name': 'view_image',
+          'content': 'Saved observation',
+          'metadata': {
+            kMcpResultMetadataKey: mcpResultMetadata([
+              'data:image/png;base64,YWJj',
+            ]),
+            'chatImage': {
+              'version': 1,
+              'sourceKey': originalKey,
+              'directAsset': true,
+              'mime': 'image/png',
+            },
+          },
+        },
+      ]);
       final settings = ImageContextSettings(
         automatic: false,
-        pinned: {
-          const ContextImageIdentity('u1', 'part:1').key,
-          const ContextImageIdentity('u3', 'part:0').key,
-        },
+        allowRecall: true,
+        pinned: {originalKey, const ContextImageIdentity('u3', 'part:0').key},
       );
       await repo.saveImageContextSettings('chat', settings);
+      await repo.updateImageContextSettings(
+        'chat',
+        (current) => current.exclude(settings.pinned, true),
+      );
       final fork = (await repo.forkConversationWithVersions(
         sourceId: 'chat',
         targetRevisionId: 'a1',
-        title: 'fork',
       ))!;
       final forkMessages = (await repo.readContextSnapshot(fork.id)).messages;
       final forkSettings = await repo.readImageContextSettings(fork.id);
       expect(forkSettings.automatic, isFalse);
+      expect(forkSettings.allowRecall, isTrue);
       expect(forkSettings.pinned, {
         ContextImageIdentity(forkMessages.first.id, 'part:1').key,
       });
+      expect(forkSettings.excluded, forkSettings.pinned);
+      final forkAlias = RequestImageContext.collect(
+        await repo.readImageContextHistory(fork.id),
+      ).single;
+      expect(forkAlias.materializationKey, originalKey);
+      expect(forkAlias.sourceContextKey, forkSettings.excluded.single);
+      final forkImages = await RequestImageContext(
+        settings: forkSettings,
+        images: [forkAlias],
+      ).preview();
+      expect(forkImages.single.inheritedExclusion, isTrue);
       final snapshot = File('${dir.path}/images.sqlite');
       await ChatDatabaseRepository.createConsistentSnapshot(
         sourceFile: File('${dir.path}/chat.sqlite'),
@@ -185,10 +567,29 @@ void main() {
         final importedMessages = (await target.readContextSnapshot(
           importedId,
         )).messages;
-        expect((await target.readImageContextSettings(importedId)).pinned, {
+        final importedSettings = await target.readImageContextSettings(
+          importedId,
+        );
+        expect(importedSettings.automatic, isFalse);
+        expect(importedSettings.allowRecall, isTrue);
+        expect(importedSettings.pinned, {
           ContextImageIdentity(importedMessages.first.id, 'part:1').key,
           ContextImageIdentity(importedMessages[4].id, 'part:0').key,
         });
+        expect(importedSettings.excluded, importedSettings.pinned);
+        final importedAlias = RequestImageContext.collect(
+          await target.readImageContextHistory(importedId),
+        ).single;
+        expect(importedAlias.materializationKey, originalKey);
+        expect(
+          importedAlias.sourceContextKey,
+          ContextImageIdentity(importedMessages.first.id, 'part:1').key,
+        );
+        final importedImages = await RequestImageContext(
+          settings: importedSettings,
+          images: [importedAlias],
+        ).preview();
+        expect(importedImages.single.inheritedExclusion, isTrue);
         expect(
           (await target.mergeBackupSnapshot(snapshot)).importedConversations,
           0,
@@ -201,6 +602,10 @@ void main() {
         expect(
           (await target.readImageContextSettings(importedId)).automatic,
           isTrue,
+        );
+        expect(
+          (await target.readImageContextSettings(importedId)).allowRecall,
+          isFalse,
         );
       } finally {
         await target.close();
@@ -238,9 +643,7 @@ void main() {
     () async {
       await compact('S1', ['u1', 'a1']);
       await compact('S2', ['u1', 'a1', 'u2', 'a2'], depends: ['S1']);
-      final state = ContextHistory.operationsFingerprint(
-        await repo.readContextOperations('chat'),
-      );
+      final state = (await repo.readContextMutationState('chat')).revision;
       final edited = await repo.appendMessageVersion(
         messageId: 'u1',
         content: 'corrected',
@@ -260,9 +663,7 @@ void main() {
     'a new node after confirmation rejects the source edit without partial writes',
     () async {
       await compact('S1', ['u1', 'a1']);
-      final state = ContextHistory.operationsFingerprint(
-        await repo.readContextOperations('chat'),
-      );
+      final state = (await repo.readContextMutationState('chat')).revision;
       await compact('S2', ['u1', 'a1', 'u2', 'a2'], depends: ['S1']);
       await expectLater(
         repo.appendMessageVersion(
@@ -308,9 +709,9 @@ void main() {
   });
 
   test(
-    'historical regeneration uses original history and keeps following assistant',
+    'historical regeneration reuses earlier summaries and keeps following assistant',
     () async {
-      await compact('S1', ['u1', 'a1']);
+      final summary = await compact('S1', ['u1', 'a1']);
       final selected = await repo.appendMessageVersion(
         messageId: 'u3',
         content: 'selected version',
@@ -323,8 +724,7 @@ void main() {
         includeFollowingAssistant: true,
       );
       expect(result.map((m) => m.id), [
-        'u1',
-        'a1',
+        summary.summaryMessageId,
         'u2',
         'a2',
         selected!.message.id,
@@ -351,6 +751,30 @@ void main() {
         'Original u3',
         'Original a3',
       ]);
+    },
+  );
+
+  test(
+    'deleting inactive versions keeps a summary of the selected revision',
+    () async {
+      final edited = (await repo.appendMessageVersion(
+        messageId: 'u1',
+        content: 'selected',
+      ))!.message;
+      await compact('S1', ['u1', 'a1']);
+      final before = await effective();
+      final result = await repo.deleteMessages(
+        conversationId: 'chat',
+        messageIds: {'u1'},
+        versionSelectionChanges: {},
+        retainedMessageId: edited.id,
+      );
+      expect(result?.messages.map((m) => m.id), ['u1']);
+      expect(
+        (await repo.readContextOperations('chat')).single.revoked,
+        isFalse,
+      );
+      expect(await effective(), before);
     },
   );
 
@@ -443,6 +867,40 @@ void main() {
         'Original u3',
         'Original a3',
       ]);
+    },
+  );
+
+  test(
+    'undo fixed start also revokes compression that depends on its projection',
+    () async {
+      await compact('old', ['u1', 'a1', 'u2', 'a2']);
+      final snapshot = await repo.readContextSnapshot('chat');
+      await repo.appendContextOperation(
+        'chat',
+        ContextOperation(
+          id: 'pin',
+          kind: ContextOperationKind.start,
+          anchorGroupId: 'u2',
+          appliedAfterGroupId: 'u2',
+          sourceGroups: ['u2'],
+          dependencies: [],
+          createdAt: DateTime(2026),
+        ),
+        expectedFingerprint: snapshot.fingerprint,
+      );
+      await compact('new', ['u2', 'a2']);
+      final operations = await repo.readContextOperations('chat');
+      expect(operations.last.dependencies, ['pin']);
+      expect(await effective(), ['Summary new', 'Original u3', 'Original a3']);
+      await repo.changeContextOperation(
+        'chat',
+        'pin',
+        includeDependents: true,
+        expectedState: ContextHistory.operationsFingerprint(operations),
+      );
+      expect(await effective(), ['Summary old', 'Original u3', 'Original a3']);
+      expect((await repo.readContextOperations('chat')).last.revoked, isTrue);
+      expect(await repo.getMessageCount('chat'), 6);
     },
   );
 
@@ -659,13 +1117,11 @@ void main() {
       final old = await repo.forkConversationWithVersions(
         sourceId: 'chat',
         targetRevisionId: 'u2',
-        title: 'old',
       );
       expect(await repo.readContextOperations(old!.id), isEmpty);
       final current = await repo.forkConversationWithVersions(
         sourceId: 'chat',
         targetRevisionId: 'a3',
-        title: 'current',
         preserveVersions: false,
       );
       expect((await repo.readContextOperations(current!.id)).length, 1);
@@ -687,7 +1143,6 @@ void main() {
       final fork = (await repo.forkConversationWithVersions(
         sourceId: 'chat',
         targetRevisionId: 'a3',
-        title: 'Fork',
         preserveVersions: false,
       ))!;
       expect(

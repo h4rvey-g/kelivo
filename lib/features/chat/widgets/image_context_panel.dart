@@ -1,3 +1,4 @@
+import '../../../core/models/request_budget.dart';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -134,15 +135,18 @@ class _ImageContextPanelState extends State<ImageContextPanel> {
     }
   }
 
-  Future<void> _save(ImageContextSettings settings) async {
+  Future<void> _save(
+    ImageContextSettings Function(ImageContextSettings) update,
+  ) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await widget.chat.setImageContextSettings(
+      await widget.chat.updateImageContextSettings(
         widget.conversationId,
-        settings,
+        update,
       );
       await widget.usage.refresh(widget.conversationId, force: true);
       if (mounted) await _load();
@@ -187,6 +191,51 @@ class _ImageContextPanelState extends State<ImageContextPanel> {
     }
   }
 
+  Widget _settingCard({
+    required String label,
+    required String description,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    return SectionCard(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: AppFontWeights.medium,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  description,
+                  style: TextStyle(
+                    fontSize: 12,
+                    height: 1.5,
+                    color: cs.onSurface.withValues(alpha: 0.5),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 16),
+          IosSwitch(
+            value: value,
+            semanticLabel: label,
+            onChanged: _busy ? null : onChanged,
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
@@ -215,52 +264,21 @@ class _ImageContextPanelState extends State<ImageContextPanel> {
                     ),
                     if (settings != null) ...[
                       const SizedBox(height: 18),
-                      SectionCard(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 12,
+                      _settingCard(
+                        label: l10n.imageContextAutomatic,
+                        description: l10n.imageContextAutomaticDescription,
+                        value: settings.automatic,
+                        onChanged: (value) => _save(
+                          (current) => current.copyWith(automatic: value),
                         ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    l10n.imageContextAutomatic,
-                                    style: TextStyle(
-                                      fontSize: 14,
-                                      fontWeight: AppFontWeights.medium,
-                                    ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    l10n.imageContextAutomaticDescription,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      height: 1.5,
-                                      color: cs.onSurface.withValues(
-                                        alpha: 0.5,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 16),
-                            IosSwitch(
-                              value: settings.automatic,
-                              semanticLabel: l10n.imageContextAutomatic,
-                              onChanged: _busy
-                                  ? null
-                                  : (value) => _save(
-                                      ImageContextSettings(
-                                        automatic: value,
-                                        pinned: settings.pinned,
-                                      ),
-                                    ),
-                            ),
-                          ],
+                      ),
+                      const SizedBox(height: 10),
+                      _settingCard(
+                        label: l10n.imageContextAllowRecall,
+                        description: l10n.imageContextAllowRecallDescription,
+                        value: settings.allowRecall,
+                        onChanged: (value) => _save(
+                          (current) => current.copyWith(allowRecall: value),
                         ),
                       ),
                     ],
@@ -428,8 +446,14 @@ class _ImageContextPanelState extends State<ImageContextPanel> {
             final originalIndex = items.length - index - 1;
             final item = items[originalIndex];
             final image = item.image;
+            final excludedWithOriginal = item.inheritedExclusion;
+            final pinned = item.pinned && !item.excluded;
             final available = !image.unavailable && item.bytes != null;
-            final status = !available
+            final status = excludedWithOriginal
+                ? l10n.imageContextExcludedWithOriginal
+                : item.excluded
+                ? l10n.imageContextExcluded
+                : !available
                 ? l10n.imageContextMissing
                 : item.included
                 ? l10n.imageContextIncluded
@@ -463,6 +487,25 @@ class _ImageContextPanelState extends State<ImageContextPanel> {
                               fontWeight: AppFontWeights.medium,
                             ),
                           ),
+                          if ((item.bytes ?? 0) > 0 || pinned) ...[
+                            const SizedBox(height: 4),
+                            Text(
+                              [
+                                if (item.sizeIsEstimate)
+                                  l10n.imageContextSizeUnknown
+                                else if ((item.bytes ?? 0) > 0)
+                                  l10n.imageContextEncodedSize(
+                                    (item.bytes! / RequestBudget.mib)
+                                        .toStringAsFixed(2),
+                                  ),
+                                if (pinned) l10n.imageContextPinned,
+                              ].join(' · '),
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: cs.onSurface.withValues(alpha: .55),
+                              ),
+                            ),
+                          ],
                           const SizedBox(height: 6),
                           Row(
                             children: [
@@ -493,20 +536,43 @@ class _ImageContextPanelState extends State<ImageContextPanel> {
                     ),
                     const SizedBox(width: 8),
                     IosIconButton(
-                      icon: item.pinned ? Lucide.PinOff : Lucide.Pin,
+                      icon: item.excluded ? Lucide.RotateCcw : Lucide.ImageOff,
                       size: 17,
                       minSize: 36,
-                      color: item.pinned
+                      color: item.excluded
                           ? cs.primary
                           : cs.onSurface.withValues(alpha: 0.55),
-                      tooltip: item.pinned
-                          ? l10n.imageContextUnpin
-                          : l10n.imageContextPin,
-                      enabled: !_busy,
+                      tooltip: excludedWithOriginal
+                          ? l10n.imageContextExcludedWithOriginal
+                          : item.excluded
+                          ? l10n.imageContextRestore
+                          : l10n.imageContextExclude,
+                      enabled:
+                          !_busy &&
+                          !excludedWithOriginal &&
+                          (available || item.excluded),
                       onTap: () => _save(
-                        _request!.settings.pin(image.key, !item.pinned),
+                        (current) => current.exclude({
+                          image.exclusionKey,
+                        }, !item.excluded),
                       ),
                     ),
+                    if (!item.excluded)
+                      IosIconButton(
+                        icon: item.pinned ? Lucide.PinOff : Lucide.Pin,
+                        size: 17,
+                        minSize: 36,
+                        color: item.pinned
+                            ? cs.primary
+                            : cs.onSurface.withValues(alpha: 0.55),
+                        tooltip: item.pinned
+                            ? l10n.imageContextUnpin
+                            : l10n.imageContextPin,
+                        enabled: !_busy,
+                        onTap: () => _save(
+                          (current) => current.pin(image.key, !item.pinned),
+                        ),
+                      ),
                     if (widget.onAttach != null)
                       IosIconButton(
                         icon: Lucide.Plus,

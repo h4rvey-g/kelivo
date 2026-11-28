@@ -1,6 +1,7 @@
 import '../widgets/settings_search_target.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'mobile_background_settings_page.dart';
+import 'sidebar_settings_page.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -15,10 +16,12 @@ import 'message_style_settings_page.dart';
 import 'theme_settings_page.dart';
 import '../../../theme/palettes.dart';
 import '../../../l10n/app_localizations.dart';
+import '../../../l10n/app_language.dart';
 import '../../../shared/widgets/ios_switch.dart';
 import '../../../shared/widgets/tip_icon.dart';
 import '../../../core/services/haptics.dart';
 import 'package:file_picker/file_picker.dart';
+import '../../../core/models/translation_language.dart';
 import '../widgets/language_select_sheet.dart';
 import 'package:Kelivo/theme/app_font_weights.dart';
 import 'package:Kelivo/theme/app_semantic_colors.dart';
@@ -43,9 +46,7 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
     String paletteName() {
       final settings = context.read<SettingsProvider>();
       final palette = ThemePalettes.byId(settings.themePaletteId);
-      return Localizations.localeOf(context).languageCode == 'zh'
-          ? palette.displayNameZh
-          : palette.displayNameEn;
+      return palette.displayName(l10n);
     }
 
     return Scaffold(
@@ -84,13 +85,7 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
                 detailBuilder: (ctx) {
                   final settings = ctx.watch<SettingsProvider>();
                   String labelFor(Locale l) {
-                    if (l.languageCode == 'zh') {
-                      if ((l.scriptCode ?? '').toLowerCase() == 'hant') {
-                        return l10n.languageDisplayTraditionalChinese;
-                      }
-                      return l10n.displaySettingsPageLanguageChineseLabel;
-                    }
-                    return l10n.displaySettingsPageLanguageEnglishLabel;
+                    return AppLanguage.fromLocale(l).nativeName;
                   }
 
                   return Text(
@@ -107,6 +102,13 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
                   await _showLanguageSheet(context);
                   if (mounted) setState(() {});
                 },
+              ),
+              _iosDivider(context),
+              _iosNavRow(
+                context,
+                icon: Lucide.panelLeft,
+                label: l10n.sidebarSettingsTitle,
+                onTap: () => openSidebarSettings(context),
               ),
               _iosDivider(context),
               _iosNavRow(
@@ -335,7 +337,6 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
               ),
             ],
           ),
-          // Inline cards replaced by sheet-triggering rows above.
         ],
       ),
     );
@@ -424,33 +425,25 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
         return SafeArea(
           child: Padding(
             padding: const EdgeInsets.only(bottom: 10),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                _sheetOption(
-                  ctx,
-                  label: l10n.settingsPageSystemMode,
-                  onTap: () => Navigator.of(ctx).pop('system'),
-                ),
-                _sheetDividerNoIcon(ctx),
-                _sheetOption(
-                  ctx,
-                  label: l10n.displaySettingsPageLanguageChineseLabel,
-                  onTap: () => Navigator.of(ctx).pop('zh_CN'),
-                ),
-                _sheetDividerNoIcon(ctx),
-                _sheetOption(
-                  ctx,
-                  label: l10n.languageDisplayTraditionalChinese,
-                  onTap: () => Navigator.of(ctx).pop('zh_Hant'),
-                ),
-                _sheetDividerNoIcon(ctx),
-                _sheetOption(
-                  ctx,
-                  label: l10n.displaySettingsPageLanguageEnglishLabel,
-                  onTap: () => Navigator.of(ctx).pop('en_US'),
-                ),
-              ],
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _sheetOption(
+                    ctx,
+                    label: l10n.settingsPageSystemMode,
+                    onTap: () => Navigator.of(ctx).pop('system'),
+                  ),
+                  for (final language in AppLanguage.values) ...[
+                    _sheetDividerNoIcon(ctx),
+                    _sheetOption(
+                      ctx,
+                      label: language.nativeName,
+                      onTap: () => Navigator.of(ctx).pop(language.tag),
+                    ),
+                  ],
+                ],
+              ),
             ),
           ),
         );
@@ -460,21 +453,11 @@ class _DisplaySettingsPageState extends State<DisplaySettingsPage> {
     if (!context.mounted) return;
 
     final settings = context.read<SettingsProvider>();
-    switch (selected) {
-      case 'system':
-        await settings.setAppLocaleFollowSystem();
-        break;
-      case 'zh_CN':
-        await settings.setAppLocale(const Locale('zh', 'CN'));
-        break;
-      case 'zh_Hant':
-        await settings.setAppLocale(
-          const Locale.fromSubtags(languageCode: 'zh', scriptCode: 'Hant'),
-        );
-        break;
-      case 'en_US':
-      default:
-        await settings.setAppLocale(const Locale('en', 'US'));
+    if (selected == 'system') {
+      await settings.setAppLocaleFollowSystem();
+    } else {
+      final language = AppLanguage.fromTag(selected);
+      if (language != null) await settings.setAppLocale(language.locale);
     }
   }
 
@@ -1468,6 +1451,30 @@ class ChatItemDisplaySettingsPage extends StatelessWidget {
               _iosDivider(context),
               _iosSwitchRow(
                 context,
+                icon: Lucide.Image,
+                label: l10n.displayChatImagesAtToolCall,
+                value: sp.inlineChatImages,
+                onChanged: sp.setInlineChatImages,
+              ),
+              _iosDivider(context),
+              _iosSwitchRow(
+                context,
+                icon: Lucide.info,
+                label: l10n.displayChatImageInfo,
+                value: sp.showChatImageInfo,
+                onChanged: sp.setShowChatImageInfo,
+              ),
+              _iosDivider(context),
+              _iosSwitchRow(
+                context,
+                icon: Lucide.ExternalLink,
+                label: l10n.displayChatImageLink,
+                value: sp.showChatImageLink,
+                onChanged: sp.setShowChatImageLink,
+              ),
+              _iosDivider(context),
+              _iosSwitchRow(
+                context,
                 icon: Lucide.FileText,
                 label: l10n.displaySettingsPageShowProducedFilesTitle,
                 tip: l10n.displaySettingsPageShowProducedFilesSubtitle,
@@ -1546,6 +1553,17 @@ class RenderingSettingsPage extends StatelessWidget {
                 onChanged: (value) => context
                     .read<SettingsProvider>()
                     .setUseLegacyInlineCodeStyle(value),
+              ),
+              _iosDivider(context),
+              _iosSwitchRow(
+                context,
+                icon: Lucide.Code,
+                label: l10n.displaySettingsPageUseLegacyCodeBlockStyleTitle,
+                tip: l10n.displaySettingsPageUseLegacyCodeBlockStyleSubtitle,
+                value: sp.useLegacyCodeBlockStyle,
+                onChanged: (value) => context
+                    .read<SettingsProvider>()
+                    .setUseLegacyCodeBlockStyle(value),
               ),
               _iosDivider(context),
               _iosSwitchRow(
@@ -1834,6 +1852,7 @@ class BehaviorStartupSettingsPage extends StatelessWidget {
                 onTap: () async {
                   final selected = await showLanguageSelector(
                     context,
+                    languages: supportedLanguages,
                     allowClear: false,
                     selectedCode: oneTapMessageTranslationLanguage.code,
                   );
@@ -1864,6 +1883,7 @@ class BehaviorStartupSettingsPage extends StatelessWidget {
                 onTap: () async {
                   final selected = await showLanguageSelector(
                     context,
+                    languages: supportedLanguages,
                     allowClear: false,
                     selectedCode: inputTranslationLanguage.code,
                   );

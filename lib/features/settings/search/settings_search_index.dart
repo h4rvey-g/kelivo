@@ -521,6 +521,14 @@ class SettingsSearchIndex {
     }
 
     // Display rows share their localized labels with the navigation anchors.
+    if (desktop) {
+      add(
+        'desktopDisplaySettingsFullWidthChatTitle',
+        SettingsSearchDestination.display,
+        (l) => l.desktopDisplaySettingsFullWidthChatTitle,
+        keywords: 'chat width full width wide layout 聊天宽度 聊天寬度 全宽 全寬 宽屏 寬螢幕',
+      );
+    }
     add(
       'displaySettingsPageLanguageTitle',
       SettingsSearchDestination.display,
@@ -632,6 +640,24 @@ class SettingsSearchIndex {
       (l) => l.displaySettingsPageShowToolCardsTitle,
     );
     add(
+      'displayChatImagesAtToolCall',
+      SettingsSearchDestination.chatDisplay,
+      (l) => l.displayChatImagesAtToolCall,
+      keywords: 'image generation 图片 生图 创作 工具',
+    );
+    add(
+      'displayChatImageInfo',
+      SettingsSearchDestination.chatDisplay,
+      (l) => l.displayChatImageInfo,
+      keywords: 'image generation 图片 生图 创作 工具',
+    );
+    add(
+      'displayChatImageLink',
+      SettingsSearchDestination.chatDisplay,
+      (l) => l.displayChatImageLink,
+      keywords: 'image generation 图片 生图 创作 工具',
+    );
+    add(
       'displaySettingsPageShowProducedFilesTitle',
       SettingsSearchDestination.chatDisplay,
       (l) => l.displaySettingsPageShowProducedFilesTitle,
@@ -657,6 +683,12 @@ class SettingsSearchIndex {
       SettingsSearchDestination.rendering,
       (l) => l.displaySettingsPageUseLegacyInlineCodeStyleTitle,
       keywords: 'inline code legacy classic style 行内代码 行內程式碼 旧版 舊版 样式 樣式',
+    );
+    add(
+      'displaySettingsPageUseLegacyCodeBlockStyleTitle',
+      SettingsSearchDestination.rendering,
+      (l) => l.displaySettingsPageUseLegacyCodeBlockStyleTitle,
+      keywords: 'code block legacy classic style 代码块 程式碼區塊 旧版 舊版 样式 樣式',
     );
     add(
       'displaySettingsPageEnableUserMarkdownTitle',
@@ -906,6 +938,16 @@ class SettingsSearchIndex {
       );
     }
     if (desktop) {
+      add(
+        'desktopAutostartTitle',
+        SettingsSearchDestination.display,
+        (l) => l.desktopAutostartTitle,
+      );
+      add(
+        'desktopAutostartHiddenTitle',
+        SettingsSearchDestination.display,
+        (l) => l.desktopAutostartHiddenTitle,
+      );
       add(
         'displaySettingsPageTrayShowTrayTitle',
         SettingsSearchDestination.display,

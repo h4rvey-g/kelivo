@@ -12,7 +12,7 @@ class BrandAssets {
     if (key.isEmpty) return null;
     // Recompute if previously cached as null so newly added mappings take effect without restart.
     if (_cache.containsKey(key) && _cache[key] != null) return _cache[key];
-    String? result = ModelBrand.match(key)?.asset;
+    String? result = assetForModel(key) ?? ModelBrand.match(key)?.asset;
     if (result == null) {
       for (final e in _mapping) {
         if (e.key.hasMatch(key)) {
@@ -25,10 +25,78 @@ class BrandAssets {
     return result;
   }
 
-  /// Clear the in-memory cache (useful after changing mappings at runtime).
-  static void clearCache() => _cache.clear();
+  /// Match model families independently from platform and search-service names.
+  /// A gateway's namespace must not take precedence over a model's display name.
+  static String? assetForModel(String upstreamId, {String? displayName}) {
+    final family =
+        _modelAsset(upstreamId) ??
+        (displayName == null ? null : _modelAsset(displayName));
+    if (family != null) return family;
+    final slash = upstreamId.indexOf('/');
+    if (slash < 1) return null;
+    final publisher = upstreamId.substring(0, slash).trim().toLowerCase();
+    // Infer a publisher only from an exact organization name. An arbitrary
+    // gateway prefix (or a search service with a similar name) is not a model.
+    if (ModelBrand.isGroupName(publisher)) return _modelAsset(publisher);
+    final file = _publisherIcons[publisher];
+    return file == null ? null : 'assets/icons/$file';
+  }
 
-  static final Map<String, String?> _cache = <String, String?>{};
+  static String? _modelAsset(String name) {
+    final key = name.trim().toLowerCase();
+    if (key.isEmpty) return null;
+    // Catalog searches can expose thousands of ephemeral model names.
+    if (_modelCache.length >= 512 && !_modelCache.containsKey(key)) {
+      _modelCache.remove(_modelCache.keys.first);
+    }
+    return _modelCache.putIfAbsent(key, () {
+      final parts = key.split('/');
+      // e.g. fal-ai/nano-banana/edit: "edit" is not a brand, but the
+      // preceding model family is. Only the first segment is the host.
+      for (var i = parts.length - 1; i >= (parts.length > 1 ? 1 : 0); i--) {
+        final part = parts[i];
+        final brand = ModelBrand.match(part);
+        if (brand != null) return brand.asset;
+        for (final entry in _mediaModelAssets.entries) {
+          if (entry.key.hasMatch(part)) return 'assets/icons/${entry.value}';
+        }
+      }
+      return null;
+    });
+  }
+
+  static const _publisherIcons = {
+    'openai': 'openai.svg',
+    'anthropic': 'anthropic.svg',
+    'google': 'google-color.svg',
+    'google-deepmind': 'google-color.svg',
+    'meta': 'meta-color.svg',
+    'meta-llama': 'meta-color.svg',
+    'deepseek-ai': 'deepseek-color.svg',
+    'mistralai': 'mistral-color.svg',
+    'x-ai': 'xai.svg',
+    'moonshotai': 'kimi-color.svg',
+    'z-ai': 'zhipu-color.svg',
+  };
+
+  static final _mediaModelAssets = {
+    RegExp(r'(?:^|[ ._-])flux(?=$|[ ._-]|[0-9])'): 'flux.svg',
+    RegExp(r'(?:^|[ ._-])dall[-· .]?e(?=$|[ ._-]|[0-9])'): 'openai.svg',
+    RegExp(r'(?:^|[ ._-])(?:imagen|veo)(?=$|[ ._-]|[0-9])'): 'google-color.svg',
+    RegExp(r'(?:^|[ ._-])happyhorse(?=$|[ ._-]|[0-9])'):
+        'alibabacloud-color.svg',
+    RegExp(r'(?:^|[ ._-])wanx?(?=$|[ ._-]|[0-9])'): 'alibabacloud-color.svg',
+    RegExp(r'(?:^|[ ._-])nano[ -]banana(?=$|[ ._-]|[0-9])'): 'gemini-color.svg',
+  };
+
+  /// Clear the in-memory caches after changing mappings at runtime.
+  static void clearCache() {
+    _cache.clear();
+    _modelCache.clear();
+  }
+
+  static final Map<String, String?> _cache = {};
+  static final Map<String, String?> _modelCache = {};
 
   // Keep order-specific matching using a list of entries.
   static final List<MapEntry<RegExp, String>> _mapping =
@@ -50,6 +118,7 @@ class BrandAssets {
         MapEntry(RegExp(r'tencent'), 'hunyuan-color.svg'),
         MapEntry(RegExp(r'aliyun|阿里云|百炼'), 'alibabacloud-color.svg'),
         MapEntry(RegExp(r'bytedance|火山'), 'bytedance-color.svg'),
+        MapEntry(RegExp(r'^fal$|queue\.fal\.run'), 'fal-color.svg'),
         MapEntry(RegExp(r'silicon|硅基'), 'siliconflow-color.svg'),
         MapEntry(RegExp(r'aihubmix'), 'aihubmix-color.svg'),
         MapEntry(RegExp(r'ollama'), 'ollama.svg'),
@@ -61,6 +130,8 @@ class BrandAssets {
         MapEntry(RegExp(r'kelivo'), 'kelivo.png'),
         MapEntry(RegExp(r'tensdaq'), 'tensdaq-color.svg'),
         MapEntry(RegExp(r'marucode|muteki'), 'marucode.png'),
+        MapEntry(RegExp(r'sta1n'), 'sta1n.png'),
+        MapEntry(RegExp(r'10dian'), '10dian.png'),
         MapEntry(RegExp(r'iflow|心流'), 'iflow-color.svg'),
         MapEntry(RegExp(r'bing|必应'), 'bing-color.svg'),
         MapEntry(RegExp(r'tavily'), 'tavily-color.svg'),
@@ -73,6 +144,7 @@ class BrandAssets {
         MapEntry(RegExp(r'brave'), 'brave-color.svg'),
         MapEntry(RegExp(r'jina'), 'jina-color.svg'),
         MapEntry(RegExp(r'searxng'), 'searxng-color.svg'),
+        MapEntry(RegExp(r'^4get$'), '4get-color.svg'),
         MapEntry(RegExp(r'serper'), 'serper.svg'),
         MapEntry(RegExp(r'querit'), 'querit-color.svg'),
         MapEntry(RegExp(r'bocha|博查'), 'bocha-color.svg'),
@@ -177,6 +249,11 @@ class BrandAssets {
       asset: 'assets/icons/bytedance-color.svg',
     ),
     BrandIconOption(
+      id: 'fal',
+      label: 'fal',
+      asset: 'assets/icons/fal-color.svg',
+    ),
+    BrandIconOption(
       id: 'siliconflow',
       label: 'SiliconFlow',
       asset: 'assets/icons/siliconflow-color.svg',
@@ -211,6 +288,13 @@ class BrandAssets {
       label: 'MiniMax',
       asset: 'assets/icons/minimax-color.svg',
     ),
+    BrandIconOption(
+      id: 'kling',
+      label: 'Kling',
+      asset: 'assets/icons/kling-color.svg',
+    ),
+    BrandIconOption(id: 'flux', label: 'FLUX', asset: 'assets/icons/flux.svg'),
+    BrandIconOption(id: 'krea', label: 'Krea', asset: 'assets/icons/krea.svg'),
     BrandIconOption(id: 'xai', label: 'xAI', asset: 'assets/icons/xai.svg'),
     BrandIconOption(
       id: 'juhenext',
@@ -266,6 +350,16 @@ class BrandAssets {
       id: 'marucode',
       label: 'MaruCode',
       asset: 'assets/icons/marucode.png',
+    ),
+    BrandIconOption(
+      id: 'sta1n',
+      label: 'STA1N API',
+      asset: 'assets/icons/sta1n.png',
+    ),
+    BrandIconOption(
+      id: '10dian',
+      label: '10dian-API',
+      asset: 'assets/icons/10dian.png',
     ),
     BrandIconOption(
       id: 'longcat',
@@ -334,6 +428,11 @@ class BrandAssets {
       asset: 'assets/icons/searxng-color.svg',
     ),
     BrandIconOption(
+      id: '4get',
+      label: '4get',
+      asset: 'assets/icons/4get-color.svg',
+    ),
+    BrandIconOption(
       id: 'serper',
       label: 'Serper',
       asset: 'assets/icons/serper.svg',
@@ -365,6 +464,16 @@ class BrandAssets {
       label: 'Codex',
       asset: 'assets/icons/codex.svg',
     ),
+    BrandIconOption(
+      id: 'devin',
+      label: 'Devin',
+      asset: 'assets/icons/devin-color.svg',
+    ),
+    BrandIconOption(
+      id: 'pangu',
+      label: 'Pangu',
+      asset: 'assets/icons/huawei-color.svg',
+    ),
   ];
 
   static String? selectableAssetOrNull(String asset) {
@@ -383,6 +492,8 @@ class BrandAssets {
 
   static const Set<String> _darkAdaptiveAssets = <String>{
     'openai.svg',
+    'krea.svg',
+    'flux.svg',
     'anthropic.svg',
     'grok.svg',
     'xai.svg',
@@ -402,6 +513,20 @@ class BrandAssets {
   };
 
   // Build the LobeHub static SVG CDN URL from an icon name (e.g. 'openai').
+  static List<String> lobehubIconUrls(String name, {bool monochrome = false}) {
+    var n = name.trim().toLowerCase();
+    if (!RegExp(r'^[a-z0-9][a-z0-9-]*$').hasMatch(n)) return const [];
+    if (monochrome) {
+      if (n.endsWith('-color')) n = n.substring(0, n.length - 6);
+      return [lobehubIconUrl(n)];
+    }
+    return [
+      if (!n.endsWith('-color') && !n.endsWith('-text'))
+        lobehubIconUrl('$n-color'),
+      lobehubIconUrl(n),
+    ];
+  }
+
   static String lobehubIconUrl(String name) {
     final n = name.trim().toLowerCase();
     return 'https://unpkg.com/@lobehub/icons-static-svg@latest/icons/$n.svg';

@@ -13,8 +13,19 @@ class ContextImageIdentity {
   final int imageIndex;
 
   String get key => '$messageId|$slot|$imageIndex';
-  String get handle =>
-      'img_${sha256.convert(utf8.encode(key)).toString().substring(0, 20)}';
+  String get handle {
+    // The tool result and the generated attachment can be copied into a fork.
+    final identity = slot.startsWith('creation:') ? slot : key;
+    return 'img_${sha256.convert(utf8.encode(identity)).toString().substring(0, 20)}';
+  }
+
+  static ContextImageIdentity markdown(
+    String messageId,
+    String normalizedUri,
+  ) => ContextImageIdentity(
+    messageId,
+    'markdown:${base64Url.encode(utf8.encode(normalizedUri))}',
+  );
 
   static String? remapKey(String key, Map<String, String> messages) {
     final separator = key.indexOf('|');
@@ -27,41 +38,73 @@ class ContextImageIdentity {
 }
 
 class ImageContextSettings {
-  const ImageContextSettings({this.automatic = true, this.pinned = const {}});
+  const ImageContextSettings({
+    this.automatic = true,
+    this.allowRecall = false,
+    this.pinned = const {},
+    this.excluded = const {},
+  });
 
   static const entityKind = 'conversationImageContext';
   final bool automatic;
+  final bool allowRecall;
   final Set<String> pinned;
+  final Set<String> excluded;
 
   factory ImageContextSettings.fromJson(Map<String, dynamic> json) =>
       ImageContextSettings(
         automatic: json['automatic'] != false,
+        allowRecall: json['allowRecall'] == true,
         pinned: Set.unmodifiable(
           (json['pinned'] as List? ?? const []).whereType<String>(),
+        ),
+        excluded: Set.unmodifiable(
+          (json['excluded'] as List? ?? const []).whereType<String>(),
         ),
       );
 
   Map<String, dynamic> toJson() => {
     'automatic': automatic,
+    'allowRecall': allowRecall,
     'pinned': pinned.toList()..sort(),
+    if (excluded.isNotEmpty) 'excluded': excluded.toList()..sort(),
   };
 
-  ImageContextSettings remap(Map<String, String> messages) =>
-      ImageContextSettings(
-        automatic: automatic,
-        pinned: {
-          for (final key in pinned)
-            if (ContextImageIdentity.remapKey(key, messages)
-                case final String mapped)
-              mapped,
-        },
-      );
+  ImageContextSettings remap(
+    Map<String, String> messages, {
+    Set<String> retainedOrigins = const {},
+  }) {
+    Set<String> remapKeys(Set<String> keys) => {
+      for (final key in keys)
+        if (ContextImageIdentity.remapKey(key, messages) case final mapped?)
+          mapped,
+    };
+    return copyWith(
+      pinned: remapKeys(pinned),
+      excluded: {
+        ...remapKeys(excluded),
+        ...excluded.intersection(retainedOrigins),
+      },
+    );
+  }
 
-  ImageContextSettings pin(String key, bool value) => ImageContextSettings(
-    automatic: automatic,
-    pinned: {...pinned}
-      ..removeWhere((item) => item == key)
-      ..addAll(value ? [key] : const []),
+  ImageContextSettings copyWith({
+    bool? automatic,
+    bool? allowRecall,
+    Set<String>? pinned,
+    Set<String>? excluded,
+  }) => ImageContextSettings(
+    automatic: automatic ?? this.automatic,
+    allowRecall: allowRecall ?? this.allowRecall,
+    pinned: pinned ?? this.pinned,
+    excluded: excluded ?? this.excluded,
+  );
+
+  ImageContextSettings pin(String key, bool value) =>
+      copyWith(pinned: value ? {...pinned, key} : pinned.difference({key}));
+
+  ImageContextSettings exclude(Set<String> keys, bool value) => copyWith(
+    excluded: value ? excluded.union(keys) : excluded.difference(keys),
   );
 }
 
@@ -85,12 +128,40 @@ class ImageContextCandidate {
   final String? userTurnId;
 }
 
+enum ImageContextBudgetKind {
+  singleImage,
+  totalImages,
+  imageCount,
+  requestBody,
+}
+
 class ImageContextBudgetException implements Exception {
-  const ImageContextBudgetException();
+  const ImageContextBudgetException({
+    required this.kind,
+    required this.actual,
+    required this.limit,
+    this.imageIndex,
+    this.imageKey,
+    this.pinned = false,
+    this.minimum = false,
+  });
+
+  final ImageContextBudgetKind kind;
+  final int actual;
+  final int limit;
+  final int? imageIndex;
+  final String? imageKey;
+  final bool pinned;
+  // A guard may stop loading as soon as the measured prefix exceeds a limit.
+  final bool minimum;
+
   @override
   String toString() =>
-      'The request exceeds its image or payload budget. '
-      'Send fewer images, reduce their size, unpin older images, or shorten the context.';
+      'Kelivo local preflight: ${kind.name}'
+      '${imageIndex == null ? '' : ' (image $imageIndex${pinned ? ', pinned' : ''})'}'
+      ' exceeds the configured limit: ${minimum ? 'at least ' : ''}$actual > $limit '
+      '${kind == ImageContextBudgetKind.imageCount ? 'images' : 'bytes'}. '
+      '${kind == ImageContextBudgetKind.requestBody ? 'Shorten the context or adjust the request body budget.' : 'Review Image context, reduce images or unpin old images, or adjust the image budget.'}';
 }
 
 /// Deterministic replay. Always give [historyOmissions] the original branch's
@@ -115,6 +186,12 @@ abstract final class ImageContextPlanner {
         item.protected ||
         (item.userMessageId != null && item.userMessageId == currentUser);
     void trim({ImageContextCandidate? newest}) {
+      for (final old in List<ImageContextCandidate>.of(retained)) {
+        if (old.encodedBytes > maxSingleBytes && !protected(old)) {
+          omitted.add(old.key);
+          retained.remove(old);
+        }
+      }
       var bytes = retained.fold<int>(0, (sum, item) => sum + item.encodedBytes);
       for (final user in [false, true]) {
         for (final old in List<ImageContextCandidate>.of(retained)) {
@@ -156,10 +233,6 @@ abstract final class ImageContextPlanner {
           retained.remove(old);
         }
       }
-      if (image.encodedBytes > maxSingleBytes && !protected(image)) {
-        omitted.add(image.key);
-        retained.remove(image);
-      }
       trim(newest: image);
     }
     if (latestUserId != currentUser) {
@@ -173,11 +246,25 @@ abstract final class ImageContextPlanner {
     List<ImageContextCandidate> images, {
     required int maxBytes,
     int maxImages = 24,
+    bool minimum = false,
   }) {
     final bytes = images.fold<int>(0, (sum, image) => sum + image.encodedBytes);
-    if (bytes > maxBytes ||
-        images.fold<int>(0, (sum, image) => sum + image.count) > maxImages) {
-      throw const ImageContextBudgetException();
+    if (bytes > maxBytes) {
+      throw ImageContextBudgetException(
+        kind: ImageContextBudgetKind.totalImages,
+        actual: bytes,
+        limit: maxBytes,
+        minimum: minimum,
+      );
+    }
+    final count = images.fold<int>(0, (sum, image) => sum + image.count);
+    if (count > maxImages) {
+      throw ImageContextBudgetException(
+        kind: ImageContextBudgetKind.imageCount,
+        actual: count,
+        limit: maxImages,
+        minimum: minimum,
+      );
     }
   }
 }

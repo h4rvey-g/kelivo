@@ -106,28 +106,23 @@ void main() {
     expect((note.children.single as CodeBlockNode).code, ':::\n');
     expect(note.closed, true);
   });
-  test(
-    'native HTML blocks preserve supported tags and remove unknown shells',
-    () {
-      const source =
-          '<div class="box"><h2>Title</h2><custom><b>Bold</b> plain</custom><br><img src="x.png" onerror="bad()"></div>\n\nAfter';
-      final doc = parser.parse(source);
-      final block = doc.children.first as HtmlBlockNode;
-      final div = block.children.single as HtmlElementNode;
-      expect(div.tag, 'div');
-      expect(
-        div.children.map(
-          (node) => node is HtmlElementNode ? node.tag : node.type,
-        ),
-        ['h2', 'b', 'text', 'br', 'img'],
-      );
-      expect((div.children.last as HtmlElementNode).attributes, {
-        'src': 'x.png',
-      });
-      expect(textOf(div), 'TitleBold plain');
-      expect(textOf(doc.children.last), 'After');
-    },
-  );
+  test('native HTML blocks render supported tags and retain unknown tags', () {
+    const source =
+        '<div class="box"><h2>Title</h2><custom><b>Bold</b> plain</custom><br><img src="x.png" onerror="bad()"></div>\n\nAfter';
+    final doc = parser.parse(source);
+    final block = doc.children.first as HtmlBlockNode;
+    final div = block.children.single as HtmlElementNode;
+    expect(div.tag, 'div');
+    expect(
+      div.children.map(
+        (node) => node is HtmlElementNode ? node.tag : node.type,
+      ),
+      ['h2', 'text', 'b', 'text', 'text', 'br', 'img'],
+    );
+    expect((div.children.last as HtmlElementNode).attributes, {'src': 'x.png'});
+    expect(textOf(div), 'Title<custom>Bold plain</custom>');
+    expect(textOf(doc.children.last), 'After');
+  });
   test(
     'script, style and iframe bodies disappear including embedded fake tags',
     () {

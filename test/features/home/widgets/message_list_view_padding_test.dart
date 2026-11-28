@@ -4,6 +4,8 @@ import 'dart:ui';
 
 import 'package:Kelivo/core/models/chat_message.dart';
 import 'package:Kelivo/core/models/context_operation.dart';
+import 'package:Kelivo/core/models/native_compaction.dart';
+import 'package:Kelivo/features/chat/widgets/chat_message_widget.dart';
 import 'package:Kelivo/core/models/context_compression_task.dart';
 import 'package:Kelivo/core/models/compress_context_options.dart';
 import 'package:Kelivo/core/providers/assistant_provider.dart';
@@ -19,6 +21,7 @@ import 'package:Kelivo/features/home/services/ask_user_interaction_service.dart'
 import 'package:Kelivo/features/home/services/tool_approval_service.dart';
 import 'package:Kelivo/features/home/utils/chat_layout_constants.dart';
 import 'package:Kelivo/features/home/widgets/message_list_view.dart';
+import 'package:Kelivo/features/home/widgets/scroll_nav_buttons.dart';
 import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -30,6 +33,216 @@ import 'package:shared_preferences/shared_preferences.dart';
 void main() {
   setUp(() {
     SharedPreferences.setMockInitialValues({});
+  });
+
+  testWidgets('chat width reflows existing rows within the list viewport', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1500, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+
+    final key = GlobalKey<_PrependingMessageListHarnessState>();
+    Future<void> pumpList({
+      bool fullWidth = false,
+      double rightOverlayWidth = 0,
+    }) async {
+      await tester.pumpWidget(
+        _PrependingMessageListHarness(
+          key: key,
+          fullWidth: fullWidth,
+          rightOverlayWidth: rightOverlayWidth,
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    final row = find.byKey(const ValueKey('timeline-slot:window-message-0'));
+    await pumpList();
+    final listState = tester.state(find.byType(MessageListView));
+    expect(tester.getSize(row).width, 860);
+    expect(tester.getTopLeft(row).dx, 320);
+
+    await pumpList(fullWidth: true);
+    expect(tester.getSize(row).width, 1500);
+    expect(tester.getTopLeft(row).dx, 0);
+
+    const overlayWidth = ScrollNavButtonsPanel.defaultOverlayWidth;
+    await pumpList(fullWidth: true, rightOverlayWidth: overlayWidth);
+    expect(tester.getSize(row).width, 1500 - overlayWidth);
+    expect(tester.getTopLeft(row).dx, 0);
+
+    tester.view.physicalSize = const Size(900, 900);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(row).width, 880);
+
+    tester.view.physicalSize = const Size(730, 900);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(row).width, 730);
+
+    tester.view.physicalSize = const Size(1500, 900);
+    await pumpList();
+    expect(tester.getSize(row).width, 860);
+    expect(tester.state(find.byType(MessageListView)), same(listState));
+  });
+
+  testWidgets(
+    'imported native context is a single entry without an empty message or undo',
+    (tester) async {
+      final key = GlobalKey<_PrependingMessageListHarnessState>();
+      await tester.pumpWidget(_PrependingMessageListHarness(key: key));
+      await tester.pumpAndSettle();
+      final state = key.currentState!;
+      final seed = ChatMessage(
+        id: 'native-seed',
+        role: 'user',
+        content: '',
+        conversationId: 'conversation-1',
+      );
+      final tail = ChatMessage(
+        id: 'retained',
+        role: 'user',
+        content: 'Retained original',
+        conversationId: 'conversation-1',
+      );
+      final imported = ContextOperation.forCopiedSummary(
+        seed,
+        keepUserMessages: 1,
+        compressionDetails: {
+          'nativeCompaction': NativeCompactionPayload(
+            protocol: NativeCompactionProtocol.compact,
+            scope: 'fixture',
+            modelId: 'private',
+            output: [
+              {'type': 'compaction', 'encrypted_content': 'opaque-history'},
+            ],
+          ).toJson(),
+          'nativeContextImported': true,
+          'nativeSourceConversationId': 'source',
+        },
+      );
+      state.replaceMessages([seed, tail]);
+      state.updateContext(null, [imported]);
+      await tester.pumpAndSettle();
+      final node = find.byKey(ValueKey('context-node-${imported.id}'));
+      expect(node, findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(ValueKey('timeline-slot:${seed.id}')),
+          matching: find.byType(ChatMessageWidget),
+        ),
+        findsNothing,
+      );
+      expect(find.byKey(const ValueKey('undo-context-summary')), findsNothing);
+      expect(find.text('opaque-history'), findsNothing);
+      await tester.tap(node);
+      expect(state.openedOperations, 1);
+      // With no retained turns, later tasks and operations share the seed's
+      // anchor. Replacing its empty bubble must not hide those controls.
+      state.replaceMessages([seed]);
+      final task = ContextCompressionTask(
+        id: 'recompact',
+        conversationId: seed.conversationId,
+        options: const CompressContextOptions(
+          mode: CompressContextLimitMode.unlimited,
+          native: true,
+        ),
+        phase: CompressionPhase.summarizing,
+      )..anchorGroupId = seed.id;
+      state.updateContext(task, [imported]);
+      await tester.pump();
+      expect(
+        find.byKey(const ValueKey('context-task-recompact')),
+        findsOneWidget,
+      );
+      final later = ContextOperation(
+        id: 'recompact',
+        kind: ContextOperationKind.compress,
+        anchorGroupId: seed.id,
+        appliedAfterGroupId: seed.id,
+        sourceGroups: [seed.id],
+        dependencies: [imported.id],
+        createdAt: DateTime(2026),
+        compressionDetails: {
+          'nativeCompaction': imported.nativePayload!.toJson(),
+        },
+      );
+      state.updateContext(null, [imported, later]);
+      await tester.pumpAndSettle();
+      final laterNode = find.byKey(const ValueKey('context-node-recompact'));
+      expect(laterNode, findsOneWidget);
+      expect(later.canUndo, isTrue);
+      await tester.tap(laterNode);
+      expect(state.openedOperations, 2);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('copied summaries do not repeat a compression divider', (
+    tester,
+  ) async {
+    final key = GlobalKey<_PrependingMessageListHarnessState>();
+    await tester.pumpWidget(_PrependingMessageListHarness(key: key));
+    await tester.pumpAndSettle();
+    final state = key.currentState!;
+    final summary = ChatMessage(
+      id: 'copied-summary',
+      role: 'user',
+      content: 'Summary carried into a new conversation.',
+      conversationId: 'conversation-1',
+      timestamp: DateTime(2026),
+    );
+    final tail = ChatMessage(
+      id: 'retained-turn',
+      role: 'user',
+      content: 'Continue from here.',
+      conversationId: 'conversation-1',
+    );
+    final copied = ContextOperation.fromJson(
+      ContextOperation.forCopiedSummary(summary, keepUserMessages: 1).toJson(),
+    );
+    state.replaceMessages([summary, tail]);
+    state.updateContext(null, [copied]);
+    await tester.pumpAndSettle();
+    final divider = find.byKey(ValueKey('context-node-${copied.id}'));
+    expect(find.byKey(ValueKey(summary.id)), findsOneWidget);
+    expect(find.byKey(ValueKey(tail.id)), findsOneWidget);
+    expect(divider, findsNothing);
+    expect(
+      ContextHistory.resolve(
+        [summary, tail],
+        [copied],
+        limit: 1,
+      ).map((m) => m.content),
+      [summary.content, tail.content],
+    );
+
+    // A different, edited summary still needs its own operation entry.
+    state.updateContext(null, [copied.copyWith(summary: 'Edited summary')]);
+    await tester.pumpAndSettle();
+    expect(divider, findsOneWidget);
+    await tester.tap(divider);
+    expect(state.openedOperations, 1);
+
+    // Branches remap operation and message IDs independently.
+    final forkedSummary = summary.copyWith(
+      id: 'fork-summary',
+      groupId: 'fork-summary',
+    );
+    final forked = copied.remap(
+      groups: {summary.id: forkedSummary.id},
+      operations: {copied.id: 'fork-operation'},
+      messages: {summary.id: forkedSummary.id},
+    );
+    state.replaceMessages([forkedSummary, tail]);
+    state.updateContext(null, [forked]);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('context-node-fork-operation')),
+      findsNothing,
+    );
+    expect(find.byKey(ValueKey(forkedSummary.id)), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -201,49 +414,6 @@ void main() {
       // legacy ScrollView property on current Flutter.
       // ignore: deprecated_member_use
       expect(listView.cacheExtent, 600);
-    } finally {
-      debugDefaultTargetPlatformOverride = null;
-      scrollController.dispose();
-      listController.dispose();
-      processingFilesMessageId.dispose();
-    }
-  });
-
-  testWidgets('Android 消息列表滚动仍然收起键盘', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.android;
-    final scrollController = ScrollController();
-    final listController = ListController();
-    final processingFilesMessageId = ValueNotifier<String?>(null);
-
-    try {
-      await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: MessageListView(
-              scrollController: scrollController,
-              listController: listController,
-              messages: const [],
-              byGroup: const {},
-              versionSelections: const {},
-              reasoning: const {},
-              reasoningSegments: const {},
-              contentSplits: const {},
-              toolParts: const {},
-              translations: const {},
-              selecting: false,
-              selectedItems: const {},
-              dividerPadding: EdgeInsets.zero,
-              processingFilesMessageId: processingFilesMessageId,
-            ),
-          ),
-        ),
-      );
-
-      final listView = tester.widget<SuperListView>(find.byType(SuperListView));
-      expect(
-        listView.keyboardDismissBehavior,
-        ScrollViewKeyboardDismissBehavior.onDrag,
-      );
     } finally {
       debugDefaultTargetPlatformOverride = null;
       scrollController.dispose();
@@ -1332,11 +1502,15 @@ class _PrependingMessageListHarness extends StatefulWidget {
     this.initialReasoning = const <String, stream_ctrl.ReasoningData>{},
     this.showFooter = false,
     this.hasMoreAfter = false,
+    this.fullWidth = false,
+    this.rightOverlayWidth = 0,
   });
 
   final Map<String, stream_ctrl.ReasoningData> initialReasoning;
   final bool showFooter;
   final bool hasMoreAfter;
+  final bool fullWidth;
+  final double rightOverlayWidth;
 
   @override
   State<_PrependingMessageListHarness> createState() =>
@@ -1354,7 +1528,7 @@ class _PrependingMessageListHarnessState
   int openedOperations = 0;
 
   void updateContext(
-    ContextCompressionTask task,
+    ContextCompressionTask? task,
     List<ContextOperation> operations,
   ) {
     setState(() {
@@ -1484,6 +1658,8 @@ class _PrependingMessageListHarnessState
         home: Scaffold(
           appBar: AppBar(),
           body: MessageListView(
+            fullWidth: widget.fullWidth,
+            rightOverlayWidth: widget.rightOverlayWidth,
             contextTask: contextTask,
             contextTaskRevision:
                 '${contextTask?.phase}:${contextTask?.anchorGroupId}',

@@ -6,18 +6,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../icons/lucide_adapter.dart' as lucide;
+import '../../shared/responsive/screen_type_helper.dart';
 import '../../theme/app_semantic_colors.dart';
+import '../../utils/platform_utils.dart';
 
 class DesktopSelectOption<T> {
   const DesktopSelectOption({
     required this.value,
     required this.label,
     this.subtitle,
+    this.icon,
   });
 
   final T value;
   final String label;
   final String? subtitle;
+  final IconData? icon;
 }
 
 bool _optionHasSubtitle<T>(DesktopSelectOption<T> option) {
@@ -36,6 +40,7 @@ class DesktopSelectDropdown<T> extends StatefulWidget {
     this.padding = const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
     this.borderRadius = 10,
     this.maxLabelWidth = 240,
+    this.wrapTriggerLabel = false,
     this.triggerFillColor,
     this.triggerForegroundColor,
     this.menuBackgroundColor,
@@ -56,6 +61,7 @@ class DesktopSelectDropdown<T> extends StatefulWidget {
   final EdgeInsets padding;
   final double borderRadius;
   final double maxLabelWidth;
+  final bool wrapTriggerLabel;
   final Color? triggerFillColor;
   final Color? triggerForegroundColor;
   final Color? menuBackgroundColor;
@@ -123,7 +129,8 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
           (i) =>
               oldWidget.options[i].value == widget.options[i].value &&
               oldWidget.options[i].label == widget.options[i].label &&
-              oldWidget.options[i].subtitle == widget.options[i].subtitle,
+              oldWidget.options[i].subtitle == widget.options[i].subtitle &&
+              oldWidget.options[i].icon == widget.options[i].icon,
         ).every((same) => same);
     if (_open && (!widget.enabled || !sameOptions)) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -156,23 +163,43 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
     final triggerSize = rb.size;
     final triggerWidth = triggerSize.width;
     final hasSubtitles = widget.options.any(_optionHasSubtitle);
+    final desktop =
+        PlatformUtils.isDesktopTarget || ResponsiveHelper.isDesktop(context);
     var overlayWidth = triggerWidth;
-    var overlayDx = 0.0;
-    if (hasSubtitles) {
-      overlayWidth = triggerWidth < 360 ? 360.0 : triggerWidth;
-      if (overlayWidth > 440) overlayWidth = 440.0;
-      overlayDx = triggerWidth - overlayWidth;
+    if (!hasSubtitles || desktop) {
+      final labelStyle = DefaultTextStyle.of(context).style.merge(
+        TextStyle(fontSize: 14, fontWeight: AppFontWeights.semibold),
+      );
+      var labelWidth = 0.0;
+      for (final option in widget.options) {
+        final painter = TextPainter(
+          text: TextSpan(text: option.label, style: labelStyle),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context),
+        )..layout();
+        labelWidth = math.max(
+          labelWidth,
+          painter.width + (option.icon == null ? 0 : 24),
+        );
+        painter.dispose();
+      }
+      // Include item padding and the checkmark, even for a narrow trigger.
+      final contentWidth = math.max(
+        labelWidth + 60,
+        hasSubtitles ? 360.0 : 0.0,
+      );
+      overlayWidth = math.max(triggerWidth, math.min(contentWidth, 440));
     }
     final overlay = Overlay.of(context);
     final overlayBox = overlay.context.findRenderObject()! as RenderBox;
     final origin = rb.localToGlobal(Offset.zero, ancestor: overlayBox);
     final size = overlayBox.size;
     overlayWidth = overlayWidth.clamp(0, math.max(0, size.width - 16));
-    final left = (origin.dx + overlayDx).clamp(
+    final left = (origin.dx + triggerWidth - overlayWidth).clamp(
       8.0,
       math.max(8, size.width - overlayWidth - 8),
     );
-    overlayDx = left - origin.dx;
+    final overlayDx = left - origin.dx;
     final below = size.height - origin.dy - triggerSize.height - 14;
     final above = origin.dy - 14;
     final upward = below < 180 && above > below;
@@ -317,8 +344,10 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                                 ),
                                 child: Text(
                                   label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
+                                  maxLines: widget.wrapTriggerLabel ? null : 1,
+                                  overflow: widget.wrapTriggerLabel
+                                      ? TextOverflow.visible
+                                      : TextOverflow.ellipsis,
                                   style: TextStyle(
                                     fontSize: 14,
                                     color:
@@ -505,6 +534,7 @@ class _DesktopSelectOverlayState<T> extends State<_DesktopSelectOverlay<T>>
                     onFocused: () => _active = i,
                     label: widget.options[i].label,
                     subtitle: widget.options[i].subtitle,
+                    icon: widget.options[i].icon,
                     selected: widget.selected == widget.options[i].value,
                     onTap: () => widget.onSelected(widget.options[i].value),
                   ),
@@ -531,10 +561,12 @@ class _DesktopSelectOptionTile extends StatefulWidget {
     required this.selected,
     required this.onTap,
     this.subtitle,
+    this.icon,
   });
 
   final String label;
   final String? subtitle;
+  final IconData? icon;
   final bool selected;
   final VoidCallback onTap;
   final FocusNode focusNode;
@@ -553,8 +585,6 @@ class _DesktopSelectOptionTileState extends State<_DesktopSelectOptionTile> {
   Widget _labelColumn(ColorScheme cs) {
     final label = Text(
       widget.label,
-      maxLines: 1,
-      overflow: TextOverflow.ellipsis,
       style: TextStyle(
         fontSize: 14,
         color: cs.onSurface.withValues(alpha: 0.88),
@@ -653,6 +683,10 @@ class _DesktopSelectOptionTileState extends State<_DesktopSelectOptionTile> {
                   ),
                   child: Row(
                     children: [
+                      if (widget.icon case final icon?) ...[
+                        Icon(icon, size: 16),
+                        const SizedBox(width: 8),
+                      ],
                       Expanded(child: _labelColumn(cs)),
                       const SizedBox(width: 8),
                       Icon(

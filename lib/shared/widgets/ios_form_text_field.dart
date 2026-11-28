@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:Kelivo/theme/app_font_weights.dart';
@@ -13,7 +15,9 @@ class IosFormTextField extends StatelessWidget {
     this.prefix,
     this.maxLines = 1,
     this.minLines,
+    this.scrollPhysics,
     this.inlineLabel,
+    this.fitInlineField = false,
     this.outerPadding,
     this.fieldWidth,
     this.keyboardType,
@@ -46,9 +50,15 @@ class IosFormTextField extends StatelessWidget {
   final TextEditingController controller;
   final String? hintText;
   final Widget? suffix, prefix;
-  final int maxLines;
+  final int? maxLines;
   final int? minLines;
+  final ScrollPhysics? scrollPhysics;
   final bool? inlineLabel;
+
+  /// Sizes the inline input to its contents with [fieldWidth] as a minimum
+  /// and allows the label to wrap.
+  final bool fitInlineField;
+
   final EdgeInsetsGeometry? outerPadding;
   final double? fieldWidth;
   final TextInputType? keyboardType;
@@ -76,8 +86,7 @@ class IosFormTextField extends StatelessWidget {
   bool get _useInlineLabel => inlineLabel ?? (maxLines == 1);
 
   TextAlign _defaultTextAlign() {
-    final kt = keyboardType;
-    if (kt == TextInputType.number || kt == TextInputType.numberWithOptions()) {
+    if (keyboardType?.index == TextInputType.number.index) {
       return TextAlign.end;
     }
     return TextAlign.start;
@@ -115,6 +124,7 @@ class IosFormTextField extends StatelessWidget {
       inputFormatters: inputFormatters,
       maxLines: maxLines,
       minLines: minLines,
+      scrollPhysics: scrollPhysics,
       autofocus: autofocus,
       obscureText: obscureText,
       enabled: enabled,
@@ -147,7 +157,7 @@ class IosFormTextField extends StatelessWidget {
             fontSize: 15,
             fontWeight: AppFontWeights.medium,
             color: valueColor,
-            height: maxLines > 1 ? 1.25 : 1.0,
+            height: maxLines != 1 ? 1.25 : 1.0,
           ),
       strutStyle: maxLines == 1 && textStyle == null
           ? const StrutStyle(
@@ -162,7 +172,7 @@ class IosFormTextField extends StatelessWidget {
         constraints: compact && maxLines == 1
             ? const BoxConstraints(minHeight: 44)
             : null,
-        isCollapsed: maxLines > 1,
+        isCollapsed: maxLines != 1,
         hintText: hintText,
         // InputDecorator's dense layout ignores a minimum height when placing
         // text. A zero-width accessory strut centers the line in the full tap
@@ -187,7 +197,7 @@ class IosFormTextField extends StatelessWidget {
               fontSize: 15,
               fontWeight: AppFontWeights.medium,
               color: hintColor,
-              height: maxLines > 1 ? 1.25 : 1.0,
+              height: maxLines != 1 ? 1.25 : 1.0,
             ),
         border: InputBorder.none,
         contentPadding: maxLines == 1
@@ -222,8 +232,8 @@ class IosFormTextField extends StatelessWidget {
           fontWeight: AppFontWeights.medium,
           color: labelColor,
         ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
+        maxLines: fitInlineField ? null : 1,
+        overflow: fitInlineField ? TextOverflow.clip : TextOverflow.ellipsis,
       );
       final fieldWidget = Container(
         constraints: const BoxConstraints(minHeight: 40),
@@ -237,22 +247,41 @@ class IosFormTextField extends StatelessWidget {
         padding: EdgeInsets.symmetric(horizontal: fieldHorizontalPadding),
         child: field,
       );
-      return Padding(
-        padding: resolvedOuterPadding,
-        child: Row(
-          children: [
-            if (fieldWidth == null)
-              Expanded(flex: 3, child: labelWidget)
-            else
-              Expanded(child: labelWidget),
-            const SizedBox(width: 8),
-            if (fieldWidth == null)
-              Expanded(flex: 8, child: fieldWidget)
-            else
-              SizedBox(width: fieldWidth, child: fieldWidget),
-          ],
-        ),
+      const gap = 8.0;
+      const labelFlex = 3;
+      const fieldFlex = 8;
+      Row buildRow(Widget input) => Row(
+        children: [
+          Expanded(
+            flex: fieldWidth == null ? labelFlex : 1,
+            child: labelWidget,
+          ),
+          const SizedBox(width: gap),
+          input,
+        ],
       );
+      final row = fitInlineField
+          ? LayoutBuilder(
+              builder: (context, constraints) {
+                final rowWidth = math.max(0.0, constraints.maxWidth - gap);
+                final maxWidth = rowWidth * fieldFlex / (labelFlex + fieldFlex);
+                return buildRow(
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: math.min(fieldWidth ?? 0, maxWidth),
+                      maxWidth: maxWidth,
+                    ),
+                    child: IntrinsicWidth(child: fieldWidget),
+                  ),
+                );
+              },
+            )
+          : buildRow(
+              fieldWidth == null
+                  ? Expanded(flex: fieldFlex, child: fieldWidget)
+                  : SizedBox(width: fieldWidth, child: fieldWidget),
+            );
+      return Padding(padding: resolvedOuterPadding, child: row);
     }
 
     final decoration =
@@ -275,9 +304,9 @@ class IosFormTextField extends StatelessWidget {
                 child: Padding(
                   padding: EdgeInsetsDirectional.fromSTEB(
                     prefix == null ? 12 : 6,
-                    maxLines > 1 ? 8 : 0,
+                    maxLines != 1 ? 8 : 0,
                     12,
-                    maxLines > 1 ? 8 : 0,
+                    maxLines != 1 ? 8 : 0,
                   ),
                   child: field,
                 ),
@@ -292,7 +321,7 @@ class IosFormTextField extends StatelessWidget {
             decoration: decoration,
             padding: EdgeInsets.symmetric(
               horizontal: 12,
-              vertical: maxLines > 1 ? 12 : 0,
+              vertical: maxLines != 1 ? 12 : 0,
             ),
             child: field,
           );

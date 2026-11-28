@@ -12,7 +12,7 @@ void main() {
             providerKey: 'openai',
             modelId: 'gpt-5',
             size: 20,
-            contentScale: 0.9,
+            iconScale: 0.9,
             withBackground: false,
           ),
         ),
