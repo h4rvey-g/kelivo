@@ -81,10 +81,6 @@ else
     export PATH="$(dirname "$LLD"):${PATH}"
 fi
 
-if [ "${#missing[@]}" -gt 0 ]; then
-    die "missing ${missing[*]}; install with: ${BREW_INSTALL}"
-fi
-
 # Pre-Strategy-A layout stored device libs at build/*.a.
 if [ -f "$BUILD_DIR/libish.a" ] && [ ! -f "$BUILD_DIR/iphoneos/libish.a" ]; then
     mkdir -p "$BUILD_DIR/iphoneos"
@@ -166,6 +162,10 @@ if [ "$need_ish" -eq 0 ] && [ "$need_rootfs" -eq 0 ]; then
     echo "ensure_artifacts: $SDK iSH libs and alpine-rootfs.zip are up to date"
     stamp_outputs
     exit 0
+fi
+
+if [ "${#missing[@]}" -gt 0 ]; then
+    die "missing ${missing[*]}; install with: ${BREW_INSTALL}"
 fi
 
 if [ "$need_ish" -eq 1 ]; then

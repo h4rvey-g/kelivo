@@ -255,12 +255,21 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: 🐦 安装 Flutter
-        uses: subosito/flutter-action@v2
+      - &pub-cache
+        name: 缓存 Pub 依赖
+        uses: actions/cache@v4
         with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          pub-cache: true
+          path: ${{ runner.os == 'Windows' && '~/AppData/Local/Pub/Cache' || '~/.pub-cache' }}
+          key: pub-${{ runner.os }}-${{ runner.arch }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('**/pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-${{ runner.arch }}-${{ env.FLUTTER_VERSION }}-
+
+      # Bootstrap only the engine artifacts needed by the current target.
+      - &flutter-unix
+        name: 从版本标签安装 Flutter
+        shell: bash
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
 
       - name: 🔧 关闭 Swift Package Manager
         run: flutter config --no-enable-swift-package-manager
@@ -279,18 +288,22 @@ jobs:
           echo "VERSION=$VERSION" >> $GITHUB_ENV
           echo "版本号: $VERSION"
       - name: 🧰 缓存 iSH 沙箱产物
+        id: ish
         uses: actions/cache@v4
         with:
           path: |
             ios/sandbox/build
             ios/sandbox/resources/alpine-rootfs.zip
             ios/sandbox/resources/libvdso.so.elf
-          key: ${{ runner.os }}-${{ runner.arch }}-ish-sandbox-${{ hashFiles('ios/sandbox/build_ish.sh', 'ios/sandbox/ensure_artifacts.sh', 'ios/sandbox/patches/*.patch', 'ios/sandbox/prepare_alpine_rootfs.sh', 'ios/sandbox/resources/VERSION') }}
+            ios/sandbox/resources/RootfsPatch.bundle
+          key: ${{ runner.os }}-${{ runner.arch }}-ish-sandbox-${{ hashFiles('ios/sandbox/build_ish.sh', 'ios/sandbox/ensure_artifacts.sh', 'ios/sandbox/patches/*.patch', 'ios/sandbox/prepare_alpine_rootfs.sh', 'ios/sandbox/overlay/usr/local/bin/kelivo-repair-rootfs', 'ios/sandbox/resources/VERSION') }}
+
+      - name: 安装 iSH 构建工具
+        if: steps.ish.outputs.cache-hit != 'true'
+        run: brew install meson ninja llvm lld libarchive
 
       - name: 🧰 准备 iSH 沙箱产物
-        run: |
-          brew install meson ninja llvm lld libarchive
-          ios/sandbox/ensure_artifacts.sh
+        run: ios/sandbox/ensure_artifacts.sh
 
       - name: 🏗️ 构建 iOS (无签名)
         run: |
@@ -320,12 +333,8 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: 🐦 安装 Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          pub-cache: true
+      - *pub-cache
+      - *flutter-unix
 
       - name: 🔧 关闭 Swift Package Manager
         run: flutter config --no-enable-swift-package-manager
@@ -428,6 +437,8 @@ jobs:
 
       - name: 🔧 安装最新 CMake
         uses: lukka/get-cmake@latest
+
+      - *pub-cache
 
       # Git Bash on windows-latest no longer includes unzip for flutter-action.
       - name: 从版本标签安装 Flutter
@@ -624,20 +635,8 @@ jobs:
             gstreamer1.0-plugins-base gstreamer1.0-tools \
             gstreamer1.0-plugins-good gstreamer1.0-plugins-bad \
             rpm patchelf libfuse2 file
-      - name: 🐦 安装 Flutter
-        if: matrix.arch == 'amd64'
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          pub-cache: true
-
-      # 从标签启动 Flutter 时会下载对应的 Linux ARM64 Dart SDK 和引擎。
-      - name: 🐦 从版本标签安装 Flutter（ARM64）
-        if: matrix.arch == 'arm64'
-        run: |
-          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - *pub-cache
+      - *flutter-unix
 
       - name: 📝 Inject fallback
         shell: bash
