@@ -313,12 +313,12 @@ jobs:
       - name: 🔧 安装最新 CMake
         uses: lukka/get-cmake@latest
 
-      - name: 🐦 安装 Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
+      # Git Bash on windows-latest no longer includes unzip for flutter-action.
+      - name: 从版本标签安装 Flutter
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch "$env:FLUTTER_VERSION" https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          "$env:RUNNER_TEMP\flutter\bin" >> $env:GITHUB_PATH
 
       - name: 📝 Inject fallback
         shell: bash
