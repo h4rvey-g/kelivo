@@ -45,6 +45,7 @@ class DesktopSelectDropdown<T> extends StatefulWidget {
     this.triggerForegroundColor,
     this.menuBackgroundColor,
     this.embedded = false,
+    this.compact = false,
     this.enabled = true,
     this.focusNode,
     this.placeholder = '',
@@ -73,6 +74,7 @@ class DesktopSelectDropdown<T> extends StatefulWidget {
   /// Hide the trigger chrome so a parent field (for example
   /// [InputDecorator]) can supply the border and fill.
   final bool embedded;
+  final bool compact;
 
   @override
   State<DesktopSelectDropdown<T>> createState() =>
@@ -162,6 +164,7 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
     if (rb == null) return;
     final triggerSize = rb.size;
     final triggerWidth = triggerSize.width;
+    final direction = Directionality.of(context);
     final hasSubtitles = widget.options.any(_optionHasSubtitle);
     final desktop =
         PlatformUtils.isDesktopTarget || ResponsiveHelper.isDesktop(context);
@@ -174,7 +177,7 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
       for (final option in widget.options) {
         final painter = TextPainter(
           text: TextSpan(text: option.label, style: labelStyle),
-          textDirection: Directionality.of(context),
+          textDirection: direction,
           textScaler: MediaQuery.textScalerOf(context),
         )..layout();
         labelWidth = math.max(
@@ -195,7 +198,10 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
     final origin = rb.localToGlobal(Offset.zero, ancestor: overlayBox);
     final size = overlayBox.size;
     overlayWidth = overlayWidth.clamp(0, math.max(0, size.width - 16));
-    final left = (origin.dx + triggerWidth - overlayWidth).clamp(
+    final anchorLeft = direction == TextDirection.rtl
+        ? origin.dx
+        : origin.dx + triggerWidth - overlayWidth;
+    final left = anchorLeft.clamp(
       8.0,
       math.max(8, size.width - overlayWidth - 8),
     );
@@ -250,8 +256,9 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
     final cs = Theme.of(context).colorScheme;
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final label = _labelForValue(widget.value);
+    final trailingWidth = widget.compact ? 20.0 : 24.0;
 
-    final baseBorder = widget.embedded
+    final baseBorder = widget.embedded || widget.compact
         ? Colors.transparent
         : cs.outlineVariant.withValues(alpha: 0.18);
     final hoverBorder = widget.embedded ? Colors.transparent : cs.primary;
@@ -331,8 +338,8 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                         builder: (context, constraints) {
                           final availableWidth = constraints.hasBoundedWidth
                               ? constraints.maxWidth
-                              : widget.maxLabelWidth + 24;
-                          final labelMaxWidth = (availableWidth - 24)
+                              : widget.maxLabelWidth + trailingWidth;
+                          final labelMaxWidth = (availableWidth - trailingWidth)
                               .clamp(0.0, widget.maxLabelWidth)
                               .toDouble();
                           return Row(
@@ -349,7 +356,7 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                                       ? TextOverflow.visible
                                       : TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontSize: 14,
+                                    fontSize: widget.compact ? 13 : 14,
                                     color:
                                         (widget.triggerForegroundColor ??
                                                 cs.onSurface)
@@ -357,7 +364,7 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 24),
+                              SizedBox(width: trailingWidth),
                             ],
                           );
                         },
@@ -373,7 +380,7 @@ class _DesktopSelectDropdownState<T> extends State<DesktopSelectDropdown<T>> {
                             curve: Curves.easeOutCubic,
                             child: Icon(
                               lucide.Lucide.ChevronDown,
-                              size: 16,
+                              size: widget.compact ? 14 : 16,
                               color:
                                   (widget.triggerForegroundColor ??
                                           cs.onSurface)

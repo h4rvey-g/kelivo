@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:json_schema/json_schema.dart';
 
 import '../../models/media_creation.dart';
+import '../../models/creation_response_note.dart';
 import '../../database/app_database.dart';
 import '../../../utils/kelivo_file_uri.dart';
 import 'fal_batch_state.dart';
@@ -80,6 +81,7 @@ class MediaRequest {
     try {
       final params = jsonDecode(batch.paramsJson) as Map<String, dynamic>;
       params.remove(FalBatchState.key);
+      params.remove(CreationResponseNote.storageKey);
       final refs = MediaReference.forBatch(batch);
       return MediaRequest(
         modelId: batch.modelId,
@@ -185,10 +187,12 @@ class MediaCapabilities {
   const MediaCapabilities({
     required this.aspectRatios,
     this.maxPerRequest = 1,
+    this.requestTimeout,
     this.customImageEndpoint = false,
     this.protocolFrameRoles,
     this.fixedAspectRatio = false,
-    this.maxReferences = 0,
+    this.maxReferenceImages = 0,
+    int? configurableReferences,
     this.nativeProgress = false,
     this.durations = const [],
     this.durationsWithLastFrame,
@@ -208,13 +212,21 @@ class MediaCapabilities {
     this.referenceBounds,
     this.maxCombinedInputsAndOutputs,
     this.sizes = const [],
+    this.imageSizePresets = const {},
+    this.flexibleImageSize = false,
     this.qualities = const [],
     this.formats = const [],
+    this.generationOnlyFormats = const {},
     this.supportsNegativePrompt = false,
     this.supportsSeed = false,
     this.supportsTransparent = false,
     this.platformOptions = const [],
-  }) : requiresPrompt = requiresPrompt ?? acceptsPrompt;
+  }) : configurableReferences =
+           configurableReferences ??
+           (customImageEndpoint && maxReferenceImages > 0
+               ? 16
+               : maxReferenceImages),
+       requiresPrompt = requiresPrompt ?? acceptsPrompt;
 
   MediaCapabilities.withModelSettings(
     MediaCapabilities base,
@@ -231,10 +243,12 @@ class MediaCapabilities {
     bool? supportsNegativePrompt,
   }) : aspectRatios = aspectRatios ?? base.aspectRatios,
        maxPerRequest = base.maxPerRequest,
+       requestTimeout = base.requestTimeout,
        customImageEndpoint = base.customImageEndpoint,
        protocolFrameRoles = base.protocolFrameRoles,
        fixedAspectRatio = base.fixedAspectRatio,
-       maxReferences = base.maxReferences,
+       maxReferenceImages = base.maxReferenceImages,
+       configurableReferences = base.configurableReferences,
        nativeProgress = base.nativeProgress,
        durations = base.durations,
        durationsWithLastFrame = base.durationsWithLastFrame,
@@ -255,8 +269,11 @@ class MediaCapabilities {
        maxCombinedInputsAndOutputs =
            maxCombinedInputsAndOutputs ?? base.maxCombinedInputsAndOutputs,
        sizes = sizes ?? base.sizes,
+       imageSizePresets = base.imageSizePresets,
+       flexibleImageSize = base.flexibleImageSize,
        qualities = base.qualities,
        formats = formats ?? base.formats,
+       generationOnlyFormats = base.generationOnlyFormats,
        supportsNegativePrompt =
            supportsNegativePrompt ?? base.supportsNegativePrompt,
        supportsSeed = supportsSeed ?? base.supportsSeed,
@@ -264,6 +281,7 @@ class MediaCapabilities {
 
   final List<String> aspectRatios;
   final int maxPerRequest;
+  final Duration? requestTimeout;
   // OpenAI-compatible relays can accept additional images, n, and optional
   // JSON parameters even when an unlisted model has conservative defaults.
   final bool customImageEndpoint;
@@ -273,9 +291,11 @@ class MediaCapabilities {
       protocolFrameRoles ?? frameRoles;
   bool get configurableFormat => customImageEndpoint || formats.isNotEmpty;
   int get configurableOutputs => customImageEndpoint ? 16 : maxPerRequest;
-  int get configurableReferences =>
-      customImageEndpoint && maxReferences > 0 ? 16 : maxReferences;
-  final int maxReferences;
+
+  /// Upper bound for the model editor, independent of the active reference count.
+  final int configurableReferences;
+  final int maxReferenceImages;
+  int get maxReferences => math.max(maxReferenceImages, frameRoles.length);
   final bool nativeProgress;
   final List<int> durations;
   final List<int>? durationsWithLastFrame;
@@ -296,11 +316,27 @@ class MediaCapabilities {
         !(exclusivePrompts && hasPrompt && hasShots);
   }
 
-  bool get usesReferenceImages => maxReferences > 0 && frameRoles.isEmpty;
+  bool get usesReferenceImages => maxReferenceImages > 0;
   final bool requiresReference;
   final ({int min, int max}) Function(Map<String, dynamic>)? referenceBounds;
   final int? maxCombinedInputsAndOutputs;
   final List<String> sizes, qualities, formats;
+  final Set<String> generationOnlyFormats;
+
+  List<String> formatsFor({required bool editing, required bool transparent}) =>
+      formats
+          .where(
+            (format) =>
+                !(editing && generationOnlyFormats.contains(format)) &&
+                !(transparent && const {'jpeg', 'gif', 'svg'}.contains(format)),
+          )
+          .toList();
+
+  /// Concrete image dimensions for presets that depend on the aspect ratio.
+  final Map<String, Map<String, String>> imageSizePresets;
+
+  /// The endpoint handles any size limits beyond positive pixel dimensions.
+  final bool flexibleImageSize;
   final bool supportsNegativePrompt, supportsSeed, supportsTransparent;
   final List<MediaParameter> platformOptions;
 
@@ -311,17 +347,46 @@ class MediaCapabilities {
         math.max(requiresReference ? 1 : 0, minimumReferences),
         bounds?.min ?? 0,
       ),
-      max: math.min(maxReferences, bounds?.max ?? maxReferences),
+      max: math.min(maxReferenceImages, bounds?.max ?? maxReferenceImages),
     );
   }
 
-  int outputLimit(int inputImages) => switch (maxCombinedInputsAndOutputs) {
-    final limit? => math.min(maxPerRequest, limit - inputImages),
-    null => maxPerRequest,
-  };
+  int outputLimit(int inputImages, {Object? format}) =>
+      switch (maxCombinedInputsAndOutputs) {
+        _ when format == 'svg' && generationOnlyFormats.contains(format) => 1,
+        final limit? => math.min(maxPerRequest, limit - inputImages),
+        null => maxPerRequest,
+      };
 
   List<String> ratiosFor(String? resolution) =>
       ratiosByResolution[resolution] ?? aspectRatios;
+
+  List<String> sizesForRatio(String ratio, {Object? selectedSize}) {
+    if (imageSizePresets.isEmpty) return sizes;
+    // When Auto is hidden, only explicit dimensions can be using it.
+    if (ratio == 'auto' &&
+        !aspectRatios.contains('auto') &&
+        sizes.contains('custom')) {
+      return const ['custom'];
+    }
+    // GPT Image drafts can predate the 1K/2K/4K presets and store exact pixels.
+    final savedPixels =
+        !flexibleImageSize &&
+            selectedSize is String &&
+            imageSizePresets[selectedSize]?['auto'] == selectedSize
+        ? selectedSize
+        : null;
+    return [
+      for (final size in sizes)
+        if (size == savedPixels ||
+            (imageSizePresets[size]?.containsKey(ratio) ?? true))
+          size,
+      if (savedPixels != null &&
+          sizes.contains('custom') &&
+          !sizes.contains(savedPixels))
+        savedPixels,
+    ];
+  }
 
   List<int> durationsFor({required bool hasLastFrame}) =>
       (hasLastFrame ? durationsWithLastFrame : null) ?? durations;
@@ -348,6 +413,7 @@ class MediaParameter {
     this.type, {
     this.choices = const [],
     this.availableWithLastFrame = true,
+    this.outputFormats = const {},
     this.minimum,
     this.maximum,
     this.step,
@@ -372,6 +438,7 @@ class MediaParameter {
   final MediaParameterType type;
   final List<Object> choices;
   final bool availableWithLastFrame;
+  final Set<String> outputFormats;
   final num? minimum, maximum, step;
   final Object? defaultValue;
   final bool required;
@@ -486,8 +553,9 @@ class MediaPreview extends MediaEvent {
 }
 
 class MediaOutput extends MediaEvent {
-  const MediaOutput(this.results);
+  const MediaOutput(this.results, {this.note});
   final List<MediaResult> results;
+  final CreationResponseNote? note;
 }
 
 class FalResultAvailable extends MediaEvent {
@@ -513,6 +581,7 @@ enum MediaFailureKind {
   server,
   rejected,
   login,
+  paymentRequired,
   unavailable,
   parameters,
   referenceTooLarge,

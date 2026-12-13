@@ -11,6 +11,8 @@ import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:Kelivo/shared/widgets/ios_tactile.dart';
 import 'package:Kelivo/theme/theme_factory.dart';
 
+import '../../support/native_clipboard_mock.dart';
+
 const _source = r'''ui 1 catalog "kelivo.native/1"
 $name: string = "initial"
 $n: number = 1
@@ -83,6 +85,41 @@ void main() {
   Finder expandButton() => find.byWidgetPredicate(
     (w) => w is IosIconButton && w.tooltip == 'Expand',
   );
+
+  testWidgets('copy from an expanded card includes plain and Markdown text', (
+    tester,
+  ) async {
+    controller.updateSource(
+      '''ui 1 catalog "kelivo.native/1"
+root = Column(children=[heading,body])
+heading = Text(text="Log heading")
+body = Markdown(text="**Formatted** paragraph")''',
+      closed: true,
+      generation: UiGenerationStatus.complete,
+    );
+    final clipboard = NativeClipboardMock();
+    await tester.pumpWidget(app());
+    await tester.pumpAndSettle();
+    await tester.tap(expandButton());
+    await tester.pumpAndSettle();
+    tester
+        .widget<SelectionArea>(find.byType(SelectionArea).last)
+        .focusNode!
+        .requestFocus();
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyC);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    await tester.pumpAndSettle();
+    final copied = await clipboard.plainText;
+    expect(copied, contains('Log heading'));
+    expect(copied, contains('Formatted paragraph'));
+    final html = await clipboard.htmlText;
+    expect(html, contains('Log heading'));
+    expect(html, contains('<strong>Formatted</strong>'));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
   for (final reduced in [false, true]) {
     testWidgets(

@@ -1,3 +1,4 @@
+import '../../../core/services/subagent/delegation.dart';
 import '../../../core/models/carried_original.dart';
 import '../../../core/models/native_compaction.dart';
 import '../../../core/services/api/request_image_context.dart';
@@ -31,6 +32,7 @@ import '../../../utils/mcp_structured_image.dart';
 import '../../../core/services/chat/prompt_transformer.dart';
 import '../../../core/services/logging/context_log_models.dart';
 import '../../../core/services/memory/memory_block_builder.dart';
+import '../../../core/services/memory/memory_profile_history.dart';
 import '../../../core/services/memory/memory_prompts.dart';
 import '../../../core/services/memory/memory_snapshot.dart';
 import '../../../core/models/skills_binding.dart';
@@ -169,6 +171,8 @@ class MessageBuilderService {
   }) : documentCache = documentCache ?? DocumentExtractionCache();
 
   final ChatService chatService;
+  bool Function(String parent, String messageId, String callId)?
+  isDelegationActive;
 
   /// Optional override for `promptContent` freeze and §7.6 injection.
   /// When null, falls back to [ChatService.chatRepositoryOrNull].
@@ -235,9 +239,13 @@ class MessageBuilderService {
         : 64;
     final history = conversation == null
         ? <ChatMessage>[]
-        : await chatService.loadSelectedContextMessages(
-            conversation.id,
-            limit: limit,
+        : await profileAwareHistory(
+            await chatService.loadSelectedContextMessages(
+              conversation.id,
+              limit: limit,
+            ),
+            includeUserProfile: assistant.canUseUserProfile,
+            repository: _repo,
           );
     if (history.any((m) => m.isStreaming)) throw StateError('in_flight');
     final messages = <Map<String, dynamic>>[];
@@ -264,7 +272,7 @@ class MessageBuilderService {
     }
     messages.insertAll(0, [
       for (final summary in summaries)
-        {'role': 'user', 'content': summary.content},
+        {'role': 'user', 'content': summary.content, '_contextSummary': true},
     ]);
     if (conversation == null) {
       for (final message in assistant.presetMessages) {
@@ -292,7 +300,7 @@ class MessageBuilderService {
             .every((op) => op.revoked) &&
         conversation.lastSummarizedMessageCount ==
             await chatService.resolveMessageCount(conversation.id)) {
-      _appendToSystemMessage(
+      appendToSystemMessage(
         messages,
         'Conversation summary:\n${conversation.summary}',
         source: ContextSource.systemPrompt,
@@ -303,7 +311,7 @@ class MessageBuilderService {
       settings: settings,
     );
     if (memory.isNotEmpty) {
-      _appendToSystemMessage(
+      appendToSystemMessage(
         messages,
         memory,
         source: ContextSource.memoryRules,
@@ -407,6 +415,11 @@ class MessageBuilderService {
       }
     }
 
+    late final deliveredReports = <String>{
+      for (final m in source)
+        if (m.subagentReportBatch case final batch?) batch,
+    };
+    bool alreadyDelivered(Object? batch) => deliveredReports.contains(batch);
     final thinkingRecovery = ClaudeThinkingRecovery();
     for (final m in source) {
       if (isCarriedMessageId(m.id)) {
@@ -480,6 +493,7 @@ class MessageBuilderService {
           content: m.content,
         );
         if (history != null) {
+          _restoreDelegateReports(m, history, alreadyDelivered);
           for (final message in history) {
             identify(message, m.id);
             ContextSegmentTags.replaceWithSingle(
@@ -497,6 +511,9 @@ class MessageBuilderService {
         }
       }
       var content = _quotedContent(m);
+      if (m.subagentReportBatch != null) {
+        content = Delegation.backgroundReportPrompt(m.content);
+      }
       var hasClaudeToolTurn = false;
       // Signed native blocks belong to the provider/model that produced them.
       // Tool turns carry their artifact on the tool-call message below.
@@ -516,6 +533,7 @@ class MessageBuilderService {
       }
       if (includeToolMessages && m.role == 'assistant' && preserveToolTurns) {
         final history = buildAssistantToolHistory(m.parts);
+        _restoreDelegateReports(m, history.messages, alreadyDelivered);
         for (final message in history.messages) {
           identify(message, m.id);
           ContextSegmentTags.replaceWithSingle(
@@ -591,6 +609,7 @@ class MessageBuilderService {
               });
             }
 
+            _restoreDelegateReports(m, toolMessages, alreadyDelivered);
             if (calls.isNotEmpty) {
               final assistantToolMessage = <String, dynamic>{
                 'role': 'assistant',
@@ -816,10 +835,14 @@ class MessageBuilderService {
   /// Remove internal keys before provider requests.
   void stripInternalRevisionIds(List<Map<String, dynamic>> apiMessages) {
     for (final message in apiMessages) {
-      message.remove(internalRevisionIdKey);
-      message.remove('_contextSummary');
-      message.remove(kelivoContextSegmentsKey);
+      stripInternalRevisionTags(message);
     }
+  }
+
+  static void stripInternalRevisionTags(Map<String, dynamic> message) {
+    message.remove(internalRevisionIdKey);
+    message.remove('_contextSummary');
+    message.remove(kelivoContextSegmentsKey);
   }
 
   void _tagFrozenUserPrompt(
@@ -1097,6 +1120,33 @@ class MessageBuilderService {
     return false;
   }
 
+  // Carried copies bypass ordinary prompts. Add only the time, after any
+  // profile filtering, and keep the separate Responses input in sync.
+  void _appendCarriedTime(
+    Map<String, dynamic> message,
+    DateTime timestamp,
+    Assistant assistant,
+  ) {
+    final text = message['content'] as String;
+    if (MemoryPrompts.hasTimeTag(text)) return;
+    final tag = MemoryPrompts.formatCurrentTimeTag(
+      timestamp,
+      useIso8601: assistant.useIso8601TimeFormat,
+    );
+    final suffix = '\n\n$tag';
+    final content = '$text$suffix';
+    message['content'] = content;
+    message[multimodalInternalLiteralTextKey] = content;
+    ContextSegmentTags.append(
+      message,
+      source: ContextSource.chatHistory,
+      length: suffix.length,
+    );
+    if (message[carriedWireKey] case final Map<String, dynamic> wire) {
+      message[carriedWireKey] = appendCarriedWireSuffix(wire, suffix);
+    }
+  }
+
   /// Process user messages in apiMessages: prefer frozen `promptContent`, else
   /// assemble (docs/OCR → memory prefix → template → time) and freeze (§8).
   ///
@@ -1134,6 +1184,7 @@ class MessageBuilderService {
         AppLocalizations.supportedLocales,
       ),
     );
+    final textLimitBytes = settings.textAttachmentLimitBytes;
     final bool ocrActive =
         settings.ocrEnabled &&
         settings.ocrModelProvider != null &&
@@ -1273,9 +1324,25 @@ class MessageBuilderService {
     // block and stripped off their message.
     final snapshotRevisionIds = <String>{};
     final workspaceAttachmentPrompts = <int, String>{};
+    late final carriedTimes = {
+      for (final m in sourceMessages ?? const <ChatMessage>[])
+        if (m.id.startsWith(carriedPrefix) &&
+            m.timestamp != unknownCarriedTimestamp &&
+            !m.providerArtifactSnapshot.containsKey(carriedFrozenInputKey))
+          m.id: m.timestamp,
+    };
 
     for (int i = 0; i < apiMessages.length; i++) {
-      if (!isPersistedUserMessage(apiMessages[i])) continue;
+      if (!isPersistedUserMessage(apiMessages[i])) {
+        final message = apiMessages[i];
+        if (assistant?.appendCurrentTimeToUserMessage == true &&
+            message['role'] == 'user' &&
+            message[carriedTextOnlyKey] == true) {
+          final time = carriedTimes[message[imageContextOwnerKey]];
+          if (time != null) _appendCarriedTime(message, time, assistant!);
+        }
+        continue;
+      }
       final revisionId = (apiMessages[i][internalRevisionIdKey] ?? '')
           .toString()
           .trim();
@@ -1284,6 +1351,9 @@ class MessageBuilderService {
         conversation: conversation,
         sourceMessages: sourceMessages,
       );
+      // Generated reports already carry their origin and structured result.
+      // Keep ordinary message templates, regexes and frozen prompts off them.
+      if (chatMessageForParts?.subagentReportBatch != null) continue;
       final parsedUser = chatMessageForParts != null
           ? parseInputFromMessage(chatMessageForParts)
           : parseInputFromApiMap(apiMessages[i]);
@@ -1526,7 +1596,7 @@ class MessageBuilderService {
         if (previewOnly) continue;
         final DocumentText result;
         try {
-          result = await documentCache.read(d);
+          result = await documentCache.read(d, textLimitBytes: textLimitBytes);
         } on AttachmentReadError catch (error) {
           if (error.problem != AttachmentProblem.missing || i == lastUserIdx) {
             rethrow;
@@ -1980,10 +2050,9 @@ class MessageBuilderService {
 
     return readMemorySnapshot(
       repository: repo,
-      assistantId: assistant.id,
+      assistant: assistant,
       lang: lang,
       maxItems: maxItems,
-      fullInjectionTypes: assistant.memoryFullInjectionTypes,
     );
   }
 
@@ -2161,7 +2230,7 @@ class MessageBuilderService {
         if (buf.isNotEmpty) buf.write('\n\n');
         buf.write(MemoryPrompts.rulesPastConversationRecallFor(lang));
       }
-      _appendToSystemMessage(
+      appendToSystemMessage(
         apiMessages,
         buf.toString(),
         source: ContextSource.memoryRules,
@@ -2185,7 +2254,7 @@ class MessageBuilderService {
       buf.writeln(
         template.replaceAll(MemoryPrompts.legacyCurrentTimePlaceholder, ''),
       );
-      _appendToSystemMessage(
+      appendToSystemMessage(
         apiMessages,
         buf.toString(),
         source: ContextSource.memoryRules,
@@ -2195,8 +2264,16 @@ class MessageBuilderService {
       final chats = chatService.getAllConversations();
       final excludeId =
           currentConversationId ?? chatService.currentConversationId;
+      final parentId = excludeId == null
+          ? null
+          : chatService.getConversation(excludeId)?.subagent?['parent'];
       final relevantChats = chats
-          .where((c) => c.assistantId == assistant.id && c.id != excludeId)
+          .where(
+            (c) =>
+                c.assistantId == assistant.id &&
+                c.id != excludeId &&
+                c.id != parentId,
+          )
           .where((c) => c.title.trim().isNotEmpty)
           .take(10)
           .toList();
@@ -2218,7 +2295,7 @@ class MessageBuilderService {
           sb.writeln('</conversation>');
         }
         sb.writeln('</recent_chats>');
-        _appendToSystemMessage(
+        appendToSystemMessage(
           apiMessages,
           sb.toString(),
           source: ContextSource.memoryRules,
@@ -2236,7 +2313,7 @@ class MessageBuilderService {
   ) {
     if (assistant?.searchEnabled == true && !hasBuiltInSearch) {
       final prompt = SearchToolService.getSystemPrompt();
-      _appendToSystemMessage(
+      appendToSystemMessage(
         apiMessages,
         prompt,
         source: ContextSource.searchPrompt,
@@ -2263,7 +2340,7 @@ class MessageBuilderService {
             : null,
       );
       if (prompt.isNotEmpty) {
-        _appendToSystemMessage(
+        appendToSystemMessage(
           apiMessages,
           prompt,
           source: ContextSource.instructionInjection,
@@ -2297,7 +2374,7 @@ class MessageBuilderService {
         environmentVariableNames: environment?.variables.keys ?? const [],
       );
       if (fragment.trim().isEmpty) return false;
-      _appendToSystemMessage(
+      appendToSystemMessage(
         apiMessages,
         fragment,
         source: ContextSource.workspace,
@@ -2338,7 +2415,7 @@ class MessageBuilderService {
         selectedSkillIds: override ?? assistant?.skillIds ?? const [],
       );
       if (fragment.trim().isEmpty) return false;
-      _appendToSystemMessage(
+      appendToSystemMessage(
         apiMessages,
         fragment,
         source: ContextSource.skills,
@@ -2361,6 +2438,7 @@ class MessageBuilderService {
     // Historical summaries evaluate only their supplied range, without live
     // activation timers or an expansion back into the current conversation.
     bool restrictToSourceMessages = false,
+    bool? scanSummaries,
     bool persistActivation = true,
     void Function(String content)? deferAfterSystemPrompt,
     void Function(int before, int after)? onActivationPersisted,
@@ -2389,6 +2467,8 @@ class MessageBuilderService {
       final previous = !restrictToSourceMessages && rawState is Map
           ? Map<String, dynamic>.from(rawState)
           : <String, dynamic>{};
+      // With no active books there is only work if prior activation needs clearing.
+      if (books.isEmpty && (!persistActivation || previous.isEmpty)) return;
       bool isChatMessage(ChatMessage message) =>
           (message.role == 'user' || message.role == 'assistant') &&
           (!message.isStreaming ||
@@ -2443,25 +2523,33 @@ class MessageBuilderService {
           ...requestHistory.skip(lastRecorded + 1),
         ];
       }
-      final scanSummary = conversation == null
-          ? true
-          : (await chatService.compressionConfig(
-              conversation.id,
-              compressionDefaults,
-            )).summaryInWorldBookScan;
+      bool isSummary(Map<String, dynamic> message) {
+        final owner = message[imageContextOwnerKey];
+        // Carried originals have their own owner and remain eligible to match.
+        return owner is String
+            ? owner.startsWith(ContextOperation.summaryPrefix)
+            : message['_contextSummary'] == true;
+      }
+
+      var scanMessages = apiMessages;
+      if (apiMessages.any(isSummary)) {
+        final include =
+            scanSummaries ??
+            (conversation == null
+                ? compressionDefaults.summaryInWorldBookScan
+                : (await chatService.compressionConfig(
+                    conversation.id,
+                    compressionDefaults,
+                  )).summaryInWorldBookScan);
+        if (!include) {
+          scanMessages = apiMessages
+              .where((message) => !isSummary(message))
+              .toList();
+        }
+      }
       final result = WorldBookActivation.evaluate(
         books: books,
-        scanMessages: scanSummary
-            ? apiMessages
-            : apiMessages
-                  .where(
-                    (message) =>
-                        !(message[imageContextOwnerKey]?.toString().startsWith(
-                              ContextOperation.summaryPrefix,
-                            ) ??
-                            false),
-                  )
-                  .toList(),
+        scanMessages: scanMessages,
         history: historyMessages == null
             ? [
                 for (final message in apiMessages)
@@ -2716,8 +2804,49 @@ class MessageBuilderService {
     }
   }
 
+  void _restoreDelegateReports(
+    ChatMessage origin,
+    Iterable<Map<String, dynamic>> history,
+    bool Function(Object?) alreadyDelivered,
+  ) {
+    for (final block in history) {
+      if (block['role'] != 'tool' || block['name'] != Delegation.name) continue;
+      final callId = block['tool_call_id'];
+      if (callId is! String ||
+          isDelegationActive?.call(origin.conversationId, origin.id, callId) ==
+              true) {
+        continue;
+      }
+      final children = chatService.subtasksFor(
+        origin.conversationId,
+        messageId: origin.id,
+        callId: callId,
+      );
+      if (children.isEmpty ||
+          children.first.subagent?['background'] != true ||
+          alreadyDelivered(children.first.subagent?['batch'])) {
+        continue;
+      }
+      final reports = <Map<String, dynamic>>[];
+      for (final c in children) {
+        final data = c.subagent!;
+        reports.add({
+          'title': c.title,
+          'agent': data['agent'],
+          if (data['selectedModel'] != null) 'model': data['selectedModel'],
+          // A saved nonterminal child with no live batch was interrupted.
+          'status': data['conclusion'] == null
+              ? SubagentStatus.interrupted.name
+              : data['status'],
+          'conclusion': data['conclusion'] ?? '',
+        });
+      }
+      if (reports.isNotEmpty) block['content'] = jsonEncode(reports);
+    }
+  }
+
   /// Helper to append content to the system message (or create one if missing).
-  void _appendToSystemMessage(
+  void appendToSystemMessage(
     List<Map<String, dynamic>> apiMessages,
     String content, {
     ContextSource? source,

@@ -12,8 +12,8 @@ import 'package:Kelivo/theme/app_font_weights.dart';
 import 'package:Kelivo/theme/app_semantic_colors.dart';
 import '../../../shared/widgets/section_card.dart';
 
-String languageDisplayName(AppLocalizations l10n, String languageCode) {
-  switch (languageCode) {
+String languageDisplayName(AppLocalizations l10n, LanguageOption language) {
+  switch (language.code) {
     case 'zh-CN':
       return l10n.languageDisplaySimplifiedChinese;
     case 'en':
@@ -41,7 +41,7 @@ String languageDisplayName(AppLocalizations l10n, String languageCode) {
     case 'es':
       return l10n.languageDisplaySpanish;
     default:
-      return languageCode;
+      return language.displayName;
   }
 }
 
@@ -52,25 +52,17 @@ const _clearTranslation = LanguageOption(
   flag: '',
 );
 
-LanguageOption? languageOptionForCode(String? code) {
-  if (code == null || code.isEmpty) return null;
-  for (final language in supportedLanguages) {
-    if (language.code == code) return language;
-  }
-  return null;
-}
-
 LanguageOption defaultTranslationLanguage(
   Locale locale, {
   String? preferredCode,
-}) {
-  final preferred = languageOptionForCode(preferredCode);
-  if (preferred != null) return preferred;
-  final fallbackCode = locale.languageCode.toLowerCase().startsWith('zh')
-      ? 'zh-CN'
-      : 'en';
-  return languageOptionForCode(fallbackCode) ?? supportedLanguages.first;
-}
+  required List<LanguageOption> customLanguages,
+}) => standaloneTranslationLanguage(
+  [...supportedLanguages, ...customLanguages],
+  selectedCode: preferredCode,
+  localeLanguageCode: locale.languageCode.toLowerCase().startsWith('zh')
+      ? 'zh'
+      : 'en',
+);
 
 Future<LanguageOption?> showLanguageSelector(
   BuildContext context, {
@@ -105,7 +97,7 @@ Future<LanguageOption?> showLanguageSelector(
     ...languages.map(
       (lang) => DesktopContextMenuItem(
         icon: lang.code == selectedCode ? Lucide.Check : null,
-        label: '${lang.flag} ${languageDisplayName(l10n, lang.code)}',
+        label: '${lang.flag} ${languageDisplayName(l10n, lang)}',
         onTap: () => selected = lang,
       ),
     ),
@@ -251,7 +243,7 @@ class _LanguageSelectSheet extends StatelessWidget {
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
-                  languageDisplayName(l10n, lang.code),
+                  languageDisplayName(l10n, lang),
                   style: TextStyle(
                     fontSize: 15,
                     fontWeight: AppFontWeights.medium,

@@ -1,4 +1,5 @@
 import 'package:Kelivo/core/database/business_settings_router.dart';
+import 'package:Kelivo/core/models/translation_language.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -61,6 +62,34 @@ void main() {
         expect(harness.preferences.getString('translate_target_lang_v1'), 'fr');
       },
     );
+
+    test('deleting a custom target clears both shortcuts', () async {
+      final harness = await createBusinessTestHarness(initial: {});
+      final settings = SettingsProvider(harness.preferences);
+      addTearDown(settings.dispose);
+      await settings.loaded;
+      final custom = LanguageOption.custom('Latin');
+      await settings.setTranslationLanguages(
+        visibleCodes: [custom.code],
+        customLanguages: [custom],
+      );
+      await settings.setOneTapMessageTranslationTargetLang(custom.code);
+      await settings.setTranslateTargetLang(custom.code);
+      expect(settings.oneTapMessageTranslationTargetLang, custom.code);
+      expect(settings.translateTargetLang, custom.code);
+      await settings.setTranslationLanguages(
+        visibleCodes: ['en'],
+        customLanguages: [],
+      );
+      expect(settings.oneTapMessageTranslationTargetLang, isNull);
+      expect(settings.translateTargetLang, isNull);
+      expect(
+        harness.preferences.getString(
+          'one_tap_message_translation_target_lang_v1',
+        ),
+        isEmpty,
+      );
+    });
 
     test('includes the shortcut in synced business preferences', () {
       expect(

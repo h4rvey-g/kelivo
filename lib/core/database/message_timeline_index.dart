@@ -42,13 +42,17 @@ final class MessageTimelineIndex {
     'DROP TABLE IF EXISTS timeline_state',
   ];
 
-  Future<void> ensureConversation(String id) async {
+  Future<void> ensureInstalled() {
     // Drift binds a transaction to its zone. Sharing a pending installation
     // with a different zone can make the transaction wait for itself.
     final scope = Zone.current;
-    await (_pendingInstallations[scope] ??= _ensureInstalled().whenComplete(() {
+    return _pendingInstallations[scope] ??= _ensureInstalled().whenComplete(() {
       _pendingInstallations.remove(scope);
-    }));
+    });
+  }
+
+  Future<void> ensureConversation(String id) async {
+    await ensureInstalled();
     final state = await database
         .customSelect(
           'SELECT ready FROM timeline_state WHERE conversation_id = ?',
@@ -126,6 +130,46 @@ FROM conversation_rows c,json_each(c.version_selections_json) j WHERE c.id = ?
         .getSingleOrNull();
     if (ready == null) await install(database);
   }
+
+  /// Read an already materialized count without installing or rebuilding
+  /// derived tables. Restored conversations can still use their source index.
+  Future<int?> readyMessageCount(String id) async {
+    final table = await database
+        .customSelect(
+          "SELECT 1 FROM sqlite_master WHERE type='table' AND name='timeline_state'",
+        )
+        .getSingleOrNull();
+    if (table == null) return null;
+    final row = await database
+        .customSelect(
+          'SELECT message_count FROM timeline_state WHERE conversation_id=? AND ready=1',
+          variables: [Variable<String>(id)],
+        )
+        .getSingleOrNull();
+    return row?.read<int>('message_count');
+  }
+
+  /// Restores omit the derived index. Until it has been rebuilt, group only
+  /// the requested conversation's headers without acquiring a write lock.
+  Future<String> readSource(String id) async {
+    if (await readyMessageCount(id) != null) return '';
+    return '''
+WITH timeline_group_rows AS (
+  SELECT conversation_id, COALESCE(group_id,id) AS group_id,
+         MIN(message_order) AS anchor_order, COUNT(*) AS version_count
+  FROM message_rows WHERE conversation_id=?1 GROUP BY COALESCE(group_id,id)
+), timeline_state AS (
+  SELECT ?1 AS conversation_id, COUNT(*) AS group_count FROM timeline_group_rows
+), timeline_selection_rows AS (
+  SELECT c.id AS conversation_id,j.key AS group_id,CAST(j.value AS INTEGER) AS version
+  FROM conversation_rows c,json_each(${savedSelections('c')}) j WHERE c.id=?1
+)
+''';
+  }
+
+  /// Match conversation hydration when a retained row has malformed metadata.
+  static String savedSelections(String alias) =>
+      "CASE WHEN json_valid($alias.version_selections_json) THEN $alias.version_selections_json ELSE '{}' END";
 
   /// The selected candidate if it still exists, otherwise the latest candidate.
   /// Both source branches use existing indexes, including a null-group anchor

@@ -21,6 +21,7 @@
 /// - `name` → [CatalogModel.name]
 /// - `family` → [CatalogModel.family]
 /// - `status` → [CatalogModel.status]
+/// - `canon` → [CatalogModel.canonical]
 /// - `tool` → [CatalogModel.toolCall]
 /// - `rsn` → [CatalogModel.reasoning]
 /// - `so` → [CatalogModel.structuredOutput]
@@ -31,7 +32,7 @@
 /// - `in` → [CatalogModel.inputModalities]
 /// - `out` → [CatalogModel.outputModalities]
 /// - `limit` → `{context, input, output}`
-/// - `cost` → `{input, output, cache_read, cache_write}`
+/// - `cost` → `{input, output, cache_read, cache_write, tiers}`
 ///
 /// Reasoning option:
 /// - `type` → [CatalogReasoningOption.type] (`effort` | `budget_tokens` | `toggle`)
@@ -39,13 +40,29 @@
 /// - `min` / `max` → [CatalogReasoningOption.min] / [CatalogReasoningOption.max]
 library;
 
+import '../../models/context_price_tier.dart';
+import 'media_price_catalog.dart';
+
+const int kModelCatalogSchemaVersion = 4;
+
+bool sellsOwnModel(String providerId, String? canonical) {
+  final slash = canonical?.indexOf('/') ?? -1;
+  if (slash <= 0) return false;
+  final lab = canonical!.substring(0, slash).toLowerCase();
+  final provider = providerId.toLowerCase();
+  return (provider == lab || provider.startsWith('$lab-')) &&
+      !provider.contains('-plan');
+}
+
 class ModelCatalogData {
   const ModelCatalogData({
     required this.schemaVersion,
     required this.generatedAt,
     required this.providers,
+    this.mediaPrices = MediaPriceCatalog.empty,
   });
 
+  final MediaPriceCatalog mediaPrices;
   final int schemaVersion;
   final DateTime generatedAt;
   final Map<String, CatalogProvider> providers;
@@ -54,6 +71,7 @@ class ModelCatalogData {
     return <String, dynamic>{
       'schemaVersion': schemaVersion,
       'generatedAt': generatedAt.toUtc().toIso8601String(),
+      if (mediaPrices.length > 0) 'mediaPrices': mediaPrices.toJson(),
       'providers': <String, dynamic>{
         for (final entry in providers.entries) entry.key: entry.value.toJson(),
       },
@@ -62,7 +80,7 @@ class ModelCatalogData {
 
   factory ModelCatalogData.fromJson(Map<String, dynamic> json) {
     final version = json['schemaVersion'];
-    if (version != 1) {
+    if (version != kModelCatalogSchemaVersion) {
       throw FormatException('unsupported schemaVersion: $version');
     }
     final providersRaw = json['providers'];
@@ -91,9 +109,10 @@ class ModelCatalogData {
     }
 
     return ModelCatalogData(
-      schemaVersion: 1,
+      schemaVersion: kModelCatalogSchemaVersion,
       generatedAt: _readGeneratedAt(json['generatedAt']),
       providers: providers,
+      mediaPrices: MediaPriceCatalog.fromJson(json['mediaPrices']),
     );
   }
 }
@@ -203,6 +222,7 @@ class CatalogModel {
     required this.name,
     this.family,
     this.status,
+    this.canonical,
     this.toolCall = false,
     this.reasoning = false,
     this.structuredOutput = false,
@@ -220,12 +240,14 @@ class CatalogModel {
     this.costOutput,
     this.costCacheRead,
     this.costCacheWrite,
+    this.costTiers = const [],
   });
 
   final String id;
   final String name;
   final String? family;
   final String? status;
+  final String? canonical;
   final bool toolCall;
   final bool reasoning;
   final bool structuredOutput;
@@ -243,6 +265,7 @@ class CatalogModel {
   final double? costOutput;
   final double? costCacheRead;
   final double? costCacheWrite;
+  final List<ContextPriceTier> costTiers;
 
   Map<String, dynamic> toJson() {
     return <String, dynamic>{
@@ -250,6 +273,7 @@ class CatalogModel {
       'name': name,
       if (family != null) 'family': family,
       if (status != null) 'status': status,
+      if (canonical != null) 'canon': canonical,
       if (toolCall) 'tool': true,
       if (reasoning) 'rsn': true,
       if (structuredOutput) 'so': true,
@@ -274,12 +298,15 @@ class CatalogModel {
       if (costInput != null ||
           costOutput != null ||
           costCacheRead != null ||
-          costCacheWrite != null)
+          costCacheWrite != null ||
+          costTiers.isNotEmpty)
         'cost': <String, dynamic>{
           if (costInput != null) 'input': costInput,
           if (costOutput != null) 'output': costOutput,
           if (costCacheRead != null) 'cache_read': costCacheRead,
           if (costCacheWrite != null) 'cache_write': costCacheWrite,
+          if (costTiers.isNotEmpty)
+            'tiers': [for (final tier in costTiers) tier.toJson()],
         },
     };
   }
@@ -297,6 +324,7 @@ class CatalogModel {
       name: _readNonEmptyString(json['name']) ?? '',
       family: _readNonEmptyString(json['family']),
       status: _readNonEmptyString(json['status']),
+      canonical: _readNonEmptyString(json['canon']),
       toolCall: _readBool(json['tool'], fallback: false),
       reasoning: _readBool(json['rsn'], fallback: false),
       structuredOutput: _readBool(json['so'], fallback: false),
@@ -314,6 +342,7 @@ class CatalogModel {
       costOutput: _readDouble(cost['output']),
       costCacheRead: _readDouble(cost['cache_read']),
       costCacheWrite: _readDouble(cost['cache_write']),
+      costTiers: ContextPriceTier.parseList(cost['tiers']),
     );
   }
 }

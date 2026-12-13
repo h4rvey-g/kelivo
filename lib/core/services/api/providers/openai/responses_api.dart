@@ -1,6 +1,7 @@
+import '../../../network/inline_response.dart';
 import '../../../network/provider_http_exception.dart';
 import '../../../../models/image_context.dart';
-import '../../request_image_context.dart';
+import '../../request_token_estimate.dart';
 import '../../../custom_request_merger.dart';
 import '../../../../models/provider_oauth.dart';
 import 'dart:async';
@@ -12,6 +13,7 @@ import 'package:http/http.dart' as http;
 
 import '../../../../models/model_spec.dart';
 import '../../../../models/token_usage.dart';
+import '../../../../utils/token_estimator.dart';
 import '../../../../providers/settings_provider.dart';
 import '../../../../../utils/app_directories.dart';
 import '../../../../../utils/sandbox_path_resolver.dart';
@@ -29,6 +31,10 @@ import 'openai_tool_transcript.dart';
 import 'openai_request_shaping.dart';
 import 'responses_decoder.dart';
 import 'responses_history.dart';
+import 'responses_media.dart';
+import 'responses_image_payload.dart';
+
+export 'responses_decoder.dart' show isResponsesImageGenerationType;
 
 List<Map<String, dynamic>> toResponsesToolsFormat(
   List<Map<String, dynamic>> tools,
@@ -101,38 +107,22 @@ Future<({String uri, String mimeType})?> saveResponsesImageGeneration(
   String? outputFormat,
 }) async {
   final normalizedFormat = (outputFormat ?? '').trim().toLowerCase();
-  var mime = switch (normalizedFormat) {
-    'jpeg' || 'jpg' => 'image/jpeg',
-    'webp' => 'image/webp',
-    _ => 'image/png',
-  };
-  var imageBase64 = imageData.trim();
+  var mime = responsesImageMime(normalizedFormat);
+  final imageBase64 = imageData.trim();
+  var offset = 0;
   if (imageBase64.startsWith('data:')) {
     final commaIndex = imageBase64.indexOf(',');
     if (commaIndex < 0) return null;
     mime = mimeFromDataUrl(imageBase64);
-    imageBase64 = imageBase64.substring(commaIndex + 1);
+    offset = commaIndex + 1;
   }
-  final savedPath = await AppDirectories.saveBase64Image(mime, imageBase64);
+  final savedPath = await AppDirectories.saveBase64Image(
+    mime,
+    imageBase64,
+    start: offset,
+  );
   if (savedPath == null || savedPath.isEmpty) return null;
   return (uri: SandboxPathResolver.canonicalize(savedPath), mimeType: mime);
-}
-
-Future<String> saveResponsesImageGenerationMarkdown(
-  String imageData, {
-  String? outputFormat,
-}) async {
-  final saved = await saveResponsesImageGeneration(
-    imageData,
-    outputFormat: outputFormat,
-  );
-  if (saved == null) return '';
-  return '\n![image](${saved.uri})\n';
-}
-
-bool isResponsesImageGenerationType(dynamic type) {
-  return type == 'image_generation_call' ||
-      type == 'openrouter:image_generation';
 }
 
 List<EmitToolCall> responsesCallsFromIndexMap(
@@ -226,22 +216,24 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
   required ReasoningRequest reasoning,
   required TokenUsage? initialUsage,
   required int streamRound,
-  required int approxPromptTokens,
-  required int approxCompletionChars,
+  required http.Request initialRequest,
+  ResponsesMediaInput? media,
+  required int approxCompletionBytes,
   bool stream = true,
   StreamRoundRunner? retryRound,
 }) async* {
   var usage = initialUsage;
   String? finishReason;
-  var chars = approxCompletionChars;
+  var lastRequest = initialRequest;
+  var completionBytes = approxCompletionBytes;
   var round = streamRound;
-  var currentInput = <Map<String, dynamic>>[...initialInput];
+  var currentInput = <Map<String, dynamic>>[];
   var outputItemsForAppend = firstOutputItems;
   var lastCalls = const <EmitToolCall>[];
   String? lastToolSignature;
   var consecutiveDupeCount = 0;
 
-  yield* runClientToolFollowUps(
+  final rounds = runClientToolFollowUps(
     initialCalls: initialCalls,
     onToolCall: onToolCall,
     emitCalls: !stream,
@@ -266,10 +258,14 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
       ];
     },
     sendFollowUp: () async* {
-      usage = const TokenUsage();
+      usage = null;
       final body2 = <String, dynamic>{
         'model': upstreamModelId,
-        'input': currentInput,
+        'input': [
+          ...initialInput,
+          for (final item in currentInput)
+            await expandResponsesImageFields(item),
+        ],
         'stream': stream,
         if (responsesToolsSpec.isNotEmpty) 'tools': responsesToolsSpec,
         if (responsesToolsSpec.isNotEmpty) 'tool_choice': 'auto',
@@ -303,20 +299,26 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
         }
       } catch (_) {}
 
-      final req2 = http.Request('POST', url);
+      var req2 = http.Request('POST', url);
+      // A Files API ID belongs to the project that uploaded it. Do not
+      // rotate credentials between tool calls referencing that same file.
       req2.headers.addAll(
-        customHeaders(
-          config,
-          modelId,
-          baseHeaders: <String, String>{
-            'Authorization': 'Bearer ${apiKeyForRequest(config, modelId)}',
-            'Content-Type': 'application/json',
-            'Accept': stream ? 'text/event-stream' : 'application/json',
-          },
-          assistantHeaders: extraHeaders,
-        ),
+        media?.files?.used == true
+            ? initialRequest.headers
+            : customHeaders(
+                config,
+                modelId,
+                baseHeaders: <String, String>{
+                  'Authorization':
+                      'Bearer ${apiKeyForRequest(config, modelId)}',
+                  'Content-Type': 'application/json',
+                  'Accept': stream ? 'text/event-stream' : 'application/json',
+                },
+                assistantHeaders: extraHeaders,
+              ),
       );
-      req2.body = await RequestImageContext.encodeBody(body2);
+      req2 = await prepareOpenAIRequest(req2, body2, config, media);
+      lastRequest = req2;
       final http.StreamedResponse resp2;
       try {
         resp2 = await client.send(req2);
@@ -335,9 +337,8 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
       }
       final respCalls2 = <int, Map<String, String>>{};
       if (!stream) {
-        final raw = await decodeUtf8Stream(resp2.stream);
-        final incomplete = throwIfInBandStreamError(raw, deferIncomplete: true);
-        final obj = jsonDecode(raw) as Map;
+        final obj = await decodeInlineResponseJson(resp2.stream) as Map;
+        final incomplete = checkInBandResponseError(obj, deferIncomplete: true);
         finishReason = responsesFinishReason(obj);
         for (final chunk
             in ResponsesStreamDecoder(
@@ -387,7 +388,7 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
           }
         }
         if (text.isEmpty) text.write(obj['output_text'] ?? '');
-        chars += text.length;
+        completionBytes = utf8ByteLength(text.toString());
         yield* emitDelta(
           ids: StreamChunkIds('round-${round++}'),
           content: text.toString(),
@@ -395,6 +396,7 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
           usage: usage,
         );
         if (incomplete != null) throw incomplete;
+        outputItemsForAppend = await storeResponsesOutput(outputItemsForAppend);
       } else {
         final s2 = rethrowFollowUpStreamErrors(
           resp2.stream.transform(utf8.decoder),
@@ -406,11 +408,12 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
         yield* decodeSseEvents(
           parseSseEventStrings(s2),
           followUpDecoder,
+          accept: followUpDecoder.acceptForReplay,
           deferIncomplete: true,
         );
         finishReason = followUpDecoder.finishReason;
         usage = followUpDecoder.usage ?? usage;
-        chars += followUpDecoder.approxCompletionChars;
+        completionBytes = followUpDecoder.completionSize.bytes;
         outputItemsForAppend = followUpDecoder.outputItems;
         respCalls2.addAll({
           for (final call in followUpDecoder.takeFunctionCalls())
@@ -438,16 +441,28 @@ Stream<StreamChunk> runOpenAIResponsesToolFollowUps({
       }
     },
     takeCallsAfterRound: () => lastCalls,
-    finish: () {
-      final approxTotal = approxPromptTokens + (chars / 4).round();
-      return emitDone(
+    finish: () async* {
+      yield* emitDone(
         ids: StreamChunkIds('finish'),
         finishReason: finishReason,
         usage: usage,
-        totalTokens: usage?.totalTokens ?? approxTotal,
+        totalTokens:
+            usage?.totalTokens ??
+            await estimateSentRequestTotal(
+              lastRequest.bodyBytes,
+              ProviderKind.openai,
+              completionBytes,
+            ),
       );
     },
     retryRound: retryRound,
     usageOf: () => usage,
   );
+  final files = media?.files;
+  yield* files == null || !files.used
+      ? rounds
+      : rounds.handleError((Object error) {
+          files.discardRejected(error.toString());
+          throw error;
+        });
 }

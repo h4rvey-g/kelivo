@@ -48,9 +48,13 @@ void main() {
         selectorCalls++;
         return supportedLanguages.first;
       },
-      languageResolver: (locale, {preferredCode}) {
+      languageResolver: (locale, {preferredCode, required customLanguages}) {
         resolvedPreferredCode = preferredCode;
-        return defaultTranslationLanguage(locale, preferredCode: preferredCode);
+        return defaultTranslationLanguage(
+          locale,
+          preferredCode: preferredCode,
+          customLanguages: customLanguages,
+        );
       },
     );
 

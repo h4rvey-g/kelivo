@@ -1,3 +1,4 @@
+import '../../../core/models/usage_event.dart';
 import 'dart:async';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
@@ -12,6 +13,7 @@ import '../../../core/providers/settings_provider.dart';
 import '../../../core/services/api/chat_api_service.dart';
 import '../../../core/services/api/stream/stream_chunk.dart';
 import '../../../core/services/chat/chat_service.dart';
+import '../../../core/services/haptics.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../desktop/desktop_context_menu.dart';
 import '../../../desktop/desktop_glass_popover.dart';
@@ -55,15 +57,21 @@ Future<void> showSelectionTranslationPanel(
         throw StateError(labels.homePagePleaseSetupTranslateModel);
       }
       final stream = ChatApiService.sendMessageStream(
+        attribution: UsageAttribution(
+          UsagePurpose.translate,
+          conversationId: message.conversationId,
+          messageId: message.id,
+        ),
         conversationId: message.conversationId,
         config: settings.getProviderConfig(providerKey),
         modelId: model,
         messages: [
           {
             'role': 'user',
-            'content': prompt.replaceAllMapped(
-              RegExp(r'\{source_text\}|\{target_lang\}'),
-              (match) => match[0] == '{source_text}' ? text : language,
+            'content': formatTranslationPrompt(
+              prompt,
+              sourceText: text,
+              targetLanguage: language,
             ),
           },
         ],
@@ -82,17 +90,10 @@ Future<void> showSelectionTranslationPanel(
       (locale.languageCode == 'zh'
           ? (locale.scriptCode == 'Hant' ? 'zh-TW' : 'zh-CN')
           : locale.languageCode);
-  final languages = settings.visibleTranslationLanguages;
-  final initial =
-      languages
-          .where(
-            (language) =>
-                language.code == preferred ||
-                language.displayName == preferred ||
-                language.nativeName == preferred,
-          )
-          .firstOrNull ??
-      languages.first;
+  final initial = selectionTranslationLanguage(
+    settings.visibleTranslationLanguages,
+    preferred,
+  );
   Widget panel(BuildContext context) => SelectionResultPanel(
     controller: controller,
     initialLanguage: initial,
@@ -190,7 +191,7 @@ class _SelectionResultPanelState extends State<SelectionResultPanel> {
         items: [
           for (final language in languages)
             DesktopContextMenuItem(
-              label: languageDisplayName(l10n, language.code),
+              label: languageDisplayName(l10n, language),
               checked: language.code == _language.code,
               onTap: () => selected = language,
             ),
@@ -205,13 +206,14 @@ class _SelectionResultPanelState extends State<SelectionResultPanel> {
           for (final language in languages)
             OptionSheetItem(
               value: language,
-              label: languageDisplayName(l10n, language.code),
+              label: languageDisplayName(l10n, language),
             ),
         ],
       );
     }
-    if (!mounted || selected == null || selected == _language) return;
-    setState(() => _language = selected!);
+    final language = selected;
+    if (!mounted || language == null || language.code == _language.code) return;
+    setState(() => _language = language);
     widget.onLanguageChanged?.call(_language);
     unawaited(widget.controller.translate(_language.displayName));
   }
@@ -237,7 +239,7 @@ class _SelectionResultPanelState extends State<SelectionResultPanel> {
           children: [
             Flexible(
               child: Text(
-                languageDisplayName(l10n, _language.code),
+                languageDisplayName(l10n, _language),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -267,7 +269,10 @@ class _SelectionResultPanelState extends State<SelectionResultPanel> {
       final desktop = selectionUsesDesktop;
       final VoidCallback? copy = busy || state.result.isEmpty
           ? null
-          : () => Clipboard.setData(ClipboardData(text: state.result));
+          : () async {
+              await Clipboard.setData(ClipboardData(text: state.result));
+              Haptics.light();
+            };
       final VoidCallback? regenerate = busy
           ? null
           : () => state.translate(_language.displayName);

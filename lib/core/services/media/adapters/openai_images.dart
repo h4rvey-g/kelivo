@@ -5,10 +5,12 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 
 import '../../../../utils/sandbox_path_resolver.dart';
+import '../../../models/image_generation_options.dart';
 import '../../../models/provider_oauth.dart';
 import '../../../providers/settings_provider.dart';
 import '../../api/chat_api_helpers.dart';
 import '../../api/stream/sse_framing.dart';
+import '../../tool_image.dart';
 import '../media_adapter.dart';
 import '../media_request.dart';
 
@@ -17,8 +19,139 @@ class OpenAiImagesAdapter implements MediaAdapter {
 
   final bool generationOnly;
 
+  static final _highResolutionModel = RegExp(
+    r'^(?:openai/)?gpt-image-2(?:\.[56]-(?:sunburst|flare))?(?:-\d{4}-\d{2}-\d{2})?$',
+    caseSensitive: false,
+  );
+
+  static const _standardSizes = {
+    '1:1': '1024x1024',
+    '3:2': '1536x1024',
+    '2:3': '1024x1536',
+  };
+  static const _ratioSizes = {
+    ..._standardSizes,
+    '16:9': '1536x864',
+    '9:16': '864x1536',
+    '4:3': '1280x960',
+    '3:4': '960x1280',
+    '21:9': '1568x672',
+  };
+
+  // OpenAI accepts pixel dimensions on a 16 px grid, up to 8,294,400 pixels.
+  // https://developers.openai.com/api/docs/guides/image-generation#size-and-quality-options
+  // An explicit size with automatic aspect uses square 1K or widescreen 2K/4K.
+  static const _sizePresets = {
+    '1K': {'auto': '1024x1024', ..._ratioSizes},
+    '2K': {
+      'auto': '2048x1152',
+      '1:1': '2048x2048',
+      '3:2': '2016x1344',
+      '2:3': '1344x2016',
+      '16:9': '2048x1152',
+      '9:16': '1152x2048',
+      '4:3': '2048x1536',
+      '3:4': '1536x2048',
+      '21:9': '2016x864',
+    },
+    '4K': {
+      'auto': '3840x2160',
+      '16:9': '3840x2160',
+      '9:16': '2160x3840',
+      '21:9': '3808x1632',
+    },
+  };
+
+  static final _pixelChoices = {
+    for (final entry in _standardSizes.entries)
+      entry.value: {'auto': entry.value, entry.key: entry.value},
+  };
+  static final _highResolutionChoices = {..._pixelChoices, ..._sizePresets};
+
   static bool _isGpt(String id) =>
       id.startsWith('gpt-image-') || id.startsWith('chatgpt-image-');
+
+  static String? outputFormat(Map<String, dynamic> body) {
+    final format = body['output_format'];
+    if (format is! String) return null;
+    return body['background'] == 'transparent' &&
+            const {'jpeg', 'gif', 'svg'}.contains(format)
+        ? 'png'
+        : format;
+  }
+
+  static final _dimensions = RegExp(r'^(\d+)\s*[xX×]\s*(\d+)$');
+
+  static String? customDimensions(
+    Object? input, {
+    bool gif = false,
+    bool flexible = false,
+  }) {
+    if (input is! String) return null;
+    final match = _dimensions.firstMatch(input.trim());
+    if (match == null) return null;
+    final width = int.tryParse(match[1]!);
+    final height = int.tryParse(match[2]!);
+    if (width == null || height == null || width <= 0 || height <= 0) {
+      return null;
+    }
+    if (flexible) return '${width}x$height';
+    final area = width * height;
+    if (width % 16 != 0 ||
+        height % 16 != 0 ||
+        width > 3840 ||
+        height > 3840 ||
+        width > 3 * height ||
+        height > 3 * width ||
+        (!gif && area < 655360) ||
+        area > 8294400) {
+      return null;
+    }
+    return '${width}x$height';
+  }
+
+  static const _compression = MediaParameter(
+    'output_compression',
+    MediaParameterType.integer,
+    minimum: 0,
+    maximum: 100,
+    defaultValue: 100,
+    outputFormats: {'jpeg', 'webp'},
+  );
+  static const _moderation = MediaParameter(
+    'moderation',
+    MediaParameterType.enumeration,
+    choices: ['auto', 'low'],
+    defaultValue: 'auto',
+  );
+  static const _complexity = MediaParameter(
+    'complexity',
+    MediaParameterType.enumeration,
+    choices: ['auto', ...ImageGenerationOptions.complexities],
+    defaultValue: 'auto',
+  );
+  static const _frames = MediaParameter(
+    'frame_count',
+    MediaParameterType.integer,
+    minimum: 2,
+    maximum: 16,
+    defaultValue: 9,
+    outputFormats: {'gif'},
+  );
+  static const _frameDuration = MediaParameter(
+    'frame_duration_ms',
+    MediaParameterType.integer,
+    minimum: 20,
+    maximum: 2000,
+    step: 10,
+    defaultValue: 200,
+    outputFormats: {'gif'},
+  );
+
+  static bool hasModelData(String id) =>
+      id.startsWith('gpt-image-') ||
+      id.startsWith('dall-e-') ||
+      _highResolutionModel.hasMatch(id);
 
   static bool _isOfficial(ProviderConfig config) {
     final uri = Uri.tryParse(config.baseUrl);
@@ -39,30 +172,62 @@ class OpenAiImagesAdapter implements MediaAdapter {
         legacyWide ||
         id.startsWith('agnes-image-') ||
         id == 'sensenova-u1-fast';
-    final gpt = _isGpt(id);
-    final ratios = legacySquare
-        ? const ['1:1']
-        : const ['auto', '1:1', '3:2', '2:3'];
+    final highResolution = _highResolutionModel.hasMatch(id);
+    final customEndpoint =
+        !_isOfficial(provider) && !codex && !legacySquare && !legacyWide;
+    final extendedQuality = highResolution && id.contains('gpt-image-2.');
+    final creativeFormats = extendedQuality && id.contains('gpt-image-2.6-');
+    final gpt = _isGpt(id) || highResolution;
+    final ratioSizes = highResolution || customEndpoint
+        ? _ratioSizes
+        : _standardSizes;
     return MediaCapabilities(
-      aspectRatios: ratios,
-      customImageEndpoint:
-          !_isOfficial(provider) && !codex && !legacySquare && !legacyWide,
+      aspectRatios: legacySquare ? const ['1:1'] : ['auto', ...ratioSizes.keys],
+      customImageEndpoint: customEndpoint,
+      flexibleImageSize: customEndpoint && !highResolution,
       maxPerRequest: codex || legacyWide ? 1 : 10,
-      maxReferences: canOnlyGenerate
+      maxReferenceImages: canOnlyGenerate
           ? 0
           : legacySquare || !_isGpt(id)
           ? 1
           : codex
           ? 5
           : 16,
-      sizes: legacySquare
-          ? const ['256x256', '512x512', '1024x1024']
-          : legacyWide
-          ? const ['1024x1024', '1792x1024', '1024x1792']
-          : const ['1024x1024', '1536x1024', '1024x1536'],
-      qualities: gpt ? const ['auto', 'low', 'medium', 'high'] : const [],
-      formats: gpt ? const ['png', 'jpeg', 'webp'] : const [],
+      sizes: switch (id) {
+        'dall-e-2' => const ['256x256', '512x512', '1024x1024'],
+        'dall-e-3' => const ['1024x1024', '1792x1024', '1024x1792'],
+        _ when highResolution => [..._sizePresets.keys, 'custom'],
+        _ => [..._standardSizes.values, if (customEndpoint) 'custom'],
+      },
+      imageSizePresets: highResolution
+          ? _highResolutionChoices
+          : customEndpoint
+          ? _pixelChoices
+          : const {},
+      qualities: gpt
+          ? [
+              'auto',
+              'low',
+              'medium',
+              'high',
+              if (extendedQuality) ...['xhigh', 'max'],
+            ]
+          : const [],
+      formats: gpt
+          ? [
+              'png',
+              'jpeg',
+              'webp',
+              if (creativeFormats) ...['svg', 'gif'],
+            ]
+          : const [],
+      generationOnlyFormats: creativeFormats ? const {'svg'} : const {},
       supportsTransparent: gpt,
+      platformOptions: [
+        if (creativeFormats) _complexity,
+        if (gpt) ...[_moderation, _compression],
+        if (creativeFormats) ...[_frames, _frameDuration],
+      ],
     );
   }
 
@@ -77,13 +242,25 @@ class OpenAiImagesAdapter implements MediaAdapter {
     final legacyWide = model == 'dall-e-3';
     final ref = request.references;
     final editing = ref.isNotEmpty;
+    final caps = capabilities(context.provider, request.modelId);
+    final highResolution = _highResolutionModel.hasMatch(model);
     final explicitSize = request.parameters['size'];
+    final preset = highResolution ? _sizePresets[explicitSize] : null;
+    final presetSize = preset?[request.aspectRatio];
+    if (preset != null && presetSize == null) {
+      throw MediaFailure(
+        MediaFailureKind.parameters,
+        'Size $explicitSize is unavailable for aspect ratio ${request.aspectRatio}',
+      );
+    }
     final size =
+        presetSize ??
         explicitSize ??
         switch (request.aspectRatio) {
-          '1:1' => '1024x1024',
-          '3:2' => legacyWide ? '1792x1024' : '1536x1024',
-          '2:3' => legacyWide ? '1024x1792' : '1024x1536',
+          '3:2' when legacyWide => '1792x1024',
+          '2:3' when legacyWide => '1024x1792',
+          final ratio when caps.aspectRatios.contains(ratio) =>
+            _ratioSizes[ratio],
           _ => null,
         };
     final official = _isOfficial(context.provider);
@@ -99,12 +276,13 @@ class OpenAiImagesAdapter implements MediaAdapter {
       },
       if (request.parameters['quality'] case final String quality)
         'quality': quality,
+      for (final field in caps.platformOptions)
+        if (request.parameters[field.key] case final value?
+            when value != 'auto')
+          field.key: field.parseDraft(value),
       if (request.parameters['background'] case final String background)
         'background': background,
-      if (request.parameters['background'] == 'transparent' &&
-          request.parameters['format'] == 'jpeg')
-        'output_format': 'png'
-      else if (request.parameters['format'] case final String format)
+      if (request.parameters['format'] case final String format)
         'output_format': format,
       if (legacySquare || legacyWide) 'response_format': 'b64_json',
       if (!codex && official && gpt && request.count == 1) ...{
@@ -112,6 +290,28 @@ class OpenAiImagesAdapter implements MediaAdapter {
         'partial_images': 2,
       },
     });
+    // Model defaults and per-request JSON can change the format or background.
+    final format = outputFormat(body);
+    if (format != null) body['output_format'] = format;
+    if (gpt || highResolution) {
+      if (format == 'gif' || format == 'svg') {
+        body.remove('stream');
+        body.remove('partial_images');
+      }
+      if (format != 'jpeg' && format != 'webp') {
+        body.remove('output_compression');
+      }
+      if (format != 'gif') {
+        body.remove('frame_count');
+        body.remove('frame_duration_ms');
+      }
+      if (format == 'svg' && (editing || (body['n'] ?? 1) != 1)) {
+        throw const MediaFailure(
+          MediaFailureKind.parameters,
+          'SVG requires a single image generation without references',
+        );
+      }
+    }
     final mime = switch (body['output_format']) {
       'jpeg' || 'jpg' => 'image/jpeg',
       'webp' => 'image/webp',
@@ -123,6 +323,15 @@ class OpenAiImagesAdapter implements MediaAdapter {
       editing ? 'images/edits' : 'images/generations',
       base: codex ? OAuthProvider.chatgpt.baseUrl : null,
     );
+    // GPT edits accept still references. Keep the original GIF in the gallery.
+    final stillFrames = <MediaReference, ToolImage>{
+      if (gpt || highResolution)
+        for (final reference in ref)
+          if (reference.path.toLowerCase().endsWith('.gif'))
+            reference: await ToolImage.fromBytes(
+              await readMediaReference(reference),
+            ),
+    };
     final http.BaseRequest httpRequest;
     if (editing && !(codex || official && gpt)) {
       final multipart = http.MultipartRequest('POST', url);
@@ -144,12 +353,23 @@ class OpenAiImagesAdapter implements MediaAdapter {
             'Reference file unavailable',
           );
         }
+        final field = gpt ? 'image[]' : 'image';
+        final still = stillFrames[reference];
         multipart.files.add(
-          await http.MultipartFile.fromPath(
-            gpt ? 'image[]' : 'image',
-            path,
-            contentType: MediaType.parse(mimeFromPath(path)),
-          ),
+          still == null
+              ? await http.MultipartFile.fromPath(
+                  field,
+                  path,
+                  contentType: MediaType.parse(mimeFromPath(path)),
+                )
+              : http.MultipartFile.fromBytes(
+                  field,
+                  still.bytes,
+                  filename: still.mime == 'image/png'
+                      ? 'frame.png'
+                      : 'frame.jpg',
+                  contentType: MediaType.parse(still.mime),
+                ),
         );
       }
       httpRequest = multipart;
@@ -157,7 +377,13 @@ class OpenAiImagesAdapter implements MediaAdapter {
       if (editing) {
         body['images'] = [
           for (final reference in ref)
-            {'image_url': await mediaReferenceDataUri(reference)},
+            {
+              'image_url': switch (stillFrames[reference]) {
+                final still? =>
+                  'data:${still.mime};base64,${await compute(base64Encode, still.bytes)}',
+                null => await mediaReferenceDataUri(reference),
+              },
+            },
         ];
       }
       httpRequest = http.Request('POST', url)
@@ -173,9 +399,12 @@ class OpenAiImagesAdapter implements MediaAdapter {
     if (!((response.headers['content-type'] ?? '').contains(
       'text/event-stream',
     ))) {
-      yield MediaOutput(
-        parseOpenAiMediaImages(await readMediaJson(response), mime: mime),
+      final data = await readMediaJson(response);
+      context.meter?.observeResponse(
+        data,
+        openRouter: url.host == 'openrouter.ai',
       );
+      yield MediaOutput(parseOpenAiMediaImages(data, mime: mime));
       return;
     }
 
@@ -183,6 +412,10 @@ class OpenAiImagesAdapter implements MediaAdapter {
     await for (final event in parseSseEvents(boundedMediaResponse(response))) {
       if (event.data.isEmpty || event.data == '[DONE]') continue;
       final data = await compute(decodeMediaEvent, event.data);
+      context.meter?.observeResponse(
+        data,
+        openRouter: url.host == 'openrouter.ai',
+      );
       final type = (data['type'] ?? event.event ?? '').toString();
       if (type == 'error' || data['error'] != null) {
         throw mediaResponseFailure(data['error'] ?? data);

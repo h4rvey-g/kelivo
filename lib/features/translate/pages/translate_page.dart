@@ -1,3 +1,4 @@
+import '../../../core/models/usage_event.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -120,9 +121,11 @@ class _TranslatePageState extends State<TranslatePage> {
     }
     final settings = context.read<SettingsProvider>();
     final cfg = settings.getProviderConfig(pk);
-    final p = settings.translatePrompt
-        .replaceAll('{source_text}', txt)
-        .replaceAll('{target_lang}', languageDisplayName(l10n, target.code));
+    final prompt = formatTranslationPrompt(
+      settings.translatePrompt,
+      sourceText: txt,
+      targetLanguage: languageDisplayName(l10n, target),
+    );
 
     setState(() {
       _loading = true;
@@ -131,10 +134,11 @@ class _TranslatePageState extends State<TranslatePage> {
 
     try {
       final stream = ChatApiService.sendMessageStream(
+        attribution: const UsageAttribution(UsagePurpose.translate),
         config: cfg,
         modelId: mid,
         messages: [
-          {'role': 'user', 'content': p},
+          {'role': 'user', 'content': prompt},
         ],
         reasoning: settings.translateGenerationReasoningFor(
           context.read<AssistantProvider>().currentAssistant,
@@ -371,7 +375,7 @@ class _TranslatePageState extends State<TranslatePage> {
                           const SizedBox(width: 10),
                           Expanded(
                             child: Text(
-                              languageDisplayName(l10n, target.code),
+                              languageDisplayName(l10n, target),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(

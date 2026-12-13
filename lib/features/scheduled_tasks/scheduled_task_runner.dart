@@ -1,3 +1,4 @@
+import '../../core/services/subagent/delegation.dart';
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:provider/provider.dart';
@@ -84,6 +85,13 @@ Future<Map<String, Object?>> runScheduledTask(
     cancellation.check();
     final server = mcp.getById(id);
     if (server == null || !server.enabled) continue;
+    if (server.followConversationWorkspace) {
+      await mcp.discoverWorkspaceTools((
+        serverId: id,
+        workspaceId: workspaceId,
+      ), refresh: true);
+      continue;
+    }
     await mcp.connect(id);
     cancellation.check();
     // connect() starts tool discovery without waiting for the cached snapshot.
@@ -174,7 +182,13 @@ Future<Map<String, Object?>> runScheduledTask(
     }
     // Preserve tool approval rules. Unattended runs cannot answer for the user.
     if (approvals.pendingRequests.any(
-          (r) => r.conversationId == conversation.id,
+          (r) =>
+              r.conversationId == conversation.id ||
+              (r.conversationId != null &&
+                  chat
+                          .getConversation(r.conversationId!)
+                          ?.subagent?['parent'] ==
+                      conversation.id),
         ) ||
         questions.pendingRequests.values.any(
           (r) => r.conversationId == conversation.id,

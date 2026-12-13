@@ -21,6 +21,7 @@ import '../network/request_logger.dart';
 import '../sandbox/rootfs_disk_usage.dart';
 import '../workspace/workspace_session_sync.dart';
 import 'storage_attachment_usage.dart';
+import 'storage_file_change_stamp.dart';
 import 'attachment_file_lock.dart';
 
 enum StorageUsageCategoryKey {
@@ -98,11 +99,17 @@ class StorageFileEntry {
   final String name;
   final int bytes;
   final DateTime modifiedAt;
+  final int? changeStamp;
   final StorageImageKind? imageKind;
 
   /// Null until the reference scan has confirmed the file's status.
   final bool? isInUse;
   bool get canDelete => isInUse == false;
+  bool get canRemoveChatImage =>
+      isInUse == true &&
+      conversations.isNotEmpty &&
+      (imageKind == StorageImageKind.chat ||
+          imageKind == StorageImageKind.tool);
   final Map<String, String> conversations;
   final DateTime? pendingDeletionAt;
   const StorageFileEntry({
@@ -110,11 +117,18 @@ class StorageFileEntry {
     required this.name,
     required this.bytes,
     required this.modifiedAt,
+    required this.changeStamp,
     this.imageKind,
     this.isInUse,
     this.conversations = const {},
     this.pendingDeletionAt,
   });
+
+  bool isSameFile(StorageFileEntry other) =>
+      path == other.path &&
+      bytes == other.bytes &&
+      modifiedAt == other.modifiedAt &&
+      changeStamp == other.changeStamp;
 }
 
 class StorageUploadFiles {
@@ -128,11 +142,7 @@ class StorageUploadFiles {
     bool same(List<StorageFileEntry> a, List<StorageFileEntry> b) {
       if (a.length != b.length) return false;
       for (var i = 0; i < a.length; i++) {
-        if (a[i].path != b[i].path ||
-            a[i].bytes != b[i].bytes ||
-            a[i].modifiedAt != b[i].modifiedAt) {
-          return false;
-        }
+        if (!a[i].isSameFile(b[i])) return false;
       }
       return true;
     }
@@ -141,6 +151,10 @@ class StorageUploadFiles {
   }
 }
 
+enum _UploadInspection { imageTypes, usage }
+
+typedef _StorageVersion = ({(int, int)? database, int transient});
+
 /// The storage page owns this cache. Only the listed files and their labels
 /// survive a scan; the database, message payloads and full index stay in the worker.
 class StorageUploadSession {
@@ -148,17 +162,29 @@ class StorageUploadSession {
   final Future<(int, int)> Function()? readVersion;
   StorageUploadFiles _directory = const StorageUploadFiles();
   StorageUploadFiles get directory => _directory;
-  StorageUploadFiles? _checked;
+  final _checked =
+      <
+        _UploadInspection,
+        ({_StorageVersion version, StorageUploadFiles files})
+      >{};
+  final _inFlight = <_UploadInspection, Future<StorageUploadFiles>>{};
   Future<StorageUploadFiles?>? _listing;
   int _directoryRevision = 0;
-  Future<StorageUploadFiles>? _inFlight;
-  ({(int, int)? database, int transient})? _version;
 
   void reset(StorageUploadFiles files) {
     invalidateDirectory();
     _directory = files;
-    _checked = null;
+    _checked.clear();
   }
+
+  void removeImages(Set<String> paths) => reset(
+    StorageUploadFiles(
+      images: _directory.images
+          .where((file) => !paths.contains(file.path))
+          .toList(),
+      files: _directory.files,
+    ),
+  );
 
   void invalidateDirectory() => _directoryRevision++;
 
@@ -181,42 +207,55 @@ class StorageUploadSession {
     return _directory;
   }
 
-  Future<StorageUploadFiles> inspect() =>
-      _inFlight ??= _inspect().whenComplete(() => _inFlight = null);
+  Future<StorageUploadFiles> classifyImages() =>
+      _inspectOnce(_UploadInspection.imageTypes);
+  Future<StorageUploadFiles> inspect() => _inspectOnce(_UploadInspection.usage);
 
-  Future<StorageUploadFiles> _inspect() async {
+  Future<StorageUploadFiles> _inspectOnce(_UploadInspection scope) =>
+      _inFlight.putIfAbsent(
+        scope,
+        () => _inspect(scope).whenComplete(() {
+          _inFlight.remove(scope);
+        }),
+      );
+
+  Future<StorageUploadFiles> _inspect(_UploadInspection scope) async {
+    final usage = scope == _UploadInspection.usage;
     if (_directory.isEmpty) return _directory;
     final version = (
       database: await readVersion?.call(),
-      transient: AttachmentFileLock.transientRevision,
+      transient: usage ? AttachmentFileLock.transientRevision : 0,
     );
     final files = _directory;
     if (files.isEmpty) return files;
-    if (version.database != null && _version == version && _checked != null) {
-      return _checked!;
+    final cached = _checked[scope];
+    if (version.database != null && cached?.version == version) {
+      return cached!.files;
     }
 
-    // A write or refresh supersedes both labels and errors from that snapshot.
-    // Only a visible detail will retry a result that is still unknown.
+    // Only reuse a snapshot while the relevant data version still matches.
     Future<bool> isCurrent() async =>
         version.database == await readVersion?.call() &&
-        version.transient == AttachmentFileLock.transientRevision &&
+        (!usage || version.transient == AttachmentFileLock.transientRevision) &&
         identical(files, _directory);
 
     final StorageUploadFiles checked;
     try {
       checked = await StorageUsageService._inspectUploads(
         files,
-        AttachmentFileLock.captureTransient(),
+        usage ? AttachmentFileLock.captureTransient() : null,
       );
     } catch (_) {
-      if (await isCurrent()) rethrow;
+      if (!identical(files, _directory)) return _directory;
+      if (!usage || await isCurrent()) rethrow;
       return _directory;
     }
-    if (!await isCurrent()) return _directory;
-    _version = version;
-    _checked = checked;
-    return checked;
+    final current = await isCurrent();
+    if (!identical(files, _directory)) return _directory;
+    if (current) _checked[scope] = (version: version, files: checked);
+    // A type is a display label. Show the completed read snapshot even if a
+    // chat wrote meanwhile, and let the next filter request refresh it.
+    return current || !usage ? checked : _directory;
   }
 }
 
@@ -947,14 +986,16 @@ abstract final class StorageUsageService {
 
   static const _uploadDirectories = ['upload', 'images', 'avatars'];
 
-  static Future<StorageFileEntry> _fileInfo(File file) async {
+  static Future<StorageFileEntry> _fileInfo(File file, String directory) async {
     var bytes = 0;
     var modified = DateTime.fromMillisecondsSinceEpoch(0);
+    int? changeStamp;
     try {
       final stat = await file.stat();
       if (stat.type == FileSystemEntityType.file) {
         bytes = stat.size;
         modified = stat.modified;
+        changeStamp = storageFileChangeStamp(file, stat);
       }
     } on FileSystemException {
       try {
@@ -963,11 +1004,16 @@ abstract final class StorageUsageService {
         // The file may have disappeared during enumeration.
       }
     }
+    final name = p.basename(file.path);
     return StorageFileEntry(
       path: file.path,
-      name: p.basename(file.path),
+      name: name,
+      imageKind: _isImageExt(name)
+          ? StorageImageKind.fromLocation(directory, name)
+          : null,
       bytes: bytes,
       modifiedAt: modified,
+      changeStamp: changeStamp,
     );
   }
 
@@ -1000,8 +1046,9 @@ abstract final class StorageUsageService {
     final uploads = StorageUploadFiles(images: [], files: []);
     final imagesStats = _MutableStats(), filesStats = _MutableStats();
     for (final path in directories) {
+      final directory = p.basename(path);
       await for (final file in _listFiles(Directory(path))) {
-        final entry = await _fileInfo(file);
+        final entry = await _fileInfo(file, directory);
         if (_isImageExt(entry.name)) {
           uploads.images.add(entry);
           imagesStats.add(entry.bytes);
@@ -1021,7 +1068,7 @@ abstract final class StorageUsageService {
 
   static Future<StorageUploadFiles> _inspectUploads(
     StorageUploadFiles files,
-    TransientAttachmentSnapshot transient, {
+    TransientAttachmentSnapshot? transient, {
     Map<String, Map<String, String>> additionalReferences = const {},
     bool generationActive = false,
   }) async {
@@ -1031,12 +1078,18 @@ abstract final class StorageUsageService {
       AppDatabase.databaseFileName,
     );
     return Isolate.run(() {
-      final usage = StorageAttachmentUsage.readInWorker(databasePath, root)
-        ..includeConversations(
-          transient.resolve(),
-          generationActive: generationActive || transient.generationActive,
-        )
-        ..includeConversations(additionalReferences);
+      final usage = transient == null
+          ? null
+          : (StorageAttachmentUsage.readInWorker(databasePath, root)
+              ..includeConversations(
+                transient.resolve(),
+                generationActive:
+                    transient.generationActive || generationActive,
+              )
+              ..includeConversations(additionalReferences));
+      final classify =
+          usage?.kindFor ??
+          StorageAttachmentUsage.imageClassifierInWorker(databasePath, root);
       StorageFileEntry inspect(StorageFileEntry file, {required bool image}) {
         String? realPath;
         try {
@@ -1049,20 +1102,22 @@ abstract final class StorageUsageService {
           name: file.name,
           bytes: file.bytes,
           modifiedAt: file.modifiedAt,
-          conversations: usage.conversationsFor(file.path),
-          pendingDeletionAt: usage.pendingDeletionFor(file.path),
-          imageKind: image
-              ? usage.kindFor(file.path, realPath: realPath)
-              : null,
-          isInUse:
-              usage.isInUse(file.path) ||
-              (realPath != null && usage.isInUse(realPath)),
+          changeStamp: file.changeStamp,
+          conversations: usage?.conversationsFor(file.path) ?? const {},
+          pendingDeletionAt: usage?.pendingDeletionFor(file.path),
+          imageKind: image ? classify(file.path, realPath: realPath) : null,
+          isInUse: usage == null
+              ? null
+              : usage.isInUse(file.path) ||
+                    (realPath != null && usage.isInUse(realPath)),
         );
       }
 
       return StorageUploadFiles(
         images: [for (final file in files.images) inspect(file, image: true)],
-        files: [for (final file in files.files) inspect(file, image: false)],
+        files: usage == null
+            ? files.files
+            : [for (final file in files.files) inspect(file, image: false)],
       );
     });
   }
@@ -1083,6 +1138,41 @@ abstract final class StorageUsageService {
       generationActive: generationActive,
     );
     return images ? inspected.images : inspected.files;
+  }
+
+  static Future<ChatImageRemoval?> removeChatImages(
+    Iterable<StorageFileEntry> entries, {
+    required String deletedLabel,
+    required Future<bool> Function(StorageImageRemovalPreview) confirm,
+  }) => removeStoredChatImages(
+    [
+      for (final entry in entries)
+        if (_isImageExt(entry.path))
+          (
+            path: entry.path,
+            bytes: entry.bytes,
+            modifiedAt: entry.modifiedAt,
+            changeStamp: entry.changeStamp,
+          ),
+    ],
+    deletedLabel: deletedLabel,
+    confirm: confirm,
+  );
+
+  /// The single-image details dialog already showed this file and its chats.
+  static Future<ChatImageRemoval> removeChatImage(
+    StorageFileEntry entry, {
+    required String deletedLabel,
+  }) async {
+    if (!entry.canRemoveChatImage) return ChatImageRemoval.retained;
+    return await removeChatImages(
+          [entry],
+          deletedLabel: deletedLabel,
+          confirm: (preview) async => entry.conversations.keys
+              .toSet()
+              .containsAll(preview.conversations),
+        ) ??
+        ChatImageRemoval.retained;
   }
 
   static Future<int> deleteUploadFiles(
@@ -1125,29 +1215,27 @@ abstract final class StorageUsageService {
     Set<String>? conversationIds,
     Future<Directory> Function()? sessionsDirectory,
   }) async {
-    final ids = conversationIds ?? await _readConversationIdsFromDatabase();
+    final ids = {
+      ...conversationIds ?? await _readConversationIdsFromDatabase(),
+      ...AttachmentFileLock.liveSessionIds,
+    };
     final sessions =
         await (sessionsDirectory ?? AppDirectories.getSessionsDirectory)();
     return _orphanSessionStats(sessions: sessions, conversationIds: ids);
   }
 
-  static Future<StorageUsageStats> clearOrphanSessionFiles({
-    Set<String>? conversationIds,
+  static Future<SessionCleanupResult> clearOrphanSessionFiles({
     Set<String> protectedPaths = const {},
     Future<Directory> Function()? sessionsDirectory,
-  }) async {
-    final cleared = await AttachmentFileLock.synchronized(
-      () async => StorageAttachmentUsage.cleanSessions(
-        includeOrphans: true,
-        sessionsDirectory: sessionsDirectory == null
-            ? null
-            : await sessionsDirectory(),
-        conversationIds: conversationIds,
-        protectedPaths: protectedPaths,
-      ),
-    );
-    return StorageUsageStats(fileCount: cleared.files, bytes: cleared.bytes);
-  }
+  }) => AttachmentFileLock.synchronized(
+    () async => StorageAttachmentUsage.cleanSessions(
+      includeOrphans: true,
+      sessionsDirectory: sessionsDirectory == null
+          ? null
+          : await sessionsDirectory(),
+      protectedPaths: protectedPaths,
+    ),
+  );
 
   static Future<StorageUsageStats> _orphanSessionStats({
     required Directory sessions,

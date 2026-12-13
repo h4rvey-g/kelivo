@@ -1,5 +1,7 @@
+import 'request_tool_declarations.dart';
 import 'providers/openai/native_compaction.dart';
 import 'providers/openai/responses_request.dart';
+import 'providers/openai/responses_media.dart';
 import '../../models/native_compaction.dart';
 import 'native_compaction_context.dart';
 import 'generation/model_request_attempts.dart';
@@ -11,6 +13,7 @@ import 'request_timeout.dart';
 import '../auth/provider_oauth_service.dart';
 import '../auth/codex_turn_state.dart';
 import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:dio/dio.dart';
 import 'package:http/http.dart' as http;
@@ -19,6 +22,11 @@ import '../../providers/model_provider.dart';
 import '../network/provider_http_client.dart';
 import '../../../utils/unicode_sanitizer.dart';
 import '../../models/model_spec.dart';
+import '../../models/usage_event.dart';
+import '../../utils/model_cost.dart';
+import '../../utils/token_estimator.dart';
+import '../usage/usage_meter.dart';
+import '../usage/usage_recorder.dart';
 import '../../utils/multimodal_input_utils.dart';
 import 'generation/text_generation_result.dart';
 import 'generation/tool_loop_runner.dart';
@@ -64,8 +72,13 @@ class ChatApiService {
       final body = await buildOpenAIResponsesBody(
         nativeResponsesConfig(config),
         modelId,
-        RequestHistoryContext.identify(messages),
+        RequestHistoryContext.identify(
+          imageContext == null
+              ? messages
+              : messages.map(imageContext.nativeCompactionMessage).toList(),
+        ),
         tools: tools,
+        media: ResponsesMediaInput.forCompaction(),
         stream: stream,
       );
       return await imageContext?.project(body, preserveSources: true) ?? body;
@@ -377,11 +390,27 @@ class ChatApiService {
     AutoRetryOptions? retryOverride,
     RequestImageContext? imageContext,
     RequestHistoryContext? historyContext,
+    RequestToolDeclarations? toolDeclarations,
     Duration? requestTimeout,
     void Function()? onRequestDispatched,
+    // Who the statistics charge this to. Requests are recorded either way.
+    UsageAttribution? attribution,
   }) async* {
     final sessionToken = CancelToken();
+    final meter = UsageRecorder.instance.isAttached
+        ? _usageMeter(
+            config,
+            modelId,
+            messages,
+            attribution,
+            tools: textOnly ? null : tools,
+            images: userImagePaths?.length ?? 0,
+          )
+        : null;
+    var usageStatus = UsageStatus.cancelled;
+    var streamFailed = false;
     final toolCancellation = ToolCallCancellation(
+      declarations: toolDeclarations,
       isCancelled: () => sessionToken.isCancelled,
       cancelled: _whenCancelled(sessionToken),
     );
@@ -451,6 +480,16 @@ class ChatApiService {
             !textOnly &&
             (skipImageParsing || ocrActive || useZhipuLayoutParsing),
       );
+      if (!textOnly &&
+          kind == ProviderKind.openai &&
+          config.useResponseApi == true) {
+        ResponsesMediaInput.validateLatest(
+          config,
+          spec,
+          unicodeSafeMessages,
+          userImagePaths,
+        );
+      }
       final safeMessages = await stripUnsupportedMediaFromMessages(
         spec.supportsImageInput
             ? unicodeSafeMessages
@@ -512,7 +551,7 @@ class ChatApiService {
             : historyContext.run(withImages);
       }
 
-      yield* retryRound(
+      final rounds = retryRound(
         () => inImageContext(
           () => toolCancellation.runStream(
             () => _sendOnce(
@@ -541,22 +580,46 @@ class ChatApiService {
               kind: kind,
               useZhipuLayoutParsing: useZhipuLayoutParsing,
               sessionToken: sessionToken,
-              onRequestDispatched: onRequestDispatched,
+              onRequestDispatched: meter == null
+                  ? onRequestDispatched
+                  : () {
+                      onRequestDispatched?.call();
+                      meter.dispatched();
+                    },
               codexTurnState: codexTurnState,
               retryRound: retryRound,
             ),
           ),
         ),
-      ).handleError((Object error, StackTrace stack) {
-        // Errors forwarded by yield* do not enter the surrounding catch.
-        checkRequestTimeout(sessionToken);
-        Error.throwWithStackTrace(error, stack);
-      });
+      );
+      yield* (meter == null
+              ? rounds
+              : rounds.map((chunk) {
+                  meter.add(chunk);
+                  return chunk;
+                }))
+          .handleError((Object error, StackTrace stack) {
+            streamFailed = true;
+            // Errors forwarded by yield* do not enter the surrounding catch.
+            checkRequestTimeout(sessionToken);
+            Error.throwWithStackTrace(error, stack);
+          });
       checkRequestTimeout(sessionToken);
+      if (!streamFailed) usageStatus = UsageStatus.ok;
     } catch (_) {
+      streamFailed = true;
       checkRequestTimeout(sessionToken);
       rethrow;
     } finally {
+      // A cancelled subscription lands here with neither outcome recorded.
+      meter?.finish(
+        // A deadline cancels the token too, but nobody stopped the request.
+        sessionToken.isCancelled && !isRequestTimeout(sessionToken)
+            ? UsageStatus.cancelled
+            : streamFailed
+            ? UsageStatus.error
+            : usageStatus,
+      );
       timeout?.cancel();
       if (rid.isNotEmpty) {
         final cur = _activeCancelTokens[rid];
@@ -565,6 +628,46 @@ class ChatApiService {
         }
       }
     }
+  }
+
+  static UsageMeter _usageMeter(
+    ProviderConfig config,
+    String modelId,
+    List<Map<String, dynamic>> messages,
+    UsageAttribution? attribution, {
+    required List<Map<String, dynamic>>? tools,
+    required int images,
+  }) {
+    return UsageMeter(
+      attribution: attribution ?? const UsageAttribution(UsagePurpose.other),
+      providerId: config.id,
+      modelId: modelId,
+      price: () => resolveUsagePrice(
+        ModelSpecResolver.instance.spec(config, modelId).pricing,
+        claude: config.kind == ProviderKind.claude,
+        priceRate: config.priceRate,
+        topUpRate: config.topUpRate,
+        topUpCurrency: config.topUpCurrency,
+        currency: UsageRecorder.instance.currency,
+      ),
+      estimateInput: () {
+        var tokens = images * estimateImageTokens(config.kind);
+        if (tools != null) tokens += estimateTokens(jsonEncode(tools));
+        for (final message in messages) {
+          final content = message['content'];
+          if (content is String) {
+            tokens += estimateTokens(content);
+          } else if (content is List) {
+            for (final part in content) {
+              final text = part is Map ? part['text'] : null;
+              if (text is String) tokens += estimateTokens(text);
+            }
+          }
+        }
+        return tokens;
+      },
+      emit: UsageRecorder.instance.record,
+    );
   }
 
   static Future<void> _whenCancelled(CancelToken token) async {
@@ -638,16 +741,7 @@ class ChatApiService {
           onRequestDispatched: onRequestDispatched == null
               ? null
               : (request) {
-                  // Claude can upload code-execution attachments before the
-                  // first Messages request. Only count the model attempt.
-                  final claudeUpload =
-                      kind == ProviderKind.claude &&
-                      request.url.pathSegments.lastOrNull == 'files' &&
-                      request.headers['content-type']?.startsWith(
-                            'multipart/form-data',
-                          ) ==
-                          true;
-                  if (request.method == 'POST' && !claudeUpload) {
+                  if (ModelRequestAttempts.isModelRequest(request)) {
                     onRequestDispatched();
                   }
                 },
@@ -826,6 +920,7 @@ class ChatApiService {
     void Function(RetryPending? pending)? onRetry,
     void Function(Usage update)? onUsage,
     Duration? requestTimeout,
+    UsageAttribution? attribution,
   }) async {
     final handler = StreamChunkHandler(
       onRetry: onRetry == null ? null : (pending) => onRetry(pending),
@@ -853,6 +948,7 @@ class ChatApiService {
       textOnly: textOnly,
       retryOverride: retryOverride,
       requestTimeout: requestTimeout,
+      attribution: attribution,
     )) {
       if (chunk is RetryAttemptStart) {
         onRetry?.call(null);
@@ -870,15 +966,19 @@ class ChatApiService {
     required String modelId,
     required String prompt,
     String? conversationId,
+    String? requestId,
     Map<String, String>? extraHeaders,
     Map<String, dynamic>? extraBody,
     ReasoningRequest reasoning = ReasoningRequest.auto,
     bool skipImageParsing = false,
+    UsageAttribution? attribution,
   }) async {
     final result = await generateMessage(
+      attribution: attribution,
       config: config,
       modelId: modelId,
       conversationId: conversationId,
+      requestId: requestId,
       messages: [
         {'role': 'user', 'content': prompt},
       ],

@@ -1,8 +1,21 @@
+import '../../side_panel/side_panel_test_support.dart';
+import 'package:flutter/services.dart';
+import 'package:Kelivo/core/services/browser/browser_service.dart';
+import 'package:Kelivo/features/side_panel/desktop_side_panel_controller.dart';
+import 'package:Kelivo/features/side_panel/widgets/desktop_side_panel.dart';
+import 'package:Kelivo/core/providers/user_provider.dart';
+import 'package:Kelivo/core/services/subagent/delegation.dart';
+import 'package:Kelivo/core/models/assistant_regex.dart';
+import 'package:Kelivo/features/home/services/tool_approval_service.dart';
+import 'package:Kelivo/features/safe_launch/safe_launch.dart';
+import 'package:Kelivo/features/home/services/context_usage_service.dart';
+import 'package:Kelivo/core/providers/world_book_provider.dart';
 import 'package:Kelivo/features/home/controllers/stream_controller.dart'
     show ReasoningSegmentData;
 import 'package:Kelivo/core/database/app_database.dart';
 import 'package:Kelivo/core/database/compression_repository.dart';
 import 'package:Kelivo/core/database/generation_run.dart';
+import 'package:Kelivo/core/database/message_timeline_index.dart';
 import 'package:Kelivo/shared/widgets/snackbar.dart';
 import 'package:Kelivo/core/models/compression_config.dart';
 import 'package:Kelivo/core/models/instruction_injection.dart';
@@ -25,12 +38,16 @@ import 'package:flutter_test/flutter_test.dart';
 // ignore: depend_on_referenced_packages
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 import 'package:provider/provider.dart';
+import 'package:sqlite3/sqlite3.dart' as sqlite;
 
 import '../../../support/business_test_harness.dart';
 import '../../../support/gated_xfile.dart';
+import '../../../support/native_message_input_harness.dart';
+import 'package:Kelivo/shared/text_input/message_editing_controller.dart';
 import 'package:Kelivo/core/database/chat_database_repository.dart';
 import 'package:Kelivo/core/database/business_preferences.dart';
 import 'package:Kelivo/core/models/chat_input_data.dart';
+import 'package:Kelivo/features/subagent/subagent_detail.dart';
 import 'package:Kelivo/core/models/chat_message.dart';
 import 'package:Kelivo/core/models/composer_draft.dart';
 import 'package:Kelivo/core/models/conversation.dart';
@@ -43,6 +60,7 @@ import 'package:Kelivo/core/providers/instruction_injection_provider.dart';
 import 'package:Kelivo/core/providers/mcp_provider.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
 import 'package:Kelivo/core/services/chat/chat_service.dart';
+import 'package:Kelivo/core/services/storage/attachment_file_lock.dart';
 import 'package:Kelivo/core/services/app_exit_flush.dart';
 import 'package:Kelivo/core/services/api/providers/openai/responses_history.dart';
 import 'package:Kelivo/core/services/api/providers/claude/claude_history.dart';
@@ -50,7 +68,7 @@ import 'package:Kelivo/core/services/api/providers/google_gemini.dart';
 import 'package:Kelivo/core/services/api/stream/stream_chunk_emit.dart';
 import 'package:Kelivo/core/services/mcp/mcp_tool_service.dart';
 import 'package:Kelivo/features/chat/widgets/chat_message_widget.dart'
-    show ToolUIPart;
+    show ChatMessageWidget, ToolUIPart;
 import 'package:Kelivo/features/home/controllers/home_page_controller.dart';
 import 'package:Kelivo/features/home/controllers/chat_actions.dart';
 import 'package:Kelivo/features/home/controllers/scroll_controller.dart';
@@ -58,7 +76,7 @@ import 'package:Kelivo/features/home/services/ask_user_interaction_service.dart'
 import 'package:Kelivo/features/home/services/chat_suggestion_service.dart';
 import 'package:Kelivo/features/home/utils/model_display_helper.dart';
 import 'package:Kelivo/features/home/widgets/chat_input_bar.dart';
-import 'package:Kelivo/features/search/services/global_session_search_service.dart';
+import '../../../support/conversation_search_probe.dart';
 import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:Kelivo/icons/lucide_adapter.dart';
 
@@ -93,6 +111,27 @@ class _GatedChatRepository extends ChatDatabaseRepository {
       throw StateError('asset cleanup unavailable');
     }
     return super.hasDueAssetGc();
+  }
+
+  String? holdConversationReadFor;
+  final conversationRead = Completer<void>();
+  final releaseConversationRead = Completer<void>();
+
+  @override
+  Future<Conversation?> getConversation(
+    String id, {
+    bool includeMessageIds = true,
+  }) async {
+    final snapshot = await super.getConversation(
+      id,
+      includeMessageIds: includeMessageIds,
+    );
+    if (id == holdConversationReadFor) {
+      holdConversationReadFor = null;
+      conversationRead.complete();
+      await releaseConversationRead.future;
+    }
+    return snapshot;
   }
 
   String? holdMessageReadFor;
@@ -208,6 +247,7 @@ class _GatedChatService extends ChatService {
   final terminalCommitted = Completer<GenerationRun>();
   final releaseTerminal = Completer<void>();
   final terminalWrites = <GenerationRunState>[];
+  void Function()? onTerminalWrite;
   bool holdBeforeFailedWrite = false;
   final beforeFailedWrite = Completer<String>();
   bool failContextRead = false;
@@ -296,6 +336,7 @@ class _GatedChatService extends ChatService {
       beforeFailedWrite.complete(generationRunId!);
       await releaseTerminal.future;
     }
+    onTerminalWrite?.call();
     final run = await super.finalizeGenerationRunSilent(
       message: message,
       toolEvents: toolEvents,
@@ -464,11 +505,30 @@ void main() {
   late _GatedChatService service;
   late HttpServer server;
   late SettingsProvider settings;
+  Future<void> setCompressionWindow(int window) async {
+    final provider = settings.currentModelProvider!;
+    final model = settings.currentModelId!;
+    final cfg = settings.getProviderConfig(provider);
+    await settings.setProviderConfig(
+      provider,
+      cfg.copyWith(
+        modelOverrides: {
+          ...cfg.modelOverrides,
+          model: {
+            ...?cfg.modelOverrides[model] as Map?,
+            'contextWindow': window,
+          },
+        },
+      ),
+    );
+  }
+
   late AssistantProvider assistantProvider;
   var streamRequestCount = 0;
   final streamRequests = <Map<String, dynamic>>[];
   Completer<void>? streamHold;
   Completer<void>? suggestionHold;
+  final titlePrompts = <String>[];
   final suggestionRequests = <Map<String, dynamic>>[];
   var suggestionResponse =
       '{"suggestions":["suggestion one","suggestion two"]}';
@@ -550,6 +610,10 @@ void main() {
           m['role'] == 'system' &&
           (m['content'] as String).contains('candidate next messages'),
     );
+    if (body['model'] == 'title-model') {
+      final message = (body['messages'] as List).last;
+      titlePrompts.add(message['content'] as String);
+    }
     final response = suggestionResponse;
     if (isSuggestion) {
       suggestionRequests.add(body);
@@ -586,6 +650,7 @@ void main() {
     streamRequestCount = 0;
     apiOverride = null;
     streamRequests.clear();
+    titlePrompts.clear();
     streamHold = null;
     suggestionHold = null;
     suggestionRequests.clear();
@@ -598,7 +663,6 @@ void main() {
 
   tearDown(() async {
     AppExitFlush.debugReset();
-    PathProviderPlatform.instance = previousPathProvider;
     try {
       await server.close(force: true);
     } catch (_) {}
@@ -608,6 +672,7 @@ void main() {
     try {
       await repository.close().timeout(const Duration(seconds: 10));
     } catch (_) {}
+    PathProviderPlatform.instance = previousPathProvider;
     if (await directory.exists()) await directory.delete(recursive: true);
   });
 
@@ -615,12 +680,17 @@ void main() {
     WidgetTester tester, {
     bool withSuggestions = false,
     bool withComposer = false,
+    bool nativeInput = false,
     List<dynamic>? storedAssistants,
     BusinessPreferences? assistantPreferences,
     bool withInstructionInjections = false,
+    bool withContextUsage = false,
+    ToolApprovalService? approvals,
   }) async {
     HomePageController? controller;
     InstructionInjectionProvider? injections;
+    WorldBookProvider? books;
+    late McpProvider mcp;
     late Zone sendZone;
     final baseUrl = 'http://${server.address.address}:${server.port}/v1';
     // Futures only complete for awaits on the zone that created them, and the
@@ -663,13 +733,21 @@ void main() {
       }
       assistantProvider = AssistantProvider(preferences: assistantPrefs);
       await assistantProvider.loaded;
-      if (withInstructionInjections) {
+      mcp = McpProvider(preferences: createBusinessTestPreferences());
+      addTearDown(mcp.dispose);
+      await mcp.loaded;
+      if (withInstructionInjections || withContextUsage) {
         final provider = InstructionInjectionProvider(
           preferences: assistantPrefs,
         );
         await provider.initialize();
         addTearDown(provider.dispose);
         injections = provider;
+      }
+      if (withContextUsage) {
+        books = WorldBookProvider(preferences: assistantPrefs);
+        await books!.initialize();
+        addTearDown(books!.dispose);
       }
       if (storedAssistants == null && assistantPreferences == null) {
         final assistantId = await assistantProvider.addAssistant(
@@ -681,11 +759,17 @@ void main() {
     await tester.pumpWidget(
       MultiProvider(
         providers: [
+          if (approvals != null)
+            ChangeNotifierProvider<ToolApprovalService>.value(value: approvals),
           ChangeNotifierProvider<AskUserInteractionService>.value(
             value: questions,
           ),
           ChangeNotifierProvider<SettingsProvider>.value(value: settings),
           ChangeNotifierProvider<ChatService>.value(value: service),
+          ChangeNotifierProvider(
+            create: (_) =>
+                UserProvider(preferences: assistantProvider.preferences),
+          ),
           ChangeNotifierProvider<AssistantProvider>.value(
             value: assistantProvider,
           ),
@@ -693,10 +777,20 @@ void main() {
             ChangeNotifierProvider<InstructionInjectionProvider>.value(
               value: injections!,
             ),
-          ChangeNotifierProvider<McpProvider>(
-            create: (_) =>
-                McpProvider(preferences: createBusinessTestPreferences()),
-          ),
+          if (withContextUsage) ...[
+            ChangeNotifierProvider<WorldBookProvider>.value(value: books!),
+            ChangeNotifierProvider(
+              create: (_) => ContextUsageService(
+                chatService: service,
+                settings: settings,
+                assistants: assistantProvider,
+                instructions: injections!,
+                worldBooks: books!,
+                toolChanges: mcp,
+              ),
+            ),
+          ],
+          ChangeNotifierProvider<McpProvider>.value(value: mcp),
           ChangeNotifierProvider<McpToolService>(
             create: (_) => McpToolService(),
           ),
@@ -707,6 +801,7 @@ void main() {
           home: _ControllerHarness(
             onCreated: (value) => controller = value,
             withComposer: withComposer,
+            nativeInput: nativeInput,
             onSend: (input) =>
                 sendZone.run(() => controller!.sendMessage(input)),
           ),
@@ -974,6 +1069,96 @@ void main() {
     },
   );
 
+  test(
+    'refreshing chat settings while an automatic title arrives preserves both',
+    () async {
+      final convo = await service.createConversation(title: 'New Chat');
+      repository.holdConversationReadFor = convo.id;
+      final refresh = service.updateConversationExtras(
+        convo.id,
+        (extras) => {...extras, 'note': 'kept'},
+      );
+      await repository.conversationRead.future;
+      final rename = service.renameConversation(
+        convo.id,
+        'First topic',
+        expectedTitle: 'New Chat',
+      );
+      // Drain already dispatched writes while the old snapshot is held.
+      await Future<void>.delayed(Duration.zero);
+      await repository.database.transaction(() async {});
+      repository.releaseConversationRead.complete();
+      await Future.wait([refresh, rename]);
+      for (final chat in [
+        service.getConversation(convo.id),
+        await repository.getConversation(convo.id),
+      ]) {
+        expect(chat!.title, 'First topic');
+        expect(chat.extras['note'], 'kept');
+      }
+    },
+  );
+
+  for (final mode in ['first message', 'first reply', 'file only']) {
+    testWidgets('automatic chat title timing: $mode', (tester) async {
+      final controller = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        await settings.setTitleModel('SiliconFlow', 'title-model');
+        await settings.setTitlePrompt('{content}');
+        if (mode == 'first reply') await settings.setTitleOnFirstMessage(false);
+        await settings.disableSuggestionGeneration();
+        final convo = await service.createConversation(title: 'New Chat');
+        await controller.chatController.setCurrentConversationAndLoad(convo);
+        final file = File('${directory.path}/notes.txt');
+        await file.writeAsString('Private attachment contents');
+        final input = ChatInputData(
+          text: mode == 'file only' ? '' : 'Discuss the itinerary',
+          documents: [
+            DocumentAttachment(
+              path: file.path,
+              fileName: 'notes.txt',
+              mime: 'text/plain',
+            ),
+          ],
+        );
+        final finishReply = streamHold = Completer<void>();
+        try {
+          expect(
+            await controller.sendMessage(input),
+            ChatInputSubmissionResult.sent,
+          );
+          await waitFor(() => streamRequestCount == 1, 'chat request');
+          if (mode == 'first message') {
+            await waitFor(
+              () => service.getConversation(convo.id)?.title == 'Test title',
+              'early title',
+            );
+            expect(titlePrompts, ['User: Discuss the itinerary']);
+          } else {
+            expect(titlePrompts, isEmpty);
+            expect(service.getConversation(convo.id)?.title, 'New Chat');
+          }
+        } finally {
+          finishReply.complete();
+        }
+        await waitFor(
+          () =>
+              !controller.chatController.isConversationLoading(convo.id) &&
+              service.getConversation(convo.id)?.title == 'Test title',
+          'reply and title',
+        );
+        expect(titlePrompts, [
+          switch (mode) {
+            'first message' => 'User: Discuss the itinerary',
+            'first reply' => 'User: Discuss the itinerary\n\nAssistant: ok',
+            _ => 'Assistant: ok',
+          },
+        ]);
+      });
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets(
     'conversation switch uses a reply that finished after the window read',
     (tester) async {
@@ -1035,6 +1220,181 @@ void main() {
     },
   );
 
+  for (final history in ['indexed', 'restored', 'legacy cutoff']) {
+    testWidgets(
+      'opens $history history while the source terminal write waits for SQLite',
+      (tester) async {
+        final controller = await pumpHarness(tester);
+        await tester.runAsync(() async {
+          await settings.disableTitleGeneration();
+          await settings.disableSuggestionGeneration();
+          final origin = await openConversation(controller);
+          final other = await service.createConversation(
+            title: 'Other',
+            activate: false,
+          );
+          final saved = await service.addMessage(
+            conversationId: other.id,
+            role: 'user',
+            content: 'Saved history',
+          );
+          await service.addMessage(
+            conversationId: other.id,
+            role: 'user',
+            content: 'Other version',
+            groupId: saved.id,
+            version: 1,
+          );
+          await service.setSelectedVersion(other.id, saved.id, 0);
+          if (history == 'legacy cutoff') {
+            await repository.database.customStatement(
+              'UPDATE conversation_rows SET truncate_index=1 WHERE id=?',
+              [other.id],
+            );
+          } else {
+            await service.clearConversationContext(other.id);
+          }
+          await service.close();
+          await service.init();
+          if (history == 'restored') {
+            for (final sql in MessageTimelineIndex.discardStatements) {
+              await repository.database.customStatement(sql);
+            }
+            final page = await repository.timelineReader
+                .loadLinearMessageWindow(
+                  conversationId: other.id,
+                  aroundRevisionId: saved.id,
+                );
+            expect(page.slots.single.revisionId, saved.id);
+            expect(page.slots.single.versionCount, 2);
+          }
+          await controller.chatController.setCurrentConversationAndLoad(origin);
+          final writer = sqlite.sqlite3.open(repository.databaseFile!.path);
+          final terminalStarted = Completer<void>();
+          service.onTerminalWrite = () {
+            writer.execute('BEGIN IMMEDIATE');
+            terminalStarted.complete();
+          };
+          late String boundaryId;
+          try {
+            await controller.sendMessage(const ChatInputData(text: 'Start'));
+            await terminalStarted.future.timeout(const Duration(seconds: 5));
+            await controller
+                .switchConversationAnimated(other.id)
+                .timeout(const Duration(seconds: 3));
+            expect(controller.currentConversation?.id, other.id);
+            expect(controller.messages.single.id, saved.id);
+            expect(controller.messages.single.content, 'Saved history');
+            expect(controller.chatController.versionSelections[saved.id], 0);
+            expect(service.getContextStartIndex(other.id), 1);
+            boundaryId = service.contextOperationsFor(other.id).single.id;
+            if (history == 'legacy cutoff') {
+              expect(
+                writer.select(
+                  'SELECT truncate_index FROM conversation_rows WHERE id=?',
+                  [other.id],
+                ).single['truncate_index'],
+                1,
+              );
+            }
+            expect(controller.loadingConversationIds, contains(origin.id));
+          } finally {
+            service.onTerminalWrite = null;
+            writer.close();
+            await waitFor(
+              () => !controller.loadingConversationIds.contains(origin.id),
+              'background reply',
+            );
+          }
+          expect(
+            (await repository.getMessagesRange(
+              origin.id,
+              start: 0,
+              limit: 2,
+            )).last.content,
+            'ok',
+          );
+          if (history == 'legacy cutoff') {
+            await service.setConversationCompressionMode(
+              other.id,
+              AutoCompressionMode.auto,
+            );
+            await service.renameConversation(other.id, 'Renamed');
+            expect(
+              (await repository.getConversation(other.id))!.truncateIndex,
+              -1,
+            );
+            final persisted = (await repository.readContextOperations(
+              other.id,
+            )).single;
+            expect(persisted.id, boundaryId);
+            expect(persisted.anchorGroupId, saved.id);
+          }
+        });
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.windows),
+    );
+  }
+
+  testWidgets(
+    'completed replies release the composer while asset cleanup waits',
+    (tester) async {
+      final controller = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        await settings.disableTitleGeneration();
+        await settings.disableSuggestionGeneration();
+        final conversation = await openConversation(controller);
+        final reply = streamHold = Completer<void>();
+        await controller.sendMessage(const ChatInputData(text: 'First'));
+        await waitFor(() => streamRequestCount == 1, 'first request');
+        final lease = await AttachmentFileLock.acquire();
+        try {
+          await repository.registerAsset(
+            id: 'expired',
+            contentHash: 'expired',
+            path: '${directory.path}/upload/expired.txt',
+            byteSize: 0,
+          );
+          await repository.scheduleUnreferencedAssetGc(
+            notBefore: DateTime.now(),
+          );
+          expect(await repository.hasDueAssetGc(), isTrue);
+          reply.complete();
+          await waitFor(
+            () => !controller.isCurrentConversationLoading,
+            'completed reply',
+          );
+          expect(controller.messages.last.content, 'ok');
+          expect(controller.messages.last.isStreaming, isFalse);
+          expect(
+            controller.loadingConversationIds,
+            isNot(contains(conversation.id)),
+          );
+          expect(
+            await controller.sendMessage(const ChatInputData(text: 'Next')),
+            ChatInputSubmissionResult.sent,
+          );
+          await waitFor(
+            () =>
+                streamRequestCount == 2 &&
+                !controller.isCurrentConversationLoading,
+            'next reply while attachment maintenance is still waiting',
+          );
+        } finally {
+          if (!reply.isCompleted) reply.complete();
+          lease.release();
+          await waitFor(
+            () => !controller.isCurrentConversationLoading,
+            'reply teardown',
+          );
+        }
+      });
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
   testWidgets('an already prepared switch skips a deleted conversation', (
     tester,
   ) async {
@@ -1065,6 +1425,151 @@ void main() {
     if (exception != null) throw exception;
   });
 
+  testWidgets('revoking profile access stops an in-flight tool follow-up', (
+    tester,
+  ) async {
+    final controller = await pumpHarness(tester);
+    await tester.runAsync(() async {
+      await configureNative(claude: false, stream: false);
+      final assistant = assistantProvider.currentAssistant!.copyWith(
+        enableMemory: true,
+      );
+      await assistantProvider.updateAssistant(assistant);
+      final requests = <Map<String, dynamic>>[];
+      apiOverride = (request, body) async {
+        requests.add(body);
+        await _writeResponses(
+          request,
+          body,
+          requests.length == 1
+              ? [
+                  {
+                    'type': 'function_call',
+                    'call_id': 'waiting',
+                    'name': AskUserToolNames.askUser,
+                    'arguments': jsonEncode({
+                      'questions': [
+                        {'id': 'q', 'question': 'Continue?'},
+                      ],
+                    }),
+                  },
+                ]
+              : [_nativeText('Done')],
+        );
+      };
+      final chat = await openConversation(controller);
+      final sending = controller.sendMessage(ChatInputData(text: 'Ask me'));
+      try {
+        await waitFor(
+          () => questions.pendingRequests.isNotEmpty,
+          'tool question',
+        );
+        expect(
+          jsonEncode(requests.single['tools']),
+          contains('update_user_profile'),
+        );
+        await assistantProvider.updateAssistant(
+          assistant.copyWith(useUserProfile: false),
+        );
+        await sending.timeout(const Duration(seconds: 10));
+        expect(questions.pendingRequests, isEmpty);
+        expect(requests, hasLength(1));
+      } finally {
+        questions.cancelForConversation(chat.id);
+        await ChatActions.cancelActiveGenerationFor(chat.id);
+      }
+    });
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'cancelling during an independent app write preserves its receipt and withdraws the other approval',
+    (tester) async {
+      final approvals = ToolApprovalService();
+      addTearDown(approvals.dispose);
+      final controller = await pumpHarness(tester, approvals: approvals);
+      await tester.runAsync(() async {
+        await configureNative(claude: false, stream: false);
+        await assistantProvider.updateAssistant(
+          assistantProvider.currentAssistant!.copyWith(
+            localToolIds: ['kelivo'],
+          ),
+        );
+        await settings.setProviderConfig(
+          'obsolete',
+          ProviderConfig(
+            id: 'obsolete',
+            name: 'Obsolete',
+            enabled: true,
+            apiKey: '',
+            baseUrl: 'https://example.test',
+          ),
+        );
+        final chat = await openConversation(controller);
+        final stopped = Completer<void>();
+        var stopping = false;
+        bool saved() =>
+            settings.providerConfigs.values.any((c) => c.name == 'Saved');
+        void stopAtWrite() {
+          if (stopping || !approvals.hasPending || !saved()) return;
+          stopping = true;
+          stopped.complete(controller.cancelStreaming());
+        }
+
+        settings.addListener(stopAtWrite);
+        approvals.addListener(stopAtWrite);
+        apiOverride = (request, body) => _writeResponses(request, body, [
+          for (final (id, command) in [
+            ('waiting', 'kelivo provider remove obsolete'),
+            (
+              'saved',
+              'kelivo provider add --name Saved --base-url https://saved.test',
+            ),
+          ])
+            {
+              'type': 'function_call',
+              'call_id': id,
+              'name': 'kelivo',
+              'arguments': jsonEncode({'command': command}),
+            },
+        ]);
+        final sending = controller.sendMessage(
+          ChatInputData(text: 'Change both providers'),
+        );
+        try {
+          await stopped.future.timeout(const Duration(seconds: 10));
+          await sending.timeout(const Duration(seconds: 10));
+          expect(approvals.hasPending, false);
+          expect(settings.providerConfigs.containsKey('obsolete'), true);
+          final reply = (await service.loadMessages(chat.id)).last;
+          await waitFor(
+            () => service
+                .getToolEvents(reply.id)
+                .any((e) => e['metadata']?['appControl']?['undo'] != null),
+            'persisted independent write',
+          );
+          final persisted = await service.chatRepositoryOrNull!.getMessage(
+            reply.id,
+          );
+          final events = persisted!.parts.whereType<ToolCallPart>().map(
+            (p) => jsonDecode(p.payloadJson),
+          );
+          expect(
+            events
+                .where((e) => e['metadata']?['appControl']?['undo'] != null)
+                .single['content'],
+            contains('Saved'),
+          );
+        } finally {
+          settings.removeListener(stopAtWrite);
+          approvals.removeListener(stopAtWrite);
+          await ChatActions.cancelActiveGenerationFor(chat.id);
+          await sending;
+        }
+      });
+      expect(tester.takeException(), isNull);
+    },
+  );
   for (final claude in [false, true]) {
     testWidgets(
       'nonstream cancel during checkpoint never starts the pending tool: claude=$claude',
@@ -2033,6 +2538,152 @@ void main() {
     });
   }
 
+  testWidgets(
+    'safe launch opens a blank persistent chat and preserves the old image and draft',
+    (tester) async {
+      final controller = await pumpHarness(tester, withComposer: true);
+      await tester.runAsync(() async {
+        await settings.setNewChatOnLaunch(false);
+        final originalAssistant = assistantProvider.currentAssistantId;
+        final target = await assistantProvider.addAssistant(
+          name: 'Safe assistant',
+        );
+        await assistantProvider.updateAssistant(
+          assistantProvider
+              .getById(target)!
+              .copyWith(
+                presetMessages: [
+                  PresetMessage(role: 'assistant', content: 'old preset'),
+                ],
+              ),
+        );
+        await assistantProvider.setCurrentAssistant(originalAssistant!);
+        final old = await service.createConversation(
+          title: 'Image history',
+          assistantId: originalAssistant,
+        );
+        final reply = await service.addMessage(
+          conversationId: old.id,
+          role: 'assistant',
+          content: '![image](data:image/png;base64,AAAA)',
+        );
+        final draft = await service.createDraftConversation(
+          assistantId: target,
+          reuseNewEntry: true,
+        );
+        final drafts = service.composerDrafts!;
+        await drafts.load(draft.id, assistantId: target);
+        drafts.setInput(draft.id, const ComposerDraftInput(text: 'unsent'));
+        await drafts.flush();
+
+        await controller.initChat(safeStart: SafeChatStart(target));
+        final fresh = controller.currentConversation!;
+        expect(fresh.id, isNot(anyOf(old.id, draft.id)));
+        expect(fresh.assistantId, target);
+        expect(assistantProvider.currentAssistantId, target);
+        expect(controller.messages, isEmpty);
+        expect(
+          (await repository.getMessagesByIds([reply.id])).single.content,
+          reply.content,
+        );
+        expect(drafts.newEntry(target)!.id, draft.id);
+        expect(
+          await controller.acceptIncomingShareDraft(
+            const ChatInputData(text: 'shared during recovery'),
+            shareIds: ['recovered-share'],
+            destination: fresh,
+          ),
+          isTrue,
+        );
+        expect(controller.currentConversation?.id, fresh.id);
+        expect(controller.messages, isEmpty);
+        expect(
+          (await drafts.load(fresh.id)).active.text,
+          'shared during recovery',
+        );
+        expect(await drafts.hasShareReceipt('recovered-share'), isTrue);
+        expect((await drafts.load(draft.id)).active.text, 'unsent');
+        expect(await repository.getConversation(fresh.id), isNotNull);
+        expect(settings.newChatOnLaunch, isFalse);
+        await controller.startSafeChat(null);
+        expect(controller.currentConversation!.id, isNot(fresh.id));
+        expect(controller.currentConversation!.assistantId, target);
+        expect(controller.messages, isEmpty);
+      });
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'safe launch can start after the previous conversation draft failed to open',
+    (tester) async {
+      final controller = await pumpHarness(tester, withComposer: true);
+      await tester.runAsync(() async {
+        await settings.setNewChatOnLaunch(false);
+        final target = await assistantProvider.addAssistant(
+          name: 'Recovery assistant',
+        );
+        final old = await service.createConversation(title: 'Damaged draft');
+        await repository.database.customStatement(
+          'INSERT INTO extension_entity_rows (kind,id,sort_order,payload,updated_at) VALUES (?,?,0,?,0)',
+          ['composerDraft', old.id, '[]'],
+        );
+        await expectLater(controller.initChat(), throwsA(isA<TypeError>()));
+        controller.setSafeLaunchMenuOpen(true);
+        await controller.startSafeChat(target);
+        expect(controller.currentConversation!.assistantId, target);
+        expect(controller.currentConversation!.id, isNot(old.id));
+        expect(controller.messages, isEmpty);
+        final stored = await repository.database
+            .customSelect(
+              "SELECT payload FROM extension_entity_rows WHERE kind='composerDraft' AND payload='[]'",
+            )
+            .get();
+        expect(stored, hasLength(1));
+        controller.setSafeLaunchMenuOpen(false);
+      });
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  testWidgets(
+    'safe launch supersedes a pending startup history read without waiting or restoring it later',
+    (tester) async {
+      final controller = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        await settings.setNewChatOnLaunch(false);
+        final old = await service.createConversation(title: 'Previous chat');
+        await service.addMessage(
+          conversationId: old.id,
+          role: 'assistant',
+          content: 'old reply',
+        );
+        service.holdTimelineFor = old.id;
+        final initial = controller.initChat();
+        try {
+          await service.timelineRead.future.timeout(const Duration(seconds: 5));
+          controller.setSafeLaunchMenuOpen(true);
+          await controller
+              .startSafeChat(null)
+              .timeout(const Duration(seconds: 5));
+          final fresh = controller.currentConversation!.id;
+          expect(fresh, isNot(old.id));
+          expect(controller.isLoadingWindow, isFalse);
+          controller.setSafeLaunchMenuOpen(false);
+          service.releaseTimeline.complete();
+          await initial;
+          expect(controller.currentConversation!.id, fresh);
+          expect(controller.messages, isEmpty);
+        } finally {
+          if (!service.releaseTimeline.isCompleted) {
+            service.releaseTimeline.complete();
+          }
+        }
+      });
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
   testWidgets('orphaned assistant history still accepts a composer send', (
     tester,
   ) async {
@@ -2079,10 +2730,7 @@ void main() {
         content: 'preserved history',
       );
       expect(
-        await GlobalSessionSearchService.search(
-          chatService: service,
-          query: 'preserved history',
-        ),
+        await probeConversationSearch(service, 'preserved history'),
         hasLength(1),
       );
       await controller.initChat();
@@ -3918,7 +4566,11 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
           await controller.startUserMessageEdit(original);
         });
         await tester.pumpAndSettle();
-        await tester.enterText(find.byType(EditableText), 'submitted edit');
+        const submittedText = 'first line\nsecond line\nsubmitted edit';
+        await tester.enterText(find.byType(EditableText), submittedText);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byTooltip('Expand'));
+        await tester.pumpAndSettle();
         service.versionSaveHold = Completer<void>();
         service.holdAfterVersionSave = afterCommit;
         if (laterInput == 'cleared') {
@@ -3979,7 +4631,7 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
                 .where((m) => m.role == 'user' && m.version == 1)
                 .single
                 .content,
-            'submitted edit',
+            submittedText,
           );
         });
         await tester.pumpAndSettle();
@@ -3989,8 +4641,10 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
         if (laterInput == 'none' || laterInput == 'cleared') {
           expect(controller.isUserMessageEditActive, isFalse);
           expect(state._inputController.text, 'ordinary draft');
+          expect(find.byTooltip('Collapse'), findsNothing);
         } else {
           expect(controller.userMessageEditState?.messageId, original.id);
+          expect(find.byTooltip('Collapse'), findsOneWidget);
           if (laterInput == 'text') {
             expect(state._inputController.text, 'typed after submit');
             expect(draft.edit!.text, 'typed after submit');
@@ -4014,6 +4668,79 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
       },
     );
   }
+
+  testWidgets(
+    'edit completion preserves native input delivered during retirement',
+    (tester) async {
+      final native = NativeMessageInputHarness(tester);
+      addTearDown(native.dispose);
+      final controller = await pumpHarness(
+        tester,
+        withComposer: true,
+        nativeInput: true,
+      );
+      final state = tester.state<_ControllerHarnessState>(
+        find.byType(_ControllerHarness),
+      );
+      final document = state._inputController as MessageEditingController;
+      late Conversation conversation;
+      late ChatMessage original;
+      await tester.runAsync(() async {
+        conversation = await service.createConversation(title: 'Native edit');
+        original = await service.addMessage(
+          conversationId: conversation.id,
+          role: 'user',
+          content: 'long line\n' * 300,
+        );
+        await controller.debugViewModel.switchConversation(conversation.id);
+        await waitFor(
+          () => state._mediaController.draftOwnerId == conversation.id,
+          'composer',
+        );
+        document.text = 'ordinary draft';
+        await controller.startUserMessageEdit(original);
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Expand'));
+      await tester.pumpAndSettle();
+      expect(document.hasNativeInput, isTrue);
+      await document.performCommand('submit');
+      expect(document.text, isEmpty);
+      native.holdDelivery = true;
+      await native.commit('later input');
+      await waitForWidget(
+        tester,
+        () =>
+            service.versionSaveEntered &&
+            !service.composerDrafts!.submitting.contains(conversation.id) &&
+            document.isDraining,
+        'committed edit awaiting native input',
+      );
+      await native.release();
+      await waitForWidget(
+        tester,
+        () => !document.isDraining,
+        'native input drain',
+      );
+      await tester.pumpAndSettle();
+
+      final draft = service.composerDrafts!.peek(conversation.id)!;
+      expect(controller.userMessageEditState?.messageId, original.id);
+      expect(document.text, 'later input');
+      expect(draft.edit?.text, document.text);
+      expect(draft.compose.text, 'ordinary draft');
+      expect(find.byTooltip('Collapse'), findsOneWidget);
+      await waitForWidget(
+        tester,
+        () =>
+            streamRequestCount == 1 &&
+            !controller.chatController.isConversationLoading(conversation.id),
+        'regeneration completion',
+      );
+      await tester.pumpWidget(const SizedBox());
+      await finishWidget(tester, service.composerDrafts!.flush());
+    },
+  );
 
   testWidgets(
     'find reads presented text and reasoning before the streaming checkpoint',
@@ -4801,6 +5528,1319 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
       expect(tester.takeException(), isNull);
     },
   );
+  for (final (background, chooseModels) in [
+    (false, false),
+    (true, false),
+    (false, true),
+    (true, true),
+  ]) {
+    testWidgets(
+      'delegation overlaps isolated children and delivers their reports (background=$background, chooseModels=$chooseModels)',
+      (tester) async {
+        final controller = await pumpHarness(tester);
+        await tester.runAsync(() async {
+          await settings.disableTitleGeneration();
+          await settings.disableSuggestionGeneration();
+          await settings.setCurrentModel('SiliconFlow', 'gpt-4o');
+          // Cover both provider changes and same-provider model changes.
+          final sameProvider = chooseModels && background;
+          if (chooseModels) {
+            final base = settings.getProviderConfig('SiliconFlow');
+            for (final (provider, id) in [
+              ('North', 'writer-a'),
+              ('South', 'writer-b'),
+            ]) {
+              await settings.setProviderConfig(
+                provider,
+                base.copyWith(
+                  id: provider,
+                  name: provider,
+                  apiKey: 'test-key-$provider',
+                  models: [id, provider == 'South' ? 'gpt-4o-mini' : 'gpt-4o'],
+                  modelOverrides: {
+                    id: {
+                      'name': 'Writer',
+                      'abilities': [if (provider == 'South') 'tool'],
+                    },
+                  },
+                ),
+              );
+              await settings.togglePinModel(provider, id);
+            }
+            if (sameProvider) await settings.setCurrentModel('North', 'gpt-4o');
+          }
+          final mainAssistant = assistantProvider.currentAssistant!;
+          final specialist = await assistantProvider.addAssistant(
+            name: 'Reviewer',
+          );
+          await assistantProvider.updateAssistant(
+            assistantProvider
+                .getById(specialist)!
+                .copyWith(
+                  availableAsSubagent: true,
+                  subagentDescription: 'Check estimates',
+                  systemPrompt: 'Independent specialist instructions',
+                  localToolIds: [if (chooseModels) 'calculate'],
+                  customHeaders: const [
+                    {'name': 'X-Api-Key', 'value': 'reviewer-only'},
+                  ],
+                  customBody: [
+                    if (chooseModels) {'key': 'model', 'value': 'other-model'},
+                    {'key': 'reviewer_setting', 'value': 'true'},
+                  ],
+                  streamOutput: false,
+                  chatModelProvider: sameProvider ? 'South' : 'SiliconFlow',
+                  chatModelId: 'gpt-4o-mini',
+                ),
+          );
+          await assistantProvider.updateAssistant(
+            mainAssistant.copyWith(
+              delegateAssistantIds: [specialist],
+              delegationEnabled: true,
+              regexRules: const [
+                AssistantRegex(
+                  id: 'literal',
+                  name: 'Replace ordinary user text',
+                  pattern: '"conclusion":',
+                  replacement: 'changed:',
+                  scopes: [AssistantRegexScope.user],
+                ),
+              ],
+              streamOutput: !background,
+              customHeaders: const [
+                {'name': 'Authorization', 'value': 'Bearer original-only'},
+              ],
+              localToolIds: [
+                AskUserToolNames.askUser,
+                if (chooseModels) 'calculate',
+              ],
+            ),
+          );
+          final root = await openConversation(controller);
+          final observed = <String>[];
+          final started = <String>[];
+          final release = Completer<void>();
+          final firstChild = Completer<void>();
+          final summarizing = Completer<void>();
+          final finishCompression = Completer<void>();
+          final concurrentHistory = <String>[];
+          final reports = <String>[];
+          final advertised = <List<String>>[];
+          final childRequests =
+              <
+                String,
+                ({String? auth, String? key, Object? model, Object? setting})
+              >{};
+          var assigned = false;
+          apiOverride = (request, body) async {
+            final messages = body['messages'] as List;
+            final last = messages.last;
+            final input = last['content'].toString();
+            observed.add('${body['model']}: ${last['role']}: $input');
+            final names = (body['tools'] as List? ?? [])
+                .map((t) => t['function']['name'] as String)
+                .toList();
+            Map<String, dynamic> reply;
+            if (input == 'main private context' && !assigned) {
+              assigned = true;
+              advertised.add(names);
+              final delegate = (body['tools'] as List).singleWhere(
+                (tool) => tool['function']['name'] == 'delegate',
+              );
+              final task =
+                  delegate['function']['parameters']['properties']['tasks']['items'];
+              if (chooseModels) {
+                expect(task['properties']['model']['enum'], [
+                  'Writer (North)',
+                  'Writer (South)',
+                ]);
+              } else {
+                expect(task['properties'], isNot(contains('model')));
+              }
+              reply = {
+                'role': 'assistant',
+                'tool_calls': [
+                  {
+                    'id': 'batch-1',
+                    'type': 'function',
+                    'function': {
+                      'name': 'delegate',
+                      'arguments': jsonEncode({
+                        'background': background,
+                        'tasks': [
+                          for (final id in ['A', 'B'])
+                            {
+                              'agent': id == 'A' ? 'general' : 'Reviewer',
+                              'title': 'Task $id',
+                              if (chooseModels)
+                                'model': id == 'A'
+                                    ? 'Writer (North)'
+                                    : 'Writer (South)',
+                              'prompt': 'brief $id',
+                            },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              };
+            } else if (input.startsWith('brief ')) {
+              childRequests[input] = (
+                auth: request.headers.value('authorization'),
+                key: request.headers.value('x-api-key'),
+                model: body['model'],
+                setting: body['reviewer_setting'],
+              );
+              expect(
+                messages.toString(),
+                isNot(contains('main private context')),
+              );
+              expect(names, isNot(contains('delegate')));
+              expect(names, isNot(contains(AskUserToolNames.askUser)));
+              if (chooseModels) {
+                expect(
+                  names,
+                  input == 'brief B' ? contains('calculate') : isEmpty,
+                );
+              } else {
+                expect(
+                  body['model'],
+                  input == 'brief B' ? 'gpt-4o-mini' : 'gpt-4o',
+                );
+              }
+              if (input == 'brief B') {
+                expect(
+                  messages.toString(),
+                  contains('Independent specialist instructions'),
+                );
+              }
+              started.add(input);
+              await (background && input == 'brief A'
+                  ? firstChild.future
+                  : release.future);
+              reply = {'role': 'assistant', 'content': 'conclusion $input'};
+            } else {
+              expect(body['model'], 'gpt-4o');
+              reports.add(input);
+              if (input == 'another visible turn') {
+                concurrentHistory.add(messages.toString());
+              }
+              reply = {'role': 'assistant', 'content': 'root reply'};
+            }
+            final calls = reply['tool_calls'] as List?;
+            final finish = calls == null ? 'stop' : 'tool_calls';
+            const usage = {
+              'prompt_tokens': 7,
+              'completion_tokens': 3,
+              'total_tokens': 10,
+            };
+            if (body['stream'] == true) {
+              request.response.headers.contentType = ContentType(
+                'text',
+                'event-stream',
+              );
+              void emit(Map<String, dynamic> delta, {String? end}) {
+                request.response.write(
+                  'data: ${jsonEncode({
+                    'choices': [
+                      {'index': 0, 'delta': delta, 'finish_reason': end},
+                    ],
+                    if (end != null) 'usage': usage,
+                  })}\n\n',
+                );
+              }
+
+              if (calls == null) {
+                emit(reply);
+              } else {
+                final call = calls.single as Map;
+                final args = call['function']['arguments'] as String;
+                final split = args.length ~/ 2;
+                emit({
+                  'role': 'assistant',
+                  'tool_calls': [
+                    {
+                      'index': 0,
+                      'type': 'function',
+                      'id': call['id'],
+                      'function': {
+                        'name': 'delegate',
+                        'arguments': args.substring(0, split),
+                      },
+                    },
+                  ],
+                });
+                emit({
+                  'tool_calls': [
+                    {
+                      'index': 0,
+                      'function': {'arguments': args.substring(split)},
+                    },
+                  ],
+                });
+              }
+              emit({}, end: finish);
+              request.response.write('data: [DONE]\n\n');
+            } else {
+              request.response.headers.contentType = ContentType.json;
+              request.response.write(
+                jsonEncode({
+                  'choices': [
+                    {'message': reply, 'finish_reason': finish},
+                  ],
+                  'usage': usage,
+                }),
+              );
+            }
+            await request.response.close();
+          };
+          try {
+            await controller.sendMessage(
+              const ChatInputData(text: 'main private context'),
+            );
+            try {
+              await waitFor(
+                () => started.length == 2,
+                'both child requests before either is released',
+              );
+            } catch (_) {
+              final children = service.subtasksFor(root.id);
+              fail(
+                'Parent advertised $advertised; HTTP requests $observed; children ${children.map((c) => [c.title, c.subagent?['status'], c.subagent?['gist']])}',
+              );
+            }
+            expect(advertised.single, contains('delegate'));
+            expect(service.getAllConversations().map((c) => c.id), [root.id]);
+            if (background) {
+              firstChild.complete();
+              await waitFor(
+                () => service
+                    .subtasksFor(root.id)
+                    .any((c) => c.subagent?['status'] == 'completed'),
+                'one conclusion available while the other child is running',
+              );
+              await waitFor(
+                () => !controller.chatController.isConversationLoading(root.id),
+                'parent idle while children run',
+              );
+              await controller.sendMessage(
+                const ChatInputData(text: 'another visible turn'),
+              );
+              await waitFor(
+                () =>
+                    reports.contains('another visible turn') &&
+                    !controller.chatController.isConversationLoading(root.id),
+                'unblocked parent chat',
+              );
+              await service.contextCompression.start(
+                root.id,
+                CompressionRequest(
+                  options: const CompressContextOptions(
+                    mode: CompressContextLimitMode.unlimited,
+                  ),
+                  model: 'test',
+                  generate: (_, _, _, _) async {
+                    if (!summarizing.isCompleted) summarizing.complete();
+                    await finishCompression.future;
+                    return const TextGenerationResult(
+                      parts: [TextPart('summary')],
+                    );
+                  },
+                  quoteMarker: AppLocalizationsEn().selectionQuoteMarker,
+                ),
+              );
+              await waitFor(
+                () => summarizing.isCompleted,
+                'manual compression started',
+              );
+              release.complete();
+              final batch =
+                  service.subtasksFor(root.id).first.subagent!['batch']
+                      as String;
+              await waitFor(
+                () => controller.debugViewModel.debugChatActions.subagents
+                    .hasPendingReport(root.id, batch),
+                'completed report is held while the parent compresses',
+              );
+              final builder = controller
+                  .debugViewModel
+                  .debugChatActions
+                  .messageGenerationService
+                  .messageBuilderService;
+              final outgoing = builder.buildApiMessages(
+                messages: [
+                  ...await service.loadMessages(root.id),
+                  ChatMessage(
+                    role: 'user',
+                    conversationId: root.id,
+                    content: 'Queued user turn',
+                  ),
+                ],
+                versionSelections: const {},
+                currentConversation: service.getConversation(root.id),
+                includeToolMessages: true,
+              );
+              expect(outgoing.toString(), contains('started'));
+              expect(
+                outgoing.toString(),
+                isNot(contains('conclusion brief B')),
+              );
+              expect(
+                reports.any((text) => text.contains('conclusion brief B')),
+                isFalse,
+              );
+            } else {
+              expect(
+                controller.chatController.isConversationLoading(root.id),
+                isTrue,
+              );
+              expect(reports, isEmpty);
+            }
+          } finally {
+            if (!release.isCompleted) release.complete();
+            finishCompression.complete();
+          }
+          await waitFor(
+            () => reports.any(
+              (text) =>
+                  text.contains('conclusion brief A') &&
+                  text.contains('conclusion brief B'),
+            ),
+            'both conclusions delivered',
+          );
+          await waitFor(
+            () => !controller.chatController.isConversationLoading(root.id),
+            'parent terminal',
+          );
+          final children = service.subtasksFor(root.id);
+          expect(children, hasLength(2));
+          final general = childRequests['brief A']!;
+          final reviewer = childRequests['brief B']!;
+          expect(
+            general.auth,
+            chooseModels && !sameProvider
+                ? 'Bearer test-key-North'
+                : 'Bearer original-only',
+          );
+          expect(
+            reviewer.key,
+            chooseModels && !sameProvider ? null : 'reviewer-only',
+          );
+          expect(reviewer.setting, chooseModels && !sameProvider ? null : true);
+          if (chooseModels) {
+            expect(general.model, 'writer-a');
+            expect(reviewer.model, 'writer-b');
+            expect(reviewer.auth, 'Bearer test-key-South');
+            final report = reports.singleWhere(
+              (r) => r.contains('conclusion brief B'),
+            );
+            expect(report, contains('Writer (North)'));
+            expect(report, contains('Writer (South)'));
+            expect(
+              children.map((c) => c.chatModelProvider),
+              unorderedEquals(['North', 'South']),
+            );
+            for (final child in children) {
+              final saved = await repository.getConversation(child.id);
+              expect(
+                saved?.subagent?['selectedModel'],
+                'Writer (${child.chatModelProvider})',
+              );
+              expect(saved?.chatModelId, child.chatModelId);
+            }
+          }
+          if (background) {
+            final storedReport = (await service.loadMessages(
+              root.id,
+            )).singleWhere((m) => m.subagentReportBatch != null);
+            expect(jsonDecode(storedReport.content), hasLength(2));
+            expect(
+              reports,
+              contains(Delegation.backgroundReportPrompt(storedReport.content)),
+            );
+            expect(
+              concurrentHistory.single,
+              isNot(contains('conclusion brief A')),
+            );
+          }
+          expect(
+            children.map((c) => c.subagent!['status']),
+            everyElement('completed'),
+          );
+          expect(children.map((c) => c.subagent!['tokens']), everyElement(10));
+          expect(controller.chatController.currentConversation!.id, root.id);
+          if (chooseModels) {
+            // A fallback matching the child later must not re-enable the old
+            // provider's credentials. The reverse switch must isolate them too.
+            await settings.setCurrentModel('South', 'writer-b');
+            await assistantProvider.clearModelSelectionsForProvider(
+              'SiliconFlow',
+            );
+            final followUp = sameProvider ? 'brief A' : 'brief B';
+            final child = children.singleWhere(
+              (c) => c.chatModelProvider == (sameProvider ? 'North' : 'South'),
+            );
+            await settings.togglePinModel(
+              child.chatModelProvider!,
+              child.chatModelId!,
+            );
+            final runtime =
+                controller.debugViewModel.debugChatActions.subagents;
+            childRequests.clear();
+            expect(
+              runtime.followUp(child, ChatInputData(text: followUp)),
+              isTrue,
+            );
+            await runtime.job(child.id)!.done.future;
+            final next = childRequests[followUp]!;
+            expect(next.model, child.chatModelId);
+            expect(next.auth, 'Bearer test-key-${child.chatModelProvider}');
+            expect(next.key, isNull);
+            expect(next.setting, isNull);
+          }
+          await service.deleteConversation(root.id);
+          for (final c in children) {
+            expect(await repository.getConversation(c.id), isNull);
+            expect(service.getConversation(c.id), isNull);
+          }
+        });
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'parent subtask preview keeps the completed tool while its next HTTP request is pending',
+    (tester) async {
+      final controller = await pumpHarness(
+        tester,
+        approvals: ToolApprovalService(),
+      );
+      final notificationTargets = <String>{};
+      const channel = MethodChannel('app.mobile_background');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'sync') {
+          for (final task in (call.arguments as Map)['tasks'] as List) {
+            notificationTargets.add(task['conversationId'] as String);
+          }
+        }
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      late ChatMessage origin;
+      late Future<void> done;
+      late Completer<void> release;
+      await tester.runAsync(() async {
+        await settings.disableTitleGeneration();
+        await settings.disableSuggestionGeneration();
+        await settings.setPerChatModelEnabled(false);
+        expect(settings.currentModelId, 'test-model');
+        await settings.setSubagentMaxRequests(4);
+        final assistant = assistantProvider.currentAssistant!.copyWith(
+          delegationEnabled: true,
+          streamOutput: false,
+          localToolIds: ['calculate'],
+        );
+        await assistantProvider.updateAssistant(assistant);
+        final root = await openConversation(controller);
+        origin = await service.addMessage(
+          conversationId: root.id,
+          role: 'assistant',
+          content: 'Delegating',
+        );
+        final afterTool = Completer<void>();
+        release = Completer<void>();
+        var requests = 0;
+        final routes = <String>[];
+        apiOverride = (request, body) async {
+          routes.add(body['model'] as String);
+          final continued = requests++ > 0;
+          if (continued) {
+            afterTool.complete();
+            await release.future;
+          }
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {
+                    'role': 'assistant',
+                    if (continued)
+                      'content': 'The result is three.'
+                    else
+                      'tool_calls': [
+                        {
+                          'id': 'math',
+                          'type': 'function',
+                          'function': {
+                            'name': 'calculate',
+                            'arguments': '{"expression":"1+2"}',
+                          },
+                        },
+                      ],
+                  },
+                  'finish_reason': continued ? 'stop' : 'tool_calls',
+                },
+              ],
+            }),
+          );
+          await request.response.close();
+        };
+        done = controller.debugViewModel.debugChatActions.subagents
+            .delegate(
+              parent: root,
+              message: origin.id,
+              call: 'preview',
+              assistant: assistant,
+              model: (providerKey: 'SiliconFlow', modelId: 'gpt-4o'),
+              arguments: {
+                'tasks': [
+                  {
+                    'agent': 'general',
+                    'title': 'Calculate',
+                    'prompt': 'Add one and two.',
+                  },
+                ],
+              },
+            )
+            .then((_) {});
+        await afterTool.future.timeout(
+          const Duration(seconds: 7),
+          onTimeout: () {
+            final children = service.subtasksFor(root.id);
+            fail(
+              'Requests: $requests, child status: ${children.map((child) => [child.subagent?['status'], child.subagent?['gist']])}',
+            );
+          },
+        );
+        expect(routes, ['gpt-4o', 'gpt-4o']);
+        expect(notificationTargets, {root.id});
+      });
+      final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+      unawaited(
+        navigator.push(
+          MaterialPageRoute<void>(
+            builder: (_) => Scaffold(
+              body: SingleChildScrollView(
+                child: ChatMessageWidget(
+                  message: origin.copyWith(
+                    isStreaming: true,
+                    parts: const [
+                      ToolCallPart(
+                        '{"id":"preview","name":"delegate","arguments":{}}',
+                      ),
+                    ],
+                  ),
+                  showModelIcon: false,
+                  showTokenStats: false,
+                  toolParts: const [
+                    ToolUIPart(
+                      id: 'preview',
+                      toolName: 'delegate',
+                      arguments: {},
+                      loading: true,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      try {
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 350));
+        final l = AppLocalizations.of(
+          tester.element(find.byType(ChatMessageWidget)),
+        )!;
+        final preview = find.text(
+          '${l.subagentGeneral} · ${l.assistantEditLocalToolCalculateTitle}',
+        );
+        expect(preview, findsOneWidget);
+        await tester.pump(const Duration(seconds: 2));
+        expect(preview, findsOneWidget);
+      } finally {
+        await tester.runAsync(() async {
+          release.complete();
+          await done.timeout(const Duration(seconds: 8));
+        });
+        navigator.pop();
+        await tester.pumpAndSettle();
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final temporary in [false, true]) {
+    testWidgets(
+      'regenerating a reply removes only its own subtasks (temporary=$temporary)',
+      (tester) async {
+        final controller = await pumpHarness(tester);
+        await tester.runAsync(() async {
+          await settings.disableTitleGeneration();
+          await settings.disableSuggestionGeneration();
+          final assistant = assistantProvider.currentAssistant!.copyWith(
+            delegationEnabled: true,
+            streamOutput: false,
+          );
+          await assistantProvider.updateAssistant(assistant);
+          final parent = temporary
+              ? await service.createDraftConversation(
+                  temporary: true,
+                  assistantId: assistant.id,
+                )
+              : await openConversation(controller);
+          final actions = controller.debugViewModel.debugChatActions;
+          final release = Completer<void>(), childStarted = Completer<void>();
+          final drop = Completer<void>(), dropStarted = Completer<void>();
+          final reports = <String>[];
+          apiOverride = (request, body) async {
+            final prompt = (body['messages'] as List).last['content']
+                .toString();
+            if (prompt.startsWith('[Kelivo: background')) reports.add(prompt);
+            if (prompt == 'Drop with reply') {
+              dropStarted.complete();
+              await drop.future;
+            }
+            if (prompt == 'Keep this running') {
+              childStarted.complete();
+              await release.future;
+            }
+            request.response.headers.contentType = ContentType.json;
+            request.response.write(
+              jsonEncode({
+                'choices': [
+                  {
+                    'message': {'role': 'assistant', 'content': 'Ready'},
+                    'finish_reason': 'stop',
+                  },
+                ],
+              }),
+            );
+            await request.response.close();
+          };
+          await service.addMessage(
+            conversationId: parent.id,
+            role: 'user',
+            content: 'First',
+          );
+          final first = await service.addMessage(
+            conversationId: parent.id,
+            role: 'assistant',
+            content: 'Delegating',
+          );
+          await service.addMessage(
+            conversationId: parent.id,
+            role: 'user',
+            content: 'Second',
+          );
+          final later = await service.addMessage(
+            conversationId: parent.id,
+            role: 'assistant',
+            content: 'Original reply',
+          );
+          await actions.subagents.delegate(
+            parent: parent,
+            message: first.id,
+            call: 'earlier',
+            assistant: assistant,
+            model: (providerKey: 'SiliconFlow', modelId: 'gpt-4o'),
+            arguments: {
+              'background': true,
+              'tasks': [
+                {
+                  'title': 'Earlier',
+                  'agent': 'general',
+                  'prompt': 'Keep this running',
+                },
+              ],
+            },
+          );
+          try {
+            await childStarted.future.timeout(const Duration(seconds: 5));
+            final kept = service.subtasksFor(parent.id).single;
+            await actions.subagents.delegate(
+              parent: parent,
+              message: later.id,
+              call: 'later',
+              assistant: assistant,
+              model: (providerKey: 'SiliconFlow', modelId: 'gpt-4o'),
+              arguments: {
+                'background': true,
+                'tasks': [
+                  {
+                    'title': 'Obsolete',
+                    'agent': 'general',
+                    'prompt': 'Drop with reply',
+                  },
+                ],
+              },
+            );
+            await dropStarted.future.timeout(const Duration(seconds: 5));
+            final removed = service
+                .subtasksFor(parent.id, messageId: later.id)
+                .single;
+            await controller.chatController.setCurrentConversationAndLoad(
+              parent,
+            );
+            final result = await actions.regenerateAtMessage(
+              message: later,
+              conversation: parent,
+            );
+            expect(result.success, isTrue, reason: result.errorMessage);
+            expect(service.getConversation(removed.id), isNull);
+            expect(actions.subagents.job(kept.id)?.stopped, isFalse);
+            await waitFor(
+              () => !controller.chatController.isConversationLoading(parent.id),
+              'regenerated reply finished',
+            );
+            release.complete();
+            await waitFor(
+              () =>
+                  service.getConversation(kept.id)?.subagent?['status'] ==
+                  'completed',
+              'older child still completes',
+            );
+            await waitFor(
+              () => reports.isNotEmpty,
+              'surviving background report delivered',
+            );
+            expect(reports.join(), isNot(contains('Obsolete')));
+            await waitFor(
+              () => !controller.chatController.isConversationLoading(parent.id),
+              'older report settled',
+            );
+          } finally {
+            if (!release.isCompleted) release.complete();
+            if (!drop.isCompleted) drop.complete();
+          }
+        });
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'unmounting Home with a pending child interrupts and persists it before releasing controllers',
+    (tester) async {
+      final home = await pumpHarness(tester);
+      late Completer<void> release;
+      final vm = home.debugViewModel;
+      final actions = vm.debugChatActions;
+      late String childId;
+      await tester.runAsync(() async {
+        final started = Completer<void>();
+        release = Completer<void>();
+        await settings.disableTitleGeneration();
+        await settings.disableSuggestionGeneration();
+        final parent = await openConversation(home);
+        final origin = await service.addMessage(
+          conversationId: parent.id,
+          role: 'assistant',
+          content: 'Delegating',
+        );
+        final assistant = assistantProvider.currentAssistant!.copyWith(
+          delegationEnabled: true,
+          streamOutput: false,
+        );
+        await assistantProvider.updateAssistant(assistant);
+        apiOverride = (request, body) async {
+          started.complete();
+          await release.future;
+          await request.response.close();
+        };
+        await actions.subagents.delegate(
+          parent: parent,
+          message: origin.id,
+          call: 'unmount',
+          assistant: assistant,
+          model: (providerKey: 'SiliconFlow', modelId: 'gpt-4o'),
+          arguments: {
+            'background': true,
+            'tasks': [
+              {
+                'agent': 'general',
+                'title': 'Pending',
+                'prompt': 'Keep running',
+              },
+            ],
+          },
+        );
+        childId = service.subtasksFor(parent.id).single.id;
+        await started.future.timeout(
+          const Duration(seconds: 5),
+          onTimeout: () => fail(
+            'Child state ${service.getConversation(childId)?.subagent}, messages ${service.getMessages(childId).map((message) => message.content)}',
+          ),
+        );
+      });
+      try {
+        await tester.pumpWidget(const SizedBox.shrink());
+        expect(ChatActions.current, isNot(same(actions)));
+        release.complete();
+        await waitForWidget(
+          tester,
+          () => actions.subagents.job(childId) == null,
+          'interrupted subtask flushed',
+        );
+        await tester.runAsync(() async {
+          await vm.pendingGenerationShutdown?.timeout(
+            const Duration(seconds: 5),
+          );
+          expect(
+            (await repository.getConversation(childId))?.subagent?['status'],
+            'interrupted',
+          );
+        });
+      } finally {
+        if (!release.isCompleted) release.complete();
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a scheduled send cannot recreate an old conversation while restore is waiting on SQLite',
+    (tester) async {
+      final home = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        final parent = await openConversation(home);
+        final locked = Completer<void>(), unlock = Completer<void>();
+        final write = repository.database.transaction(() async {
+          await repository.database.customSelect('SELECT 1').get();
+          locked.complete();
+          await unlock.future;
+        });
+        await locked.future;
+        final restore = service.replaceAllDataFromBackup(
+          conversations: const [],
+          messages: const [],
+          toolEventsByMessageId: const {},
+          geminiSignaturesByMessageId: const {},
+        );
+        try {
+          await Future<void>.delayed(Duration.zero);
+          final actions = home.debugViewModel.debugChatActions;
+          expect(actions.isSendInFlight(parent.id), isTrue);
+          final send = await actions.sendMessage(
+            conversation: parent,
+            input: const ChatInputData(text: 'Old schedule'),
+            scheduled: true,
+          );
+          expect(send.errorMessage, 'in_flight');
+        } finally {
+          unlock.complete();
+          await write;
+          await restore;
+        }
+        expect(service.isReplacingData, isFalse);
+        expect(await repository.getConversation(parent.id), isNull);
+        expect(
+          home.debugViewModel.debugChatActions.isSendInFlight(parent.id),
+          isFalse,
+        );
+      });
+    },
+  );
+
+  testWidgets('delegate obeys the tool choice in the dispatched request', (
+    tester,
+  ) async {
+    final home = await pumpHarness(tester);
+    late Conversation parent;
+    final bodies = <Map<String, dynamic>>[];
+    await tester.runAsync(() async {
+      await settings.disableTitleGeneration();
+      await settings.disableSuggestionGeneration();
+      final assistant = assistantProvider.currentAssistant!.copyWith(
+        delegationEnabled: true,
+        streamOutput: false,
+        customBody: const [
+          {'key': 'tool_choice', 'value': 'none'},
+        ],
+      );
+      await assistantProvider.updateAssistant(assistant);
+      parent = await openConversation(home);
+      apiOverride = (request, body) async {
+        bodies.add(body);
+        final first = bodies.length == 1;
+        final response = first
+            ? {
+                'role': 'assistant',
+                'tool_calls': [
+                  {
+                    'id': 'unavailable',
+                    'type': 'function',
+                    'function': {
+                      'name': 'delegate',
+                      'arguments': jsonEncode({
+                        'tasks': [
+                          {
+                            'agent': 'general',
+                            'title': 'Skip',
+                            'prompt': 'Skip',
+                          },
+                        ],
+                      }),
+                    },
+                  },
+                ],
+              }
+            : {'role': 'assistant', 'content': 'Done'};
+        request.response.headers.contentType = ContentType.json;
+        request.response.write(
+          jsonEncode({
+            'choices': [
+              {
+                'message': response,
+                'finish_reason': first ? 'tool_calls' : 'stop',
+              },
+            ],
+          }),
+        );
+        await request.response.close();
+      };
+      final result = await home.debugViewModel.debugChatActions.sendMessage(
+        input: const ChatInputData(text: 'Hello'),
+        conversation: parent,
+      );
+      expect(result.success, isTrue);
+    });
+    await waitForWidget(
+      tester,
+      () => !home.chatController.isConversationLoading(parent.id),
+      'tool choice turn completed',
+    );
+    expect(bodies.first['tool_choice'], 'none');
+    expect(service.subtasksFor(parent.id), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'subtask request budget returns partial output before another HTTP dispatch',
+    (tester) async {
+      final controller = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        await settings.disableTitleGeneration();
+        await settings.disableSuggestionGeneration();
+        await settings.setCurrentModel('SiliconFlow', 'gpt-4o');
+        await settings.setSubagentMaxRequests(1);
+        final a = assistantProvider.currentAssistant!.copyWith(
+          delegationEnabled: true,
+          streamOutput: false,
+          localToolIds: ['calculate'],
+        );
+        await assistantProvider.updateAssistant(a);
+        final root = await openConversation(controller);
+        final origin = await service.addMessage(
+          conversationId: root.id,
+          role: 'assistant',
+          content: 'Delegating',
+        );
+        var requests = 0;
+        apiOverride = (request, body) async {
+          requests++;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {
+                    'role': 'assistant',
+                    'content': 'partial answer',
+                    'tool_calls': [
+                      {
+                        'id': 'math',
+                        'type': 'function',
+                        'function': {
+                          'name': 'calculate',
+                          'arguments': '{"expression":"1+2"}',
+                        },
+                      },
+                    ],
+                  },
+                  'finish_reason': 'tool_calls',
+                },
+              ],
+            }),
+          );
+          await request.response.close();
+        };
+        final runtime = controller.debugViewModel.debugChatActions.subagents;
+        final result = await runtime
+            .delegate(
+              parent: root,
+              message: origin.id,
+              call: 'c',
+              assistant: a,
+              model: (providerKey: 'SiliconFlow', modelId: 'gpt-4o'),
+              arguments: {
+                'tasks': [
+                  {
+                    'agent': 'general',
+                    'title': 'Budget',
+                    'prompt': 'Calculate',
+                  },
+                ],
+              },
+            )
+            .timeout(const Duration(seconds: 8));
+        final row = (jsonDecode(result.content) as List).single;
+        expect(requests, 1);
+        expect(row['status'], 'limited');
+        expect(row['conclusion'], contains('partial answer'));
+      });
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final desktop in [false, true]) {
+    testWidgets(
+      'a real subtask opens beside the parent editor and survives keyboard changes: desktop=$desktop',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = desktop
+            ? const Size(1180, 780)
+            : const Size(390, 844);
+        addTearDown(tester.view.reset);
+        final home = await pumpHarness(tester, withComposer: true);
+        late Conversation child;
+        await tester.runAsync(() async {
+          final parent = await openConversation(home);
+          final message = await service.addMessage(
+            conversationId: parent.id,
+            role: 'assistant',
+            content: 'Delegating',
+          );
+          child = Conversation(
+            title: 'Audit',
+            chatModelProvider: 'SiliconFlow',
+            chatModelId: 'gpt-4o',
+            assistantId: assistantProvider.currentAssistant!.id,
+            extras: {
+              'subagent': {
+                'agent': 'general',
+                'parent': parent.id,
+                'message': message.id,
+                'status': 'completed',
+                'brief': 'Review the notes.',
+              },
+            },
+          );
+          await service.createSubtasks(parent.id, message.id, [child]);
+        });
+        final navigator = tester.state<NavigatorState>(find.byType(Navigator));
+        final browser = BrowserService(
+          store: SidePanelMemoryStore(),
+          supported: false,
+        );
+        final panel = DesktopSidePanelController(browser: browser);
+        addTearDown(() {
+          panel.dispose();
+          browser.dispose();
+        });
+        var filesTaps = 0;
+        const files = ValueKey('workspace-surface');
+        unawaited(
+          navigator.push(
+            MaterialPageRoute<void>(
+              builder: (_) => Scaffold(
+                body: desktop
+                    ? DesktopSidePanel(
+                        controller: panel,
+                        conversationId: child.subagent!['parent'] as String,
+                        topicsOnRight: false,
+                        topicsBuilder: (_, _) => const SizedBox.shrink(),
+                        filesBuilder: (_) => GestureDetector(
+                          key: files,
+                          behavior: HitTestBehavior.opaque,
+                          onTap: () => filesTaps++,
+                          child: const Center(child: Text('Files surface')),
+                        ),
+                        child: const SizedBox.expand(),
+                      )
+                    : SubagentDetail(childId: child.id),
+              ),
+            ),
+          ),
+        );
+        if (desktop) {
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 400));
+          panel.open(tabId: 'files');
+          await tester.pump();
+          await tester.tap(find.byKey(files));
+          expect(filesTaps, 1);
+          panel.openSubagent(child.id, child.title, temporary: false);
+          await tester.pump();
+          expect(find.byKey(files).hitTestable(), findsNothing);
+        }
+        await waitForWidget(
+          tester,
+          () => find.text('Review the notes.').evaluate().isNotEmpty,
+          'subtask history',
+        );
+        await tester.pump(const Duration(milliseconds: 400));
+        final shared = find.descendant(
+          of: find.byType(SubagentDetail),
+          matching: find.byType(ChatInputBar),
+        );
+        expect(tester.widget<ChatInputBar>(shared).conversationId, child.id);
+        final editor = find.descendant(
+          of: shared,
+          matching: find.byType(EditableText),
+        );
+        await tester.tap(editor);
+        await tester.enterText(editor, 'Follow up');
+        if (!desktop) {
+          tester.view.physicalSize = const Size(844, 390);
+          tester.view.viewInsets = const FakeViewPadding(bottom: 244);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(tester.takeException(), isNull);
+        }
+        expect(
+          tester.widget<EditableText>(editor).controller.text,
+          'Follow up',
+        );
+        if (desktop) {
+          panel.open(tabId: 'files');
+          await tester.pump();
+          expect(find.byType(SubagentDetail), findsNothing);
+          expect(find.byKey(files).hitTestable(), findsOneWidget);
+          panel.openSubagent(child.id, child.title, temporary: false);
+          await tester.pump();
+          expect(find.byKey(files).hitTestable(), findsNothing);
+          expect(find.byType(SubagentDetail), findsOneWidget);
+        }
+        navigator.pop();
+        tester.view.resetViewInsets();
+        await waitForWidget(
+          tester,
+          () => find.byType(SubagentDetail).evaluate().isEmpty,
+          'subtask route dismissal',
+        );
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(
+        desktop ? TargetPlatform.macOS : TargetPlatform.iOS,
+      ),
+    );
+  }
+
+  testWidgets(
+    'steering an active subtask keeps the original parent waiter and isolated transcript',
+    (tester) async {
+      final controller = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        await settings.disableTitleGeneration();
+        await settings.disableSuggestionGeneration();
+        await settings.setCurrentModel('SiliconFlow', 'gpt-4o');
+        final a = assistantProvider.currentAssistant!.copyWith(
+          delegationEnabled: true,
+          streamOutput: false,
+        );
+        await assistantProvider.updateAssistant(a);
+        final parent = await openConversation(controller);
+        final original = await service.addMessage(
+          conversationId: parent.id,
+          role: 'assistant',
+          content: 'Private parent',
+        );
+        final first = Completer<void>(), release = Completer<void>();
+        final prompts = <List<String>>[];
+        apiOverride = (request, body) async {
+          final messages = (body['messages'] as List)
+              .where((m) => m['role'] == 'user')
+              .map((m) => m['content'].toString())
+              .toList();
+          prompts.add(messages);
+          if (messages.length == 1 && messages.first == 'Original brief') {
+            first.complete();
+            await release.future;
+          }
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {
+                    'role': 'assistant',
+                    'content': 'Result for ${messages.last}',
+                  },
+                  'finish_reason': 'stop',
+                },
+              ],
+            }),
+          );
+          await request.response.close();
+        };
+        final runtime = controller.debugViewModel.debugChatActions.subagents;
+        final batch = runtime.delegate(
+          parent: parent,
+          message: original.id,
+          call: 'steer',
+          assistant: a,
+          model: (providerKey: 'SiliconFlow', modelId: 'gpt-4o'),
+          arguments: {
+            'tasks': [
+              {
+                'agent': 'general',
+                'title': 'Steer',
+                'prompt': 'Original brief',
+              },
+            ],
+          },
+        );
+        try {
+          await first.future.timeout(const Duration(seconds: 5));
+          final child = service.subtasksFor(parent.id).single;
+          runtime.followUp(
+            child,
+            const ChatInputData(text: 'Updated requirement'),
+          );
+          final report =
+              jsonDecode(
+                    (await batch.timeout(const Duration(seconds: 7))).content,
+                  )
+                  as List;
+          expect(report.single['status'], 'completed');
+          expect(report.single['conclusion'], 'Result for Updated requirement');
+          expect(prompts.last, ['Original brief', 'Updated requirement']);
+          runtime.followUp(
+            service.getConversation(child.id)!,
+            const ChatInputData(text: 'One more question'),
+          );
+          await waitFor(
+            () => runtime.job(child.id) == null,
+            'follow-up terminal',
+          );
+          expect(prompts.last, [
+            'Original brief',
+            'Updated requirement',
+            'One more question',
+          ]);
+          final renewed = await service.beginRegeneration(
+            conversationId: parent.id,
+            modelId: 'gpt-4o',
+            providerId: 'SiliconFlow',
+            groupId: original.id,
+            version: 1,
+            truncateFuture: false,
+          );
+          expect(renewed.assistantMessage.groupId, original.id);
+          expect(service.subtasksFor(parent.id), isEmpty);
+          expect(await repository.getConversation(child.id), isNull);
+        } finally {
+          release.complete();
+        }
+      });
+      expect(tester.takeException(), isNull);
+    },
+  );
   testWidgets('scheduled send uses its model over the conversation pin', (
     tester,
   ) async {
@@ -5439,167 +7479,217 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
     );
   }
 
+  testWidgets(
+    'inherited server compression preserves native Claude requests below threshold',
+    (tester) async {
+      final controller = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        await configureNative(claude: true, stream: false);
+        await settings.setCompressionDefaults(
+          const CompressionConfig(
+            mode: AutoCompressionMode.auto,
+            nativeEnabled: true,
+          ),
+        );
+        final conversation = await openConversation(controller);
+        final paths = <String>[];
+        apiOverride = (request, body) async {
+          paths.add(request.uri.path);
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(
+            jsonEncode({
+              'id': 'normal',
+              'type': 'message',
+              'role': 'assistant',
+              'model': body['model'],
+              'content': [
+                {'type': 'text', 'text': 'hello back'},
+              ],
+              'stop_reason': 'end_turn',
+              'usage': {'input_tokens': 5, 'output_tokens': 2},
+            }),
+          );
+          await request.response.close();
+        };
+        await controller.sendMessage(ChatInputData(text: 'hello'));
+        await waitFor(
+          () =>
+              paths.isNotEmpty &&
+              !controller.chatController.isConversationLoading(conversation.id),
+          'Claude reply',
+        );
+        expect(paths, hasLength(1));
+        expect(paths.single, endsWith('/messages'));
+        expect(
+          (await service.loadMessages(conversation.id)).last.content,
+          'hello back',
+        );
+      });
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   for (final scenario in ['threshold', 'overflow', 'failure', 'measured']) {
-    testWidgets(
-      'automatic native compression preserves the active turn: $scenario',
-      (tester) async {
-        final controller = await pumpHarness(tester);
-        await tester.runAsync(() async {
-          await settings.disableTitleGeneration();
-          await settings.disableSuggestionGeneration();
-          await assistantProvider.updateAssistant(
-            assistantProvider.currentAssistant!.copyWith(maxTokens: 512),
-          );
-          await settings.setCompressionDefaults(
-            CompressionConfig(
-              mode: AutoCompressionMode.auto,
-              nativeEnabled: true,
-              nativeKeepRecentUserTurns: 1,
-              keepRecentUserTurns: 4,
-              templateId: 'code',
-              summaryTokens: 8192,
-              providerId: 'unavailable-text-provider',
-              modelId: 'text-only-model',
-              planningWindow: scenario == 'overflow' ? 100000 : 4096,
-              includeReference: false,
-            ),
-          );
-          final textSettings = settings.compressionDefaults.toJson();
-          final conversation = await openConversation(controller);
-          await service.addMessage(
-            conversationId: conversation.id,
-            role: 'user',
-            content: 'EARLIER_NATIVE_FACTS ${'history ' * 5000}',
-          );
-          await service.addMessage(
-            conversationId: conversation.id,
-            role: 'assistant',
-            content: 'older answer',
-          );
-          var currentQuestion = 'CURRENT_NATIVE_QUESTION';
-          var compactCalls = 0;
-          var replyCalls = 0;
-          apiOverride = (request, body) async {
-            final serialized = jsonEncode(body);
-            expect(serialized, isNot(contains('Target length:')));
-            if (request.uri.path.endsWith('/responses/compact')) {
-              compactCalls++;
-              expect(
-                serialized,
-                contains(
-                  compactCalls == 1
-                      ? 'EARLIER_NATIVE_FACTS'
-                      : 'native-auto-result-1',
-                ),
-              );
-              expect(serialized, isNot(contains(currentQuestion)));
-              if (scenario == 'failure') {
-                request.response.statusCode = 404;
-                request.response.write('unsupported native compaction');
-              } else {
-                request.response.headers.contentType = ContentType.json;
-                request.response.write(
-                  jsonEncode({
-                    'output': [
-                      {
-                        'type': 'compaction',
-                        'id': 'cmp-auto-$compactCalls',
-                        'encrypted_content': 'native-auto-result-$compactCalls',
-                      },
-                      {
-                        'type': 'future_item',
-                        'extra': {'keep': true},
-                      },
-                    ],
-                  }),
-                );
-              }
+    testWidgets('automatic native compression preserves the active turn: $scenario', (
+      tester,
+    ) async {
+      final controller = await pumpHarness(tester);
+      await tester.runAsync(() async {
+        await settings.disableTitleGeneration();
+        await settings.disableSuggestionGeneration();
+        await assistantProvider.updateAssistant(
+          assistantProvider.currentAssistant!.copyWith(maxTokens: 512),
+        );
+        await setCompressionWindow(scenario == 'overflow' ? 100000 : 4096);
+        await settings.setCompressionDefaults(
+          CompressionConfig(
+            mode: AutoCompressionMode.auto,
+            nativeEnabled: true,
+            keepRecentUserTurns: 1,
+            templateId: 'code',
+
+            providerId: 'unavailable-text-provider',
+            modelId: 'text-only-model',
+
+            includeReference: false,
+          ),
+        );
+        final textSettings = settings.compressionDefaults.toJson();
+        final conversation = await openConversation(controller);
+        // This fixture's chat-completions gateway also explicitly supports /responses.
+        await service.setCompressionOverrides(conversation.id, {
+          'nativeEnabled': true,
+        });
+        await service.addMessage(
+          conversationId: conversation.id,
+          role: 'user',
+          content: 'EARLIER_NATIVE_FACTS ${'history ' * 5000}',
+        );
+        await service.addMessage(
+          conversationId: conversation.id,
+          role: 'assistant',
+          content: 'older answer',
+        );
+        var currentQuestion = 'CURRENT_NATIVE_QUESTION';
+        var compactCalls = 0;
+        var replyCalls = 0;
+        apiOverride = (request, body) async {
+          final serialized = jsonEncode(body);
+          expect(serialized, isNot(contains('Target length:')));
+          if (request.uri.path.endsWith('/responses/compact')) {
+            compactCalls++;
+            expect(
+              serialized,
+              contains(
+                compactCalls == 1
+                    ? 'EARLIER_NATIVE_FACTS'
+                    : 'native-auto-result-1',
+              ),
+            );
+            expect(serialized, isNot(contains(currentQuestion)));
+            if (scenario == 'failure') {
+              request.response.statusCode = 404;
+              request.response.write('unsupported native compaction');
             } else {
-              replyCalls++;
-              expect(request.uri.path, endsWith('/responses'));
-              expect(serialized, contains(currentQuestion));
-              if (scenario == 'overflow' && replyCalls == 1) {
-                request.response.statusCode = 400;
-                request.response.write(
-                  '{"error":{"code":"context_length_exceeded"}}',
-                );
-              } else {
-                expect(
-                  serialized.contains('native-auto-result'),
-                  scenario != 'failure',
-                );
-                expect(
-                  serialized.contains('EARLIER_NATIVE_FACTS'),
-                  scenario == 'failure',
-                );
-                request.response.headers.contentType = ContentType(
-                  'text',
-                  'event-stream',
-                );
-                request.response.write(
-                  'data: ${jsonEncode({'type': 'response.output_text.delta', 'output_index': 0, 'content_index': 0, 'delta': 'continued automatically'})}\n\n',
-                );
-                request.response.write(
-                  'data: ${jsonEncode({
-                    'type': 'response.completed',
-                    'response': {
-                      'status': 'completed',
-                      'output': [],
-                      'usage': {'input_tokens': scenario == 'measured' && replyCalls == 1 ? 3500 : 600, 'output_tokens': 3},
+              request.response.headers.contentType = ContentType.json;
+              request.response.write(
+                jsonEncode({
+                  'output': [
+                    {
+                      'type': 'compaction',
+                      'id': 'cmp-auto-$compactCalls',
+                      'encrypted_content': 'native-auto-result-$compactCalls',
                     },
-                  })}\n\n',
-                );
-              }
+                    {
+                      'type': 'future_item',
+                      'extra': {'keep': true},
+                    },
+                  ],
+                }),
+              );
             }
-            await request.response.close();
-          };
-          await controller.sendMessage(
-            ChatInputData(text: 'CURRENT_NATIVE_QUESTION'),
-          );
+          } else {
+            replyCalls++;
+            expect(request.uri.path, endsWith('/responses'));
+            expect(serialized, contains(currentQuestion));
+            if (scenario == 'overflow' && replyCalls == 1) {
+              request.response.statusCode = 400;
+              request.response.write(
+                '{"error":{"code":"context_length_exceeded"}}',
+              );
+            } else {
+              expect(
+                serialized.contains('native-auto-result'),
+                scenario != 'failure',
+              );
+              expect(
+                serialized.contains('EARLIER_NATIVE_FACTS'),
+                scenario == 'failure',
+              );
+              request.response.headers.contentType = ContentType(
+                'text',
+                'event-stream',
+              );
+              request.response.write(
+                'data: ${jsonEncode({'type': 'response.output_text.delta', 'output_index': 0, 'content_index': 0, 'delta': 'continued automatically'})}\n\n',
+              );
+              request.response.write(
+                'data: ${jsonEncode({
+                  'type': 'response.completed',
+                  'response': {
+                    'status': 'completed',
+                    'output': [],
+                    'usage': {'input_tokens': scenario == 'measured' && replyCalls == 1 ? 3500 : 600, 'output_tokens': 3},
+                  },
+                })}\n\n',
+              );
+            }
+          }
+          await request.response.close();
+        };
+        await controller.sendMessage(
+          ChatInputData(text: 'CURRENT_NATIVE_QUESTION'),
+        );
+        await waitFor(
+          () =>
+              !controller.chatController.isConversationLoading(conversation.id),
+          'native auto reply',
+        );
+        expect(compactCalls, 1);
+        expect(replyCalls, scenario == 'overflow' ? 2 : 1);
+        expect(
+          (await service.loadMessages(conversation.id)).last.content,
+          'continued automatically',
+        );
+        expect(settings.compressionDefaults.toJson(), textSettings);
+        if (scenario == 'measured') {
+          currentQuestion = 'NEXT_NATIVE_QUESTION';
+          await controller.sendMessage(ChatInputData(text: currentQuestion));
           await waitFor(
             () => !controller.chatController.isConversationLoading(
               conversation.id,
             ),
-            'native auto reply',
+            'native measured usage',
           );
-          expect(compactCalls, 1);
-          expect(replyCalls, scenario == 'overflow' ? 2 : 1);
+          expect(compactCalls, 2);
+          expect(replyCalls, 2);
+        }
+        final operations = await service.loadContextOperations(conversation.id);
+        if (scenario == 'failure') {
+          expect(operations, isEmpty);
           expect(
-            (await service.loadMessages(conversation.id)).last.content,
-            'continued automatically',
+            service.contextCompression.taskFor(conversation.id)!.phase,
+            CompressionPhase.failed,
           );
-          expect(settings.compressionDefaults.toJson(), textSettings);
-          if (scenario == 'measured') {
-            currentQuestion = 'NEXT_NATIVE_QUESTION';
-            await controller.sendMessage(ChatInputData(text: currentQuestion));
-            await waitFor(
-              () => !controller.chatController.isConversationLoading(
-                conversation.id,
-              ),
-              'native measured usage',
-            );
-            expect(compactCalls, 2);
-            expect(replyCalls, 2);
-          }
-          final operations = await service.loadContextOperations(
-            conversation.id,
-          );
-          if (scenario == 'failure') {
-            expect(operations, isEmpty);
-            expect(
-              service.contextCompression.taskFor(conversation.id)!.phase,
-              CompressionPhase.failed,
-            );
-          } else {
-            expect(operations.last.isNative, isTrue);
-            expect(operations.last.compressionDetails['automatic'], isTrue);
-          }
-        });
-        AppSnackBarManager().dismissAll();
-        await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
-      },
-    );
+        } else {
+          expect(operations.last.isNative, isTrue);
+          expect(operations.last.compressionDetails['automatic'], isTrue);
+        }
+      });
+      AppSnackBarManager().dismissAll();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    });
   }
 
   testWidgets(
@@ -5615,11 +7705,11 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
             ],
           ),
         );
+        await setCompressionWindow(1000000);
         await settings.setCompressionDefaults(
           const CompressionConfig(
             mode: AutoCompressionMode.auto,
             nativeEnabled: true,
-            planningWindow: 1000000,
           ),
         );
         final conversation = await openConversation(controller);
@@ -5668,12 +7758,12 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
             baseUrl: 'http://${server.address.address}:${server.port}/other',
           ),
         );
+        await setCompressionWindow(1000000);
         await settings.setCompressionDefaults(
           const CompressionConfig(
             mode: AutoCompressionMode.auto,
             nativeEnabled: true,
-            nativeKeepRecentUserTurns: 1,
-            planningWindow: 1000000,
+            keepRecentUserTurns: 1,
           ),
         );
         final conversation = await openConversation(controller);
@@ -5797,12 +7887,13 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
         await assistantProvider.updateAssistant(
           assistantProvider.currentAssistant!.copyWith(maxTokens: 512),
         );
+        await setCompressionWindow(5000);
         await settings.setCompressionDefaults(
           const CompressionConfig(
             mode: AutoCompressionMode.auto,
             keepRecentUserTurns: 1,
-            summaryTokens: 512,
-            planningWindow: 5000,
+            providerId: 'SiliconFlow',
+            modelId: 'summary-model',
             includeReference: false,
           ),
         );
@@ -5917,12 +8008,11 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
           await assistantProvider.updateAssistant(
             assistantProvider.currentAssistant!.copyWith(maxTokens: 512),
           );
+          await setCompressionWindow(5000);
           await settings.setCompressionDefaults(
             CompressionConfig(
               mode: mode,
               keepRecentUserTurns: 1,
-              summaryTokens: 512,
-              planningWindow: 5000,
               includeReference: false,
             ),
           );
@@ -5958,7 +8048,16 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
             'compression send completes',
           );
           expect(sent, hasLength(1));
-          expect(summaryCalls, mode == AutoCompressionMode.auto ? 1 : 0);
+          expect(
+            summaryCalls,
+            mode == AutoCompressionMode.auto ? greaterThan(0) : equals(0),
+          );
+          expect(
+            service.contextCompression.noticeFor(conversation.id)?.kind,
+            mode == AutoCompressionMode.notify
+                ? CompressionNoticeKind.nearLimit
+                : null,
+          );
           expect(jsonEncode(sent.single), contains('CURRENT_QUESTION'));
           if (mode == AutoCompressionMode.auto) {
             expect(jsonEncode(sent.single), contains('COMPACT_HANDOFF'));
@@ -5966,10 +8065,13 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
             final operation = (await service.loadContextOperations(
               conversation.id,
             )).single;
-            expect(operation.compressionDetails['requestAttempts'], 1);
+            expect(
+              operation.compressionDetails['requestAttempts'],
+              summaryCalls,
+            );
             expect(
               operation.compressionDetails['usage'],
-              containsPair('promptTokens', 200),
+              containsPair('promptTokens', 200 * summaryCalls),
             );
           } else {
             expect(jsonEncode(sent.single), contains('OLD_FACTS'));
@@ -5989,6 +8091,66 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
   }
 
   testWidgets(
+    'a send with an unused context reader keeps the provider receipt',
+    (tester) async {
+      final controller = await pumpHarness(tester, withContextUsage: true);
+      final usage = tester
+          .element(find.byType(_ControllerHarness))
+          .read<ContextUsageService>();
+      await tester.runAsync(() async {
+        await settings.disableTitleGeneration();
+        await settings.disableSuggestionGeneration();
+        await settings.setCurrentModel('SiliconFlow', 'gpt-4.1');
+        await assistantProvider.updateAssistant(
+          assistantProvider.currentAssistant!.copyWith(
+            localToolIds: [AskUserToolNames.askUser],
+          ),
+        );
+        await settings.setCompressionDefaults(
+          const CompressionConfig(replaceConsumedTools: true),
+        );
+        final conversation = await openConversation(controller);
+        usage.setActiveConversation(conversation.id);
+        late Map<String, dynamic> sent;
+        apiOverride = (request, body) async {
+          sent = body;
+          request.response.headers.contentType = ContentType(
+            'text',
+            'event-stream',
+            charset: 'utf-8',
+          );
+          request.response.write(
+            'data: ${jsonEncode({
+              'choices': [
+                {
+                  'index': 0,
+                  'delta': {'role': 'assistant', 'content': 'done'},
+                  'finish_reason': 'stop',
+                },
+              ],
+              'usage': {'prompt_tokens': 600, 'completion_tokens': 10},
+            })}\n\ndata: [DONE]\n\n',
+          );
+          await request.response.close();
+        };
+        await controller.sendMessage(ChatInputData(text: 'First question'));
+        await waitFor(
+          () =>
+              !controller.chatController.isConversationLoading(
+                conversation.id,
+              ) &&
+              usage.current?.state == ContextUsageState.exact,
+          'completed receipt',
+        );
+        expect(jsonEncode(sent['tools']), contains(AskUserToolNames.askUser));
+        expect(jsonEncode(sent['tools']), isNot(contains('read_chat_context')));
+        expect(usage.current!.usedTokens, 610);
+      });
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
     'undo skips compression for one turn while consumed tools stay replaceable',
     (tester) async {
       final controller = await pumpHarness(tester);
@@ -6002,12 +8164,11 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
             localToolIds: [AskUserToolNames.askUser],
           ),
         );
+        await setCompressionWindow(5000);
         await settings.setCompressionDefaults(
           const CompressionConfig(
             mode: AutoCompressionMode.auto,
             keepRecentUserTurns: 1,
-            summaryTokens: 512,
-            planningWindow: 5000,
             includeReference: false,
             replaceConsumedTools: true,
           ),
@@ -6068,7 +8229,7 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
               !controller.chatController.isConversationLoading(conversation.id),
           'next turn compresses',
         );
-        expect(summaryCalls, 1);
+        expect(summaryCalls, greaterThan(0));
         expect(jsonEncode(sent.last), contains('COMPACT_HANDOFF'));
         expect(jsonEncode(sent.last), isNot(contains('OLD_FACTS')));
       });
@@ -6136,12 +8297,13 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
         await assistantProvider.updateAssistant(
           assistantProvider.currentAssistant!.copyWith(maxTokens: 512),
         );
+        await setCompressionWindow(5000);
         await settings.setCompressionDefaults(
           const CompressionConfig(
             mode: AutoCompressionMode.auto,
             keepRecentUserTurns: 2,
-            summaryTokens: 512,
-            planningWindow: 5000,
+            providerId: 'SiliconFlow',
+            modelId: 'summary-model',
             includeReference: false,
           ),
         );
@@ -6149,7 +8311,7 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
         await service.addMessage(
           conversationId: conversation.id,
           role: 'user',
-          content: 'OLD_HISTORY ${'history ' * (needsReview ? 300 : 2000)}',
+          content: 'OLD_HISTORY ${'old ' * 4800}',
         );
         await service.addMessage(
           conversationId: conversation.id,
@@ -6159,7 +8321,7 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
         await service.addMessage(
           conversationId: conversation.id,
           role: 'user',
-          content: 'RECENT_TURN ${'keep ' * (needsReview ? 3250 : 2750)}',
+          content: 'RECENT_TURN ${'new ' * 650}',
         );
         await service.addMessage(
           conversationId: conversation.id,
@@ -6176,7 +8338,7 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
               request,
               summary: true,
               summaryText: needsReview && summaries.length == 1
-                  ? 'long ' * 480
+                  ? 'sum ' * 6000
                   : 'COMPACT_HANDOFF',
             );
           } else {
@@ -6246,12 +8408,13 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
               contextMessageSize: 3,
             ),
           );
+          await setCompressionWindow(5000);
           await settings.setCompressionDefaults(
             const CompressionConfig(
               mode: AutoCompressionMode.auto,
               keepRecentUserTurns: 1,
-              summaryTokens: 512,
-              planningWindow: 5000,
+              providerId: 'SiliconFlow',
+              modelId: 'summary-model',
               includeReference: false,
             ),
           );
@@ -6310,7 +8473,7 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
               conversation.id,
             )!;
             expect(recovered.effectiveMessageIds, isNotNull);
-            expect(recovered.phase, CompressionPhase.interrupted);
+            expect(recovered.phase, CompressionPhase.failed);
             failSummary = false;
             expect(
               await controller.compressContext(
@@ -6361,12 +8524,11 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
     await tester.runAsync(() async {
       await settings.disableTitleGeneration();
       await settings.disableSuggestionGeneration();
+      await setCompressionWindow(8000);
       await settings.setCompressionDefaults(
         const CompressionConfig(
           mode: AutoCompressionMode.auto,
           keepRecentUserTurns: 1,
-          summaryTokens: 512,
-          planningWindow: 8000,
           includeReference: false,
         ),
       );
@@ -6438,14 +8600,14 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
                       'http://${server.address.address}:${server.port}/other/v1',
                 ),
           );
+          await setCompressionWindow(32000);
           await settings.setCompressionDefaults(
             CompressionConfig(
               mode: enabled
                   ? AutoCompressionMode.auto
                   : AutoCompressionMode.off,
               keepRecentUserTurns: 1,
-              summaryTokens: 512,
-              planningWindow: 32000,
+              includeReference: true,
               includeInstructionInjections: enabled
                   ? !includeCards
                   : includeCards,
@@ -6461,18 +8623,30 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
           );
           final summaries = <({String path, Map<String, dynamic> body})>[];
           final chats = <String>[];
+          var failFirstRecovery = !enabled;
           apiOverride = (request, body) async {
             final wire = jsonEncode(body);
             if (wire.contains('Target length:')) {
+              if (failFirstRecovery) {
+                failFirstRecovery = false;
+                request.response.statusCode = 400;
+                request.response.write(
+                  'invalid parameter in upstream configuration',
+                );
+                await request.response.close();
+                return;
+              }
               summaries.add((path: request.uri.path, body: body));
               await compressionReply(request, summary: true);
             } else {
               chats.add(wire);
               if (chats.length == 1) {
                 if (enabled) {
-                  await service.setCompressionOverrides(conversation.id, {
-                    'includeInstructionInjections': includeCards,
-                  });
+                  await settings.setCompressionDefaults(
+                    settings.compressionDefaults.withOverrides({
+                      'includeInstructionInjections': includeCards,
+                    }),
+                  );
                   final other = await assistantProvider.addAssistant(
                     name: 'Other',
                   );
@@ -6510,18 +8684,41 @@ WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'terminal write failed'); EN
           expect(summaries, hasLength(enabled ? 1 : 0));
           expect(chats, hasLength(enabled ? 2 : 1));
           if (!enabled) {
-            expect(
-              AppSnackBarManager().activeToasts.map(
-                (toast) => toast.notification.actionLabel,
-              ),
-              contains(AppLocalizationsEn().compressionOverflowAction),
-            );
+            final notice = service.contextCompression.noticeFor(
+              conversation.id,
+            )!;
+            expect(notice.kind, CompressionNoticeKind.overflow);
             final failed = (await service.loadContextSnapshot(
               conversation.id,
             )).messages.last;
-            await controller.debugViewModel.compressAndRetryContext(
-              failed,
-              originalParts: const [],
+            expect(notice.failedMessage!.id, failed.id);
+            expect(
+              await controller.retryCompressionOverflow(
+                failed,
+                notice.originalParts,
+              ),
+              isFalse,
+            );
+            expect(
+              service.contextCompression.noticeFor(conversation.id),
+              same(notice),
+            );
+            expect(
+              (await service.loadContextSnapshot(
+                conversation.id,
+              )).messages.last.parts,
+              failed.parts,
+            );
+            expect(
+              await controller.retryCompressionOverflow(
+                failed,
+                notice.originalParts,
+              ),
+              isTrue,
+            );
+            expect(
+              service.contextCompression.noticeFor(conversation.id),
+              isNull,
             );
             await waitFor(
               () =>
@@ -6626,11 +8823,13 @@ class _ControllerHarness extends StatefulWidget {
   const _ControllerHarness({
     required this.onCreated,
     this.withComposer = false,
+    this.nativeInput = false,
     this.onSend,
   });
 
   final ValueChanged<HomePageController> onCreated;
   final bool withComposer;
+  final bool nativeInput;
   final Future<ChatInputSubmissionResult> Function(ChatInputData)? onSend;
 
   @override
@@ -6642,7 +8841,9 @@ class _ControllerHarnessState extends State<_ControllerHarness>
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _inputBarKey = GlobalKey();
   final _inputFocus = FocusNode();
-  final _inputController = TextEditingController();
+  late final TextEditingController _inputController = widget.nativeInput
+      ? MessageEditingController(nativeInputEnabled: true)
+      : TextEditingController();
   final _mediaController = ChatInputBarController();
   final _scrollController = ChatAutoFollowScrollController();
   late final HomePageController _controller;

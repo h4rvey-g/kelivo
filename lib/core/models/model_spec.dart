@@ -1,13 +1,17 @@
 import 'package:flutter/foundation.dart';
 
+import 'context_price_tier.dart';
+
 enum ModelType {
   chat,
   embedding,
   image,
   video,
-  other;
+  other,
+  decision;
 
   bool get isMedia => this == image || this == video;
+  bool get hasFixedAbilities => this == embedding || this == decision;
 }
 
 enum Modality { text, image, audio, video, pdf }
@@ -85,6 +89,7 @@ List<Modality> _normalizeOutputModalities(
   Iterable<Modality> mods,
   ModelType type,
 ) {
+  if (type == ModelType.decision) return const [];
   if (type == ModelType.embedding) return const [Modality.text];
   if (type == ModelType.image) return const [Modality.image];
   if (type == ModelType.video) return const [Modality.video];
@@ -96,7 +101,7 @@ List<ModelAbility> _normalizeAbilities(
   Iterable<ModelAbility> abilities,
   ModelType type,
 ) {
-  if (type == ModelType.embedding) return const <ModelAbility>[];
+  if (type.hasFixedAbilities) return const <ModelAbility>[];
   return _uniqueSortedByIndex(abilities);
 }
 
@@ -553,6 +558,7 @@ class ModelPricing {
   final double? cacheRead;
   final double? cacheWrite;
   final String currency;
+  final List<ContextPriceTier> tiers;
 
   const ModelPricing({
     this.input,
@@ -560,6 +566,7 @@ class ModelPricing {
     this.cacheRead,
     this.cacheWrite,
     this.currency = 'USD',
+    this.tiers = const [],
   });
 
   ModelPricing copyWith({
@@ -568,6 +575,7 @@ class ModelPricing {
     double? cacheRead,
     double? cacheWrite,
     String? currency,
+    List<ContextPriceTier>? tiers,
   }) {
     return ModelPricing(
       input: input ?? this.input,
@@ -575,6 +583,7 @@ class ModelPricing {
       cacheRead: cacheRead ?? this.cacheRead,
       cacheWrite: cacheWrite ?? this.cacheWrite,
       currency: currency ?? this.currency,
+      tiers: tiers ?? this.tiers,
     );
   }
 
@@ -585,6 +594,7 @@ class ModelPricing {
       if (cacheRead != null) 'cacheRead': cacheRead,
       if (cacheWrite != null) 'cacheWrite': cacheWrite,
       'currency': currency,
+      if (tiers.isNotEmpty) 'tiers': [for (final tier in tiers) tier.toJson()],
     };
   }
 
@@ -595,6 +605,7 @@ class ModelPricing {
       cacheRead: _asDouble(json['cacheRead']),
       cacheWrite: _asDouble(json['cacheWrite']),
       currency: _asNonEmptyString(json['currency']) ?? 'USD',
+      tiers: ContextPriceTier.parseList(json['tiers']),
     );
   }
 
@@ -607,12 +618,19 @@ class ModelPricing {
             output == other.output &&
             cacheRead == other.cacheRead &&
             cacheWrite == other.cacheWrite &&
-            currency == other.currency);
+            currency == other.currency &&
+            listEquals(tiers, other.tiers));
   }
 
   @override
-  int get hashCode =>
-      Object.hash(input, output, cacheRead, cacheWrite, currency);
+  int get hashCode => Object.hash(
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    currency,
+    Object.hashAll(tiers),
+  );
 }
 
 @immutable
@@ -1039,6 +1057,7 @@ class ModelSpecOverride {
     if (s == 'chat') return ModelType.chat;
     if (s == 'image') return ModelType.image;
     if (s == 'video') return ModelType.video;
+    if (s == 'decision' || s == 'decisions') return ModelType.decision;
     return null;
   }
 

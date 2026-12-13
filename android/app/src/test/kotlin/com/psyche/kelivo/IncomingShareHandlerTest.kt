@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
+import android.provider.Settings
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.StandardMethodCodec
@@ -75,6 +76,49 @@ class IncomingShareHandlerTest {
             assertEquals(0, payload.getInt("failedFiles"))
             val file = payload.getJSONArray("files").getJSONObject(0)
             assertEquals("original bytes", File(file.getString("path")).readText())
+        }
+    }
+
+    @Test fun onlyLiveSingleImagesFromTheSelectedKeyboardAreEligible() {
+        val ime = "test.keyboard"
+        Settings.Secure.putString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, "$ime/.Ime")
+        shadowOf(context.packageManager).addOrUpdateProvider(ProviderInfo().apply {
+            authority = "share.test"
+            packageName = ime
+            name = "$ime.Stickers"
+        })
+        val messenger = Messenger()
+        val handler = IncomingShareHandler(context, messenger)
+        fun image() = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, uri("one"))
+        fun eligible(intent: Intent, live: Boolean = true, caller: String? = null): Boolean {
+            messenger.events.clear()
+            assertTrue(handler.receive(intent, liveSend = live, callerPackage = caller))
+            val share = (messenger.call("getPendingShares") as List<*>).single() as Map<*, *>
+            if (share["keyboardImage"] == true) assertEquals("shareStarted", messenger.events.first())
+            if (!live || intent.action != Intent.ACTION_SEND) assertFalse("shareStarted" in messenger.events)
+            messenger.call("acknowledgeShares", listOf(share["id"]))
+            return share["keyboardImage"] == true
+        }
+        try {
+            assertTrue(eligible(image()))
+            assertFalse(eligible(image(), live = false))
+            assertFalse(eligible(image(), caller = "test.gallery"))
+            assertFalse(eligible(image().putExtra(Intent.EXTRA_TEXT, "caption")))
+            assertFalse(eligible(share(uri("one"))))
+            assertFalse(eligible(Intent(Intent.ACTION_VIEW, uri("one"))))
+            assertFalse(eligible(image().apply { clipData = ClipData.newRawUri("other", uri("two")) }))
+            provider.mime = "application/pdf"
+            assertFalse(eligible(image()))
+            provider.mime = "image/gif"
+            provider.onGetType = {
+                Settings.Secure.putString(context.contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD, "other.ime/.Ime")
+            }
+            assertTrue(eligible(image()))
+            provider.onGetType = null
+            assertFalse(eligible(image().putExtra(Intent.EXTRA_REFERRER, Uri.parse("android-app://other.ime"))))
+            assertTrue(eligible(image(), caller = "other.ime"))
+        } finally {
+            handler.dispose()
         }
     }
 
@@ -174,11 +218,12 @@ class IncomingShareHandlerTest {
         val first = IncomingShareHandler(context, firstMessenger)
         assertFalse(first.receive(Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com"))))
         assertTrue(first.receive(Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, "draft")))
-        val pending = firstMessenger.call("getPendingShares") as List<*>
-        assertEquals(1, pending.size)
+        val pendingRead = firstMessenger.request("getPendingShares")
         first.dispose()
         val secondMessenger = Messenger()
         val second = IncomingShareHandler(context, secondMessenger)
+        val pending = firstMessenger.await(pendingRead) as List<*>
+        assertEquals(1, pending.size)
         assertEquals(pending, secondMessenger.call("getPendingShares"))
         val id = (pending.single() as Map<*, *>)["id"] as String
         secondMessenger.call("acknowledgeShares", listOf(id))
@@ -186,12 +231,36 @@ class IncomingShareHandlerTest {
         second.dispose()
     }
 
+    @Test fun recoveryReadsOnlyNewlySharedItemsAndLeavesTheOriginalInboxIntact() {
+        val messenger = Messenger()
+        val shortcut = SafeLaunchShortcut()
+        val handler = IncomingShareHandler(context, messenger, shortcut)
+        fun share(text: String) = Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_TEXT, text)
+        assertTrue(handler.receive(share("older")))
+        shortcut.request()
+        assertTrue(handler.receive(share("fresh")))
+        val pending = messenger.call("getPendingShares") as List<*>
+        val ids = pending.filterIsInstance<Map<*, *>>().filter { it["text"] == "fresh" }.map { it["id"] }
+        val recovered = messenger.call("getPendingShares", ids) as List<*>
+        assertEquals("fresh", (recovered.single() as Map<*, *>)["text"])
+        assertFalse("changed" in messenger.events)
+        messenger.call("acknowledgeShares", ids)
+        val remaining = messenger.call("getPendingShares") as List<*>
+        assertEquals("older", (remaining.single() as Map<*, *>)["text"])
+        handler.dispose()
+    }
+
     private class SourceProvider(private val source: File) : ContentProvider() {
         var name = "photo.png"
+        var mime = "image/png"
+        var onGetType: (() -> Unit)? = null
         var reportedSize: Long? = source.length()
         var openCount = 0
         override fun onCreate() = true
-        override fun getType(uri: Uri) = "image/png"
+        override fun getType(uri: Uri): String {
+            onGetType?.invoke()
+            return mime
+        }
         override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor =
             MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply { addRow(arrayOf(name, reportedSize)) }
         override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
@@ -205,16 +274,24 @@ class IncomingShareHandlerTest {
 
     private class Messenger : BinaryMessenger {
         private var handler: BinaryMessenger.BinaryMessageHandler? = null
-        override fun send(channel: String, message: ByteBuffer?) = Unit
-        override fun send(channel: String, message: ByteBuffer?, callback: BinaryMessenger.BinaryReply?) { callback?.reply(null) }
+        val events = mutableListOf<String>()
+        override fun send(channel: String, message: ByteBuffer?) = send(channel, message, null)
+        override fun send(channel: String, message: ByteBuffer?, callback: BinaryMessenger.BinaryReply?) {
+            if (message != null) events += StandardMethodCodec.INSTANCE.decodeMethodCall(message.apply { flip() }).method
+            callback?.reply(null)
+        }
         override fun setMessageHandler(channel: String, handler: BinaryMessenger.BinaryMessageHandler?) { this.handler = handler }
-        fun call(method: String, arguments: Any? = null): Any? {
+        fun call(method: String, arguments: Any? = null): Any? = await(request(method, arguments))
+        fun request(method: String, arguments: Any? = null): CompletableFuture<Any?> {
             val result = CompletableFuture<Any?>()
             val bytes = StandardMethodCodec.INSTANCE.encodeMethodCall(MethodCall(method, arguments)).apply { flip() }
             handler!!.onMessage(bytes) { reply ->
                 try { result.complete(StandardMethodCodec.INSTANCE.decodeEnvelope(reply!!.apply { flip() })) }
                 catch (error: Exception) { result.completeExceptionally(error) }
             }
+            return result
+        }
+        fun await(result: CompletableFuture<Any?>): Any? {
             val deadline = System.nanoTime() + 5_000_000_000L
             while (!result.isDone && System.nanoTime() < deadline) {
                 shadowOf(Looper.getMainLooper()).idle()

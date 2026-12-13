@@ -656,7 +656,8 @@ class ContextHistory {
           !projection.any((m) => m.id.startsWith('$carriedPrefix${op.id}:'))) {
         continue;
       }
-      for (final original in op.carried?.items ?? <CarriedOriginal>[]) {
+      final carried = op.carried;
+      for (final original in carried?.items ?? <CarriedOriginal>[]) {
         final source = messages[original.sourceMessageId];
         final item = source == null && original.hasAttachments
             ? original.textOnly()
@@ -680,8 +681,18 @@ class ContextHistory {
               parts: [TextPart(item.effectiveText), ...images],
               conversationId:
                   conversationId ?? selected.firstOrNull?.conversationId ?? '',
-              timestamp: op.createdAt,
+              timestamp:
+                  original.resolveTimestamp(source?.timestamp) ??
+                  unknownCarriedTimestamp,
             )..hydrateProviderArtifacts({
+              // Unedited Codex auto-retention replays the exact original
+              // prompt, even if time injection has since been enabled.
+              if (carried?.origin == 'auto' && item.editedText == null)
+                carriedFrozenInputKey: 'true',
+              if ((carried?.origin == 'auto' || item.fromOperationId != null) &&
+                  item.text != source?.content &&
+                  (item.text.contains('<user_profile') || item.truncated))
+                carriedModelInputKey: item.text,
               if (item.imageHandles.isNotEmpty)
                 carriedImageHandlesKey: jsonEncode(item.imageHandles),
               if (item.wire != null)
@@ -692,13 +703,17 @@ class ContextHistory {
         owners[id] = index;
         if (item.reply case final reply?) {
           final rid = '$carriedReplyPrefix${op.id}:${item.sourceMessageId}';
+          final first = reply.messageIds.firstOrNull;
           carriedMessages[rid] = ChatMessage(
             id: rid,
             role: 'assistant',
             content: reply.effectiveText,
             conversationId:
                 conversationId ?? selected.firstOrNull?.conversationId ?? '',
-            timestamp: op.createdAt,
+            timestamp:
+                reply.timestamp ??
+                messages[first]?.timestamp ??
+                unknownCarriedTimestamp,
           );
           carriedMessages[rid]!.hydrateProviderArtifacts({
             carriedTextOnlyArtifactKind: 'true',
@@ -708,6 +723,29 @@ class ContextHistory {
         }
       }
     }
+    Map<String, String>? nativeArtifacts(ContextOperation operation) {
+      final native = operation.nativePayload;
+      if (native == null) return null;
+      final encoded = jsonEncode(native.toJson());
+      return {
+        nativeCompactionArtifactKind: encoded,
+        if (encoded.contains('<user_profile') ||
+            encoded.contains('[…truncated…]'))
+          nativeProfileSourceIdsKey: jsonEncode(
+            operation.compressionDetails['sourceRevisionIds'] ??
+                operation.sourceGroups,
+          ),
+        if (operation.nativeSourceConversationId case final source?)
+          nativeProfileConversationKey: source,
+        if (native.protocol == NativeCompactionProtocol.codex)
+          if (operation.legacyUserSources(selected) case final users
+              when users.isNotEmpty)
+            nativeUserSourcesKey: jsonEncode({
+              for (final u in users.entries) u.key.toString(): u.value,
+            }),
+      };
+    }
+
     final result = <ChatMessage>[
       for (final entry in projection)
         if (summaries[entry.id] case final operation?)
@@ -717,21 +755,7 @@ class ContextHistory {
             content: operation.isNative ? '' : operation.contextText,
             conversationId: conversationId ?? selected.first.conversationId,
             timestamp: operation.createdAt,
-          )..hydrateProviderArtifacts(
-            operation.isNative
-                ? {
-                    nativeCompactionArtifactKind: jsonEncode(
-                      operation.nativePayload!.toJson(),
-                    ),
-                    if (operation.legacyUserSources(selected) case final users
-                        when users.isNotEmpty)
-                      nativeUserSourcesKey: jsonEncode({
-                        for (final u in users.entries)
-                          u.key.toString(): u.value,
-                      }),
-                  }
-                : null,
-          )
+          )..hydrateProviderArtifacts(nativeArtifacts(operation))
         else if (notes[entry.id] case final operation?)
           ChatMessage(
             id: entry.id,

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -7,6 +8,7 @@ import 'package:Kelivo/core/database/business_preferences.dart';
 import 'package:Kelivo/core/database/business_repository.dart';
 import 'package:Kelivo/core/database/chat_database_repository.dart';
 import 'package:Kelivo/core/models/assistant.dart';
+import 'package:Kelivo/core/models/conversation.dart';
 import 'package:Kelivo/core/models/memory_entry.dart';
 import 'package:Kelivo/core/providers/assistant_provider.dart';
 import 'package:Kelivo/core/providers/mcp_provider.dart';
@@ -64,7 +66,10 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     database = AppDatabase(
       NativeDatabase.memory(
-        setup: (raw) => raw.execute('PRAGMA foreign_keys = ON;'),
+        setup: (raw) {
+          raw.execute('PRAGMA foreign_keys = ON;');
+          AppDatabase.installSearchFunctions(raw);
+        },
       ),
     );
     final businessRepository = BusinessRepository(database);
@@ -150,9 +155,7 @@ void main() {
     test('enableMemory registers six tools; chat_search needs past recall', () {
       final withMemory = MemoryTools.buildDefinitions(
         lang: MemoryPromptLang.en,
-        writeScope: MemoryWriteScope.alwaysGlobal,
-        enableMemory: true,
-        allowPastConversationRecall: false,
+        assistant: assistant(),
       );
       expect(withMemory.map(toolName).toList(), [
         'memory_read',
@@ -165,17 +168,16 @@ void main() {
 
       final withRecall = MemoryTools.buildDefinitions(
         lang: MemoryPromptLang.en,
-        writeScope: MemoryWriteScope.alwaysGlobal,
-        enableMemory: false,
-        allowPastConversationRecall: true,
+        assistant: assistant(
+          enableMemory: false,
+          allowPastConversationRecall: true,
+        ),
       );
       expect(withRecall.map(toolName).toList(), ['chat_search']);
 
       final none = MemoryTools.buildDefinitions(
         lang: MemoryPromptLang.en,
-        writeScope: MemoryWriteScope.alwaysGlobal,
-        enableMemory: false,
-        allowPastConversationRecall: false,
+        assistant: assistant(enableMemory: false),
       );
       expect(none, isEmpty);
     });
@@ -183,9 +185,7 @@ void main() {
     test('write tools are withheld when writes are not allowed', () {
       final readOnly = MemoryTools.buildDefinitions(
         lang: MemoryPromptLang.en,
-        writeScope: MemoryWriteScope.alwaysGlobal,
-        enableMemory: true,
-        allowPastConversationRecall: true,
+        assistant: assistant(allowPastConversationRecall: true),
         allowMemoryWrites: false,
       );
       expect(readOnly.map(toolName).toList(), [
@@ -198,9 +198,7 @@ void main() {
     test('legacy create/edit/delete_memory are gone', () {
       final defs = MemoryTools.buildDefinitions(
         lang: MemoryPromptLang.zh,
-        writeScope: MemoryWriteScope.alwaysGlobal,
-        enableMemory: true,
-        allowPastConversationRecall: true,
+        assistant: assistant(allowPastConversationRecall: true),
       );
       final names = defs.map(toolName).toSet();
       for (final legacy in MemoryTools.legacyToolNames) {
@@ -211,14 +209,22 @@ void main() {
     testWidgets('ToolHandlerService mirrors registration gates', (
       tester,
     ) async {
+      late SettingsProvider settings;
+      late AssistantProvider assistants;
+      late Assistant enabled;
+      await tester.runAsync(() async {
+        settings = SettingsProvider(preferences);
+        assistants = AssistantProvider(preferences: preferences);
+        await Future.wait([settings.loaded, assistants.loaded]);
+        final id = await assistants.addAssistant(name: 'Profile access');
+        enabled = assistants.getById(id)!.copyWith(enableMemory: true);
+        await assistants.updateAssistant(enabled);
+      });
       await tester.pumpWidget(
         MultiProvider(
           providers: [
-            ChangeNotifierProvider(
-              create: (_) => AssistantProvider(
-                preferences: createBusinessTestPreferences(),
-              ),
-            ),
+            ChangeNotifierProvider.value(value: assistants),
+            ChangeNotifierProvider.value(value: settings),
             ChangeNotifierProvider(
               create: (_) =>
                   McpProvider(preferences: createBusinessTestPreferences()),
@@ -236,7 +242,6 @@ void main() {
       );
       final context = tester.element(find.byType(SizedBox));
       final service = ToolHandlerService(contextProvider: context);
-      final settings = SettingsProvider(createBusinessTestPreferences());
 
       final off = service.buildToolDefinitions(
         settings,
@@ -264,6 +269,37 @@ void main() {
       for (final legacy in MemoryTools.legacyToolNames) {
         expect(names.contains(legacy), isFalse);
       }
+
+      final handler = service.buildToolCallHandler(settings, enabled)!;
+      final optOut = enabled.copyWith(useUserProfile: false);
+      await tester.runAsync(() => assistants.updateAssistant(optOut));
+      final withoutProfile = service.buildToolDefinitions(
+        settings,
+        optOut,
+        'openai',
+        'gpt',
+        false,
+        isToolModel: (_, __) => true,
+      );
+      expect(
+        withoutProfile.map(toolName).toSet(),
+        names.difference({MemoryTools.updateUserProfile}),
+      );
+      final args = {
+        'fields': [
+          {'key': 'preferred_name', 'value': 'Unexpected'},
+        ],
+      };
+      expect(
+        decode(
+          (await call(MemoryTools.updateUserProfile, args, a: optOut))!,
+        )['error'],
+        'tool_disabled',
+      );
+      // A tool loop started before the change must also honor the opt-out.
+      final response = await handler(MemoryTools.updateUserProfile, args);
+      expect(decode(response as String)['error'], 'tool_disabled');
+      expect(await tester.runAsync(chatRepository.readProfileFields), isEmpty);
     });
 
     test(
@@ -483,9 +519,7 @@ void main() {
           await seedAssistant('assistant-a');
           final defs = MemoryTools.buildDefinitions(
             lang: MemoryPromptLang.en,
-            writeScope: policy,
-            enableMemory: true,
-            allowPastConversationRecall: false,
+            assistant: assistant(memoryWriteScope: policy),
           );
           final update = defs.firstWhere(
             (d) => toolName(d) == MemoryTools.memoryUpdate,
@@ -928,6 +962,37 @@ void main() {
   });
 
   group('update_user_profile', () {
+    test(
+      'revocation while a profile write is queued prevents the write',
+      () async {
+        final locked = Completer<void>();
+        final release = Completer<void>();
+        final guard = memoryRepository.runExclusive(() async {
+          locked.complete();
+          await release.future;
+        });
+        await locked.future;
+        var allowed = true;
+        final writing = MemoryTools.handle(
+          name: MemoryTools.updateUserProfile,
+          args: {
+            'fields': [
+              {'key': 'preferred_name', 'value': 'Blocked'},
+            ],
+          },
+          assistant: assistant(),
+          repository: memoryRepository,
+          chatRepository: chatRepository,
+          canUseUserProfile: () => allowed,
+        );
+        allowed = false;
+        release.complete();
+        await guard;
+        expect(decode((await writing)!)['error'], 'tool_disabled');
+        expect(await chatRepository.readProfileFields(), isEmpty);
+      },
+    );
+
     test('happy path updates/clears/rejects', () async {
       final raw = await call(MemoryTools.updateUserProfile, {
         'fields': [
@@ -967,6 +1032,59 @@ void main() {
   });
 
   group('chat_search', () {
+    test(
+      'a delegated search excludes its parent, including searches naming that chat',
+      () async {
+        final chat = ChatService(existingRepository: chatRepository);
+        addTearDown(chat.close);
+        await chat.init();
+        final a = assistant(allowPastConversationRecall: true);
+        final other = await chat.createConversation(
+          title: 'Other',
+          assistantId: a.id,
+        );
+        await chat.addMessage(
+          conversationId: other.id,
+          role: 'user',
+          content: 'migration elsewhere',
+        );
+        final root = await chat.createConversation(
+          title: 'Parent',
+          assistantId: a.id,
+        );
+        final origin = await chat.addMessage(
+          conversationId: root.id,
+          role: 'assistant',
+          content: 'migration private',
+        );
+        final child = Conversation(
+          title: 'child',
+          assistantId: a.id,
+          extras: {
+            'subagent': {'parent': root.id, 'message': origin.id},
+          },
+        );
+        await chat.createSubtasks(root.id, origin.id, [child]);
+        Future<List<dynamic>> search([String? scope]) async =>
+            decode(
+                  (await call(
+                    MemoryTools.chatSearch,
+                    {
+                      'query': 'migration',
+                      if (scope != null) 'conversation_id': scope,
+                    },
+                    a: a,
+                    chatService: chat,
+                    conversationId: child.id,
+                  ))!,
+                )['results']
+                as List;
+        expect((await search()).toString(), contains(other.id));
+        expect((await search()).toString(), isNot(contains(root.id)));
+        expect(await search(root.id), isEmpty);
+        expect(await search(other.id), isNotEmpty);
+      },
+    );
     test(
       'happy path searches past conversations and excludes current',
       () async {
@@ -1157,15 +1275,11 @@ void main() {
     test('zh and en descriptions differ for memory_read', () {
       final zh = MemoryTools.buildDefinitions(
         lang: MemoryPromptLang.zh,
-        writeScope: MemoryWriteScope.alwaysGlobal,
-        enableMemory: true,
-        allowPastConversationRecall: false,
+        assistant: assistant(),
       ).first;
       final en = MemoryTools.buildDefinitions(
         lang: MemoryPromptLang.en,
-        writeScope: MemoryWriteScope.alwaysGlobal,
-        enableMemory: true,
-        allowPastConversationRecall: false,
+        assistant: assistant(),
       ).first;
       final zhDesc = (zh['function'] as Map)['description'] as String;
       final enDesc = (en['function'] as Map)['description'] as String;

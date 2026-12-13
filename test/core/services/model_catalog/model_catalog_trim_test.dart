@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:Kelivo/core/services/model_catalog/catalog_entry.dart';
 import 'package:Kelivo/core/services/model_catalog/model_catalog_trim.dart';
 
 void main() {
@@ -23,7 +24,7 @@ void main() {
     final trimmed = trimmedFixture();
     final providers = trimmed['providers'] as Map<String, dynamic>;
 
-    expect(trimmed['schemaVersion'], 1);
+    expect(trimmed['schemaVersion'], kModelCatalogSchemaVersion);
     expect(trimmed['generatedAt'], '2026-09-15T12:00:00.000Z');
     expect(providers.keys, ['openai', 'deepseek', 'acme']);
     expect(providers.containsKey('broken'), isFalse);
@@ -83,6 +84,62 @@ void main() {
     ]);
   });
 
+  test('keeps only valid context tiers and their explicit thresholds', () {
+    final raw = rawFixture();
+    final cost = raw['openai']['models']['gpt-old']['cost'];
+    cost['context_over_200k'] = {'input': 20, 'output': 70};
+    cost['tiers'] = [
+      {
+        'tier': {'type': 'context', 'size': 272000},
+        'input': 2,
+        'output': 7,
+        'cache_read': 0.2,
+        'cache_write': 2.5,
+      },
+      {
+        'tier': {'type': 'context', 'size': 32000},
+        'input': 1.5,
+        'output': 3,
+      },
+      {
+        'tier': {'type': 'context', 'size': 10000},
+        'input': -1,
+        'output': 3,
+      },
+      {
+        'tier': {'type': 'context', 'size': 20000},
+        'input': 1,
+      },
+      {
+        'tier': {'type': 'speed', 'size': 1},
+        'input': 9,
+        'output': 20,
+      },
+      null,
+      'bad',
+    ];
+    final trimmed = parseModelsDevCatalog(raw).toJson();
+    final parsed = parseTrimmedCatalog(trimmed);
+    final tiers = parsed.providers['openai']!.models['gpt-old']!.costTiers;
+    expect(tiers.map((t) => t.threshold), [32000, 272000]);
+    expect(tiers.last.cacheRead, .2);
+    expect(tiers.last.cacheWrite, 2.5);
+    expect(parsed.toJson(), trimmed);
+  });
+
+  test('keeps canonical ids only where a provider sells its own models', () {
+    final providers = trimmedFixture()['providers'] as Map<String, dynamic>;
+    Map model(String provider, String id) =>
+        ((providers[provider] as Map)['models'] as Map)[id] as Map;
+
+    expect(model('deepseek', 'deepseek-chat')['canon'], 'deepseek/deepseek-v3');
+    expect(model('acme', 'acme-1').containsKey('canon'), isFalse);
+    expect(sellsOwnModel('alibaba-cn', 'alibaba/qwen-plus'), isTrue);
+    expect(sellsOwnModel('alibaba', 'deepseek/deepseek-v3'), isFalse);
+    expect(sellsOwnModel('alibaba-coding-plan', 'alibaba/qwen-plus'), isFalse);
+    expect(sellsOwnModel('alibaba', 'qwen-plus'), isFalse);
+  });
+
   test('parseTrimmedCatalog round-trips trim output', () {
     final trimmed = trimmedFixture();
     final parsed = parseTrimmedCatalog(trimmed);
@@ -131,13 +188,15 @@ void main() {
     );
     expect(
       () => parseTrimmedCatalog(<String, dynamic>{
-        'schemaVersion': 2,
+        'schemaVersion': 1,
         'providers': <String, dynamic>{},
       }),
       throwsA(isA<FormatException>()),
     );
     expect(
-      () => parseTrimmedCatalog(<String, dynamic>{'schemaVersion': 1}),
+      () => parseTrimmedCatalog(<String, dynamic>{
+        'schemaVersion': kModelCatalogSchemaVersion,
+      }),
       throwsA(isA<FormatException>()),
     );
   });
@@ -152,7 +211,7 @@ void main() {
     for (final provider in catalog.providers.values) {
       models += provider.models.length;
     }
-    expect(catalog.schemaVersion, 1);
+    expect(catalog.schemaVersion, kModelCatalogSchemaVersion);
     expect(catalog.providers.length, greaterThan(100));
     expect(models, greaterThan(5000));
     expect(
@@ -232,6 +291,7 @@ const String _rawFixtureJson = r'''
       "deepseek-chat": {
         "id": "deepseek-chat",
         "name": "DeepSeek Chat",
+        "canonical_model_id": "deepseek/deepseek-v3",
         "reasoning": false,
         "tool_call": true,
         "temperature": false,
@@ -249,6 +309,7 @@ const String _rawFixtureJson = r'''
       "acme-1": {
         "id": "acme-1",
         "name": "Acme One",
+        "canonical_model_id": "deepseek/deepseek-v3",
         "reasoning": false,
         "tool_call": true,
         "structured_output": false,

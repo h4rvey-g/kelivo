@@ -1,17 +1,21 @@
+import '../../models/context_price_tier.dart';
 import 'catalog_entry.dart';
+import 'media_price_catalog.dart';
 
 /// Reads the supported fields of a raw models.dev payload.
 ///
-/// [ModelCatalogData.schemaVersion] is always `1`. A single malformed provider or model is
+/// [ModelCatalogData.schemaVersion] is always [kModelCatalogSchemaVersion]. A single malformed provider or model is
 /// skipped; this function does not throw for bad entries.
 ModelCatalogData parseModelsDevCatalog(
   Map<String, dynamic> raw, {
   DateTime? generatedAt,
+  MediaPriceCatalog mediaPrices = MediaPriceCatalog.empty,
 }) {
   return ModelCatalogData(
-    schemaVersion: 1,
+    schemaVersion: kModelCatalogSchemaVersion,
     generatedAt: generatedAt ?? DateTime.now().toUtc(),
     providers: _providersFromRaw(raw),
+    mediaPrices: mediaPrices,
   );
 }
 
@@ -43,16 +47,27 @@ Map<String, CatalogProvider> _providersFromRaw(Map<String, dynamic> raw) {
       id: id,
       name: _readNonEmptyString(providerJson['name']) ?? id,
       api: _readNonEmptyString(providerJson['api']),
-      models: _modelsFromRaw(providerJson['models']),
+      models: _modelsFromRaw(providerJson['models'], providerId: id),
     );
   }
   return providers;
 }
 
-Map<String, CatalogModel> _modelsFromRaw(Object? raw) {
+Map<String, CatalogModel> _modelsFromRaw(
+  Object? raw, {
+  required String providerId,
+}) {
   if (raw is! Map) {
     return const <String, CatalogModel>{};
   }
+  final keepCanonical = raw.values.any(
+    (model) =>
+        model is Map &&
+        sellsOwnModel(
+          providerId,
+          _readNonEmptyString(model['canonical_model_id']),
+        ),
+  );
   final models = <String, CatalogModel>{};
   for (final entry in raw.entries) {
     final value = entry.value;
@@ -64,12 +79,16 @@ Map<String, CatalogModel> _modelsFromRaw(Object? raw) {
     if (id == null) {
       continue;
     }
-    models[id] = _modelFromRaw(modelJson, id: id);
+    models[id] = _modelFromRaw(modelJson, id: id, keepCanonical: keepCanonical);
   }
   return models;
 }
 
-CatalogModel _modelFromRaw(Map<String, dynamic> json, {required String id}) {
+CatalogModel _modelFromRaw(
+  Map<String, dynamic> json, {
+  required String id,
+  required bool keepCanonical,
+}) {
   final interleaved = _readInterleaved(json['interleaved']);
   final modalities = json['modalities'] is Map
       ? Map<String, dynamic>.from(json['modalities'] as Map)
@@ -85,6 +104,9 @@ CatalogModel _modelFromRaw(Map<String, dynamic> json, {required String id}) {
     name: _readNonEmptyString(json['name']) ?? id,
     family: _readNonEmptyString(json['family']),
     status: _readNonEmptyString(json['status']),
+    canonical: keepCanonical
+        ? _readNonEmptyString(json['canonical_model_id'])
+        : null,
     toolCall: _readBool(json['tool_call'], fallback: false),
     reasoning: _readBool(json['reasoning'], fallback: false),
     structuredOutput: _readBool(json['structured_output'], fallback: false),
@@ -102,7 +124,24 @@ CatalogModel _modelFromRaw(Map<String, dynamic> json, {required String id}) {
     costOutput: _readDouble(cost['output']),
     costCacheRead: _readDouble(cost['cache_read']),
     costCacheWrite: _readDouble(cost['cache_write']),
+    costTiers: _contextTiers(cost['tiers']),
   );
+}
+
+// Use the explicit size. Even a 272K tier can have a context_over_200k alias.
+List<ContextPriceTier> _contextTiers(Object? raw) {
+  if (raw is! List) return const [];
+  return ContextPriceTier.parseList([
+    for (final entry in raw)
+      if (entry case {'tier': {'type': 'context', 'size': final size}})
+        {
+          'threshold': size,
+          'input': entry['input'],
+          'output': entry['output'],
+          'cacheRead': entry['cache_read'],
+          'cacheWrite': entry['cache_write'],
+        },
+  ]);
 }
 
 String? _readNonEmptyString(Object? value) {

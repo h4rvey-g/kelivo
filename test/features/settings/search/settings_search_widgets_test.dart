@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:ui' show SemanticsAction;
 import 'package:Kelivo/core/providers/settings_provider.dart';
+import 'package:Kelivo/core/providers/update_provider.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:Kelivo/desktop/desktop_settings_page.dart';
 import 'package:Kelivo/features/settings/pages/settings_search_page.dart';
 import 'package:Kelivo/features/settings/pages/settings_page.dart';
@@ -9,6 +11,7 @@ import 'package:Kelivo/features/settings/search/settings_search_navigation.dart'
 import 'package:Kelivo/features/settings/widgets/settings_search_entry.dart';
 import 'package:Kelivo/features/settings/widgets/settings_search_field.dart';
 import 'package:Kelivo/features/settings/widgets/settings_search_view.dart';
+import 'package:Kelivo/icons/lucide_adapter.dart';
 import 'package:Kelivo/l10n/app_language.dart';
 import 'package:Kelivo/l10n/app_localizations.dart';
 import 'package:Kelivo/l10n/app_localizations_en.dart';
@@ -36,12 +39,22 @@ void main() {
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+    PackageInfo.setMockInitialValues(
+      appName: "Kelivo",
+      packageName: "kelivo",
+      version: "1.0.0",
+      buildNumber: "1",
+      buildSignature: "",
+    );
     final settings = SettingsProvider(createBusinessTestPreferences());
     await settings.loaded;
     addTearDown(settings.dispose);
     await tester.pumpWidget(
-      ChangeNotifierProvider.value(
-        value: settings,
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider.value(value: settings),
+          ChangeNotifierProvider(create: (_) => UpdateProvider()),
+        ],
         child: Consumer<SettingsProvider>(
           builder: (context, settings, _) => MaterialApp(
             locale: settings.appLocaleForMaterialApp,
@@ -308,6 +321,117 @@ void main() {
     }
     debugDefaultTargetPlatformOverride = null;
   });
+
+  testWidgets(
+    'delegate search reveals its row on a short screen with large text',
+    (tester) async {
+      await pump(
+        tester,
+        const Scaffold(body: SizedBox()),
+        size: const Size(667, 320),
+        textScale: 2,
+      );
+      final item = SettingsSearchIndex(
+        AppLocalizationsEn(),
+        platform: TargetPlatform.iOS,
+      ).search('subagent').first;
+      openMobileSettingsSearchResult(
+        tester.element(find.byType(Scaffold)),
+        item,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('delegate').hitTestable(), findsOneWidget);
+      final position = Scrollable.of(
+        tester.element(find.text('delegate')),
+      ).position;
+      final returnOffset = position.pixels + 40;
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+      position.jumpTo(returnOffset);
+      await tester.pumpAndSettle();
+      expect(position.pixels, closeTo(returnOffset, 0.1));
+      debugDefaultTargetPlatformOverride = null;
+    },
+  );
+
+  for (final desktop in [false, true]) {
+    testWidgets('search reaches the editable delegate tool desktop=$desktop', (
+      tester,
+    ) async {
+      final settings = await pump(
+        tester,
+        desktop
+            ? const Scaffold(body: DesktopSettingsPage())
+            : const SettingsSearchPage(onColorMode: _noop),
+        size: desktop ? const Size(1280, 900) : const Size(390, 844),
+        platform: desktop ? TargetPlatform.macOS : TargetPlatform.iOS,
+      );
+      if (desktop) {
+        await tester.tap(find.byType(SettingsSearchEntry));
+        await tester.pumpAndSettle();
+      }
+      await tester.enterText(
+        find.descendant(
+          of: find.byType(SettingsSearchView),
+          matching: find.byType(TextField),
+        ),
+        'subagent',
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('delegate')));
+      await tester.pumpAndSettle();
+      if (!desktop) {
+        await tester.tap(find.text('delegate').hitTestable());
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('Parameter descriptions (6)'));
+      await tester.pumpAndSettle();
+      final field = find.descendant(
+        of: find.byKey(const ValueKey('tool-schema-param-tasks.items.model')),
+        matching: find.byType(TextField),
+      );
+      await tester.ensureVisible(field);
+      await tester.enterText(field, 'Choose only on request.');
+      await tester.pumpAndSettle();
+      if (!desktop) {
+        await tester.tap(find.byIcon(Lucide.Check));
+        await tester.pumpAndSettle();
+      }
+      expect(settings.toolSchemaOverrides['delegate']?.paramDescriptions, {
+        'tasks.items.model': 'Choose only on request.',
+      });
+      expect(tester.takeException(), isNull);
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    testWidgets('search opens global compression settings desktop=$desktop', (
+      tester,
+    ) async {
+      await pump(
+        tester,
+        desktop
+            ? const Scaffold(body: DesktopSettingsPage())
+            : const SettingsSearchPage(onColorMode: _noop),
+        size: desktop ? const Size(1280, 900) : const Size(390, 844),
+        platform: desktop ? TargetPlatform.macOS : TargetPlatform.iOS,
+      );
+      if (desktop) {
+        await tester.tap(find.byType(SettingsSearchEntry));
+        await tester.pumpAndSettle();
+      }
+      final field = find.descendant(
+        of: find.byType(SettingsSearchView),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(field, 'context compression');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('compression')));
+      await tester.pumpAndSettle();
+      expect(find.text('Automatic compression').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      debugDefaultTargetPlatformOverride = null;
+    });
+  }
 
   testWidgets(
     'desktop search jumps down the display pane and works repeatedly',

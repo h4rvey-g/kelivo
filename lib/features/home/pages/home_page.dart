@@ -1,3 +1,14 @@
+import '../../../core/services/api/native_compaction_context.dart';
+import '../../../core/services/chat/context_compression_service.dart';
+import '../../../core/models/compression_config.dart';
+import '../../../core/services/api/request_token_estimate.dart';
+import '../services/context_usage_service.dart';
+import '../../../core/database/business_preferences.dart';
+import '../../../core/database/business_repository.dart';
+import '../../../core/models/conversation.dart';
+import '../../safe_launch/safe_launch.dart';
+import '../../safe_launch/safe_launch_page.dart';
+import '../../../core/providers/update_provider.dart';
 import '../../media/pages/media_creation_page.dart';
 import '../../media/providers/media_creation_controller.dart';
 import '../services/composer_document_route.dart';
@@ -13,7 +24,6 @@ import 'package:Kelivo/features/intelligent_ui/host/ui_search_navigation.dart';
 import '../../intelligent_ui/host/ui_host_scope.dart';
 import '../../chat/widgets/context_dialog.dart';
 import '../../chat/widgets/image_context_panel.dart';
-import '../../../core/models/context_compression_task.dart';
 import '../../../core/models/context_operation.dart';
 import '../services/tool_approval_service.dart';
 import '../../chat/widgets/compress_context_options_dialog.dart';
@@ -29,7 +39,7 @@ import 'dart:async';
 import '../../../desktop/hotkeys/chat_action_bus.dart';
 import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart'
-    show kIsWeb, mapEquals, ValueListenable;
+    show kIsWeb, mapEquals, setEquals, ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show MissingPluginException, Clipboard, ClipboardData;
@@ -42,6 +52,8 @@ import '../../../shared/widgets/visible_route_theme.dart';
 import '../../../shared/widgets/selection_back_scope.dart';
 import '../../../shared/responsive/breakpoints.dart';
 import '../../../shared/widgets/snackbar.dart';
+import '../../favorites/message_favorite_actions.dart';
+import '../../../core/providers/message_favorites_provider.dart';
 import '../../../theme/app_font_weights.dart';
 import '../../../theme/design_tokens.dart';
 import '../../../core/providers/settings_provider.dart';
@@ -106,7 +118,8 @@ import 'package:Kelivo/theme/app_semantic_colors.dart';
 enum HomeSurface { chat, creation }
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key});
+  const HomePage({super.key, this.safeChat});
+  final SafeChatStart? safeChat;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -177,9 +190,10 @@ class _HomePageState extends State<HomePage>
 
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   HomeSurface _surface = HomeSurface.chat;
-  StreamSubscription<CreationChatAction>? _creationActionSub;
+  MessageListReadingPosition? _creationReadingPosition;
+  StreamSubscription<ChatNavigationAction>? _navigationSub;
   OpenCreationArtwork? _artworkRequest;
-  int _creationNavigationSerial = 0;
+  int _chatNavigationSerial = 0;
   final InteractiveDrawerController _drawerController =
       InteractiveDrawerController();
   final ValueNotifier<int> _assistantPickerCloseTick = ValueNotifier<int>(0);
@@ -197,15 +211,24 @@ class _HomePageState extends State<HomePage>
   double _lastViewInsetBottom = 0;
   StreamSubscription<String>? _processTextSub;
   IncomingShareService? _incomingShares;
-  late final Future<void> _chatReady;
+  // Only live Android sends have a target. Restored inbox items must never
+  // attach to whichever editor happens to be focused after a restart.
+  final _shareTargets = <String, ChatInputBarController>{};
+  late Future<void> _chatReady;
   bool _readingIncomingShares = false;
-  bool _incomingShareChanged = false;
+  bool _readWholeShareInbox = false;
+  final _recoveryShares = <({Conversation target, Set<String> ids})>[];
+  int _shareRecoveryGeneration = 0;
 
   // ============================================================================
   // Page Controller (manages all business logic and state)
   // ============================================================================
 
   late HomePageController _controller;
+  ModalRoute<dynamic>? _homeRoute;
+  UpdateProvider? _updates;
+  int _activeUpdateReplies() =>
+      _controller.chatController.loadingConversationIds.length;
   late final QuoteInteractionController _quoteInteractions;
   bool _quoteSyncScheduled = false;
   (String?, int)? _quoteSourceVersion;
@@ -412,11 +435,14 @@ class _HomePageState extends State<HomePage>
 
   Widget _chatFindShortcuts(Widget body) => ConversationFindShortcut(
     onOpen: _openConversationFind,
-    child: Focus(
-      focusNode: _chatFocus,
-      autofocus: true,
-      skipTraversal: true,
-      child: body,
+    child: Builder(
+      builder: (focusContext) => Focus(
+        focusNode: _chatFocus,
+        // Capturing the covered chat's theme reattaches this focus node.
+        autofocus: ModalRoute.isCurrentOf(focusContext) ?? true,
+        skipTraversal: true,
+        child: body,
+      ),
     ),
   );
 
@@ -538,8 +564,11 @@ class _HomePageState extends State<HomePage>
       inputController: _inputController,
       mediaController: _mediaController,
       scrollController: _scrollController,
+      readHomeRoute: () => _homeRoute,
     );
 
+    _updates = context.read<UpdateProvider?>();
+    _updates?.activeReplyCount = _activeUpdateReplies;
     _find = ConversationFindController(
       search: _searchConversation,
       onReveal: _revealFind,
@@ -561,9 +590,33 @@ class _HomePageState extends State<HomePage>
     _controller.addListener(_onControllerChanged);
     _drawerController.addListener(_onDrawerValueChanged);
 
-    _chatReady = _controller.initChat();
-    _creationActionSub = ChatActionBus.instance.creationStream.listen(
-      _handleCreationAction,
+    final initial = _chatReady = _controller.initChat(
+      safeStart: widget.safeChat,
+    );
+    widget.safeChat?.trackInitialization(initial);
+    if (PlatformUtils.isMobile) {
+      SafeLaunchShortcut.listen(_requestSafeMenu);
+      unawaited(
+        initial.then<void>(
+          (_) {
+            if (mounted &&
+                widget.safeChat != null &&
+                !_safeMenuOpen &&
+                identical(_chatReady, initial)) {
+              return _finishAndroidSafeDraft(_controller.currentConversation);
+            }
+          },
+          onError: (Object error, StackTrace stack) {
+            if (!mounted || !identical(_chatReady, initial)) return;
+            debugPrint('Chat startup failed: $error\n$stack');
+            final failed = widget.safeChat;
+            if (failed != null) _requestSafeMenu(failedStart: failed);
+          },
+        ),
+      );
+    }
+    _navigationSub = ChatActionBus.instance.navigationStream.listen(
+      _handleChatNavigation,
     );
     _initProcessText();
     _initIncomingShares();
@@ -584,10 +637,6 @@ class _HomePageState extends State<HomePage>
     // Modal routes disable tickers only after an opaque route covers us.
     // Keep streaming visible behind translucent dialogs and bottom sheets.
     _controller.onHomeVisibilityChanged(TickerMode.valuesOf(context).enabled);
-    final route = ModalRoute.of(context);
-    if (route != null) {
-      routeObserver.subscribe(this, route);
-    }
   }
 
   @override
@@ -602,7 +651,11 @@ class _HomePageState extends State<HomePage>
     final nextInset = View.of(context).viewInsets.bottom;
     final keyboardOpening = nextInset > _lastViewInsetBottom + 0.5;
     _lastViewInsetBottom = nextInset;
-    if (!keyboardOpening || !PlatformUtils.isMobileTarget) return;
+    if (!keyboardOpening ||
+        _surface != HomeSurface.chat ||
+        !PlatformUtils.isMobileTarget) {
+      return;
+    }
     _controller.scrollCtrl.pinBottomDuringViewportResizeIfNeeded();
   }
 
@@ -618,7 +671,8 @@ class _HomePageState extends State<HomePage>
 
   @override
   void dispose() {
-    unawaited(_creationActionSub?.cancel());
+    if (PlatformUtils.isMobile) SafeLaunchShortcut.listen(null);
+    unawaited(_navigationSub?.cancel());
     try {
       WidgetsBinding.instance.removeObserver(this);
     } catch (_) {}
@@ -631,6 +685,9 @@ class _HomePageState extends State<HomePage>
     _findFocus.dispose();
     _findField.dispose();
     _chatFocus.dispose();
+    if (_updates?.activeReplyCount == _activeUpdateReplies) {
+      _updates?.activeReplyCount = null;
+    }
     _controller.removeListener(_onControllerChanged);
     _drawerController.removeListener(_onDrawerValueChanged);
     _controller.dispose();
@@ -643,12 +700,13 @@ class _HomePageState extends State<HomePage>
     super.dispose();
   }
 
-  final Map<String, String> _compressionNotices = {};
+  final Map<String, (String, CompressionPhase, String?)> _compressionNotices =
+      {};
 
   void _observeCompression() {
     final chat = context.read<ChatService>();
     for (final task in chat.contextCompression.tasks.toList()) {
-      final state = '${task.id}:${task.phase.name}:${task.error}';
+      final state = (task.id, task.phase, task.error);
       if (_compressionNotices[task.conversationId] == state) continue;
       _compressionNotices[task.conversationId] = state;
       final phase = task.phase;
@@ -665,12 +723,7 @@ class _HomePageState extends State<HomePage>
           return;
         }
         final l10n = AppLocalizations.of(context)!;
-        void retry() => _controller.compressContext(
-          options: task.options,
-          targetConversationId: task.conversationId,
-          beforeMessageId: task.protectedMessageId,
-          effectiveMessageIds: task.effectiveMessageIds,
-        );
+        void retry() => _retryCompressionTask(task);
         void options() => _showCompressContextOptions(
           targetConversationId: task.conversationId,
           initialOptions: task.options,
@@ -740,12 +793,11 @@ class _HomePageState extends State<HomePage>
               native: task.options.native,
               onRetry: retry,
               onAdjust: options,
+              resumable: task.checkpoint != null,
             ).first;
             showAppSnackBar(
               context,
-              message: task.error == null
-                  ? compressionStatusLabel(l10n, task)
-                  : compressionErrorLabel(l10n, task.error!),
+              message: compressionFailureLabel(l10n, task),
               type: NotificationType.warning,
               actionLabel: action.label,
               onAction: action.onTap,
@@ -812,6 +864,7 @@ class _HomePageState extends State<HomePage>
       _quoteInteractions.refreshSources();
     }
     if (conversationId != null && conversationId != _scrollConversationId) {
+      _creationReadingPosition = null;
       _scrollConversationId = conversationId;
       final previous = _scrollController;
       final replacement = scroll_ctrl.ChatAutoFollowScrollController();
@@ -838,16 +891,103 @@ class _HomePageState extends State<HomePage>
     AndroidProcessText.ensureInitialized();
     _processTextSub = AndroidProcessText.stream.listen(_handleProcessText);
     AndroidProcessText.getInitialText().then((text) {
-      if (text != null) {
+      if (text != null &&
+          mounted &&
+          widget.safeChat == null &&
+          !_safeMenuOpen) {
         _handleProcessText(text);
       }
     });
   }
 
+  bool _safeMenuOpen = false;
+  late bool _waitingForSafeDraft =
+      PlatformUtils.isAndroid && widget.safeChat != null;
+  // An explicit Android text selection made during recovery belongs to the new draft.
+  StringBuffer? _recoveryProcessText;
+
+  void _requestSafeMenu({SafeChatStart? failedStart}) {
+    if (_safeMenuOpen || !mounted) return;
+    _safeMenuOpen = true;
+    _shareRecoveryGeneration++;
+    _readWholeShareInbox = false;
+    _recoveryShares.clear();
+    _shareTargets.clear();
+    _waitingForSafeDraft = PlatformUtils.isAndroid;
+    _chatNavigationSerial++;
+    _controller.setSafeLaunchMenuOpen(true);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      Conversation? fresh;
+      try {
+        await SafeLaunchHost.show(
+          context,
+          failedStart: failedStart,
+          access: () async => SafeLaunchData(
+            context.read<ChatService>(),
+            context.read<BusinessRepository>(),
+            context.read<BusinessPreferences>(),
+          ),
+          onStart: (id) async {
+            await (_chatReady = _controller.startSafeChat(id));
+            if (!mounted) return;
+            fresh = _controller.currentConversation;
+            _drawerController.jumpTo(0);
+            _openChatSurface();
+          },
+        );
+      } finally {
+        if (mounted) {
+          _safeMenuOpen = false;
+          _controller.setSafeLaunchMenuOpen(false);
+          await _finishAndroidSafeDraft(fresh);
+        }
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _finishAndroidSafeDraft(Conversation? fresh) async {
+    if (!PlatformUtils.isAndroid || fresh == null) return;
+    final input = await SafeLaunchShortcut.takeAndroidDraftInput();
+    if (!mounted) return;
+    final selected = _recoveryProcessText ?? StringBuffer();
+    selected.write(input.text);
+    _recoveryProcessText = null;
+    _waitingForSafeDraft = _safeMenuOpen;
+    if (selected.isNotEmpty) _handleProcessText(selected.toString());
+    if (input.shareIds.isNotEmpty) {
+      _recoveryShares.add((target: fresh, ids: input.shareIds.toSet()));
+    }
+    if (_recoveryShares.isNotEmpty) {
+      await _drainIncomingShares();
+    }
+  }
+
+  // The drawer keeps its last value after a switch to the wide layout.
+  bool get _chatDrawerClosed =>
+      MediaQuery.sizeOf(context).width >= AppBreakpoints.tablet ||
+      _drawerController.isClosed;
+
+  bool get _editingChat =>
+      mounted &&
+      !_safeMenuOpen &&
+      !_waitingForSafeDraft &&
+      _surface == HomeSurface.chat &&
+      _homeRoute?.isCurrent == true &&
+      _chatDrawerClosed &&
+      _mediaController.draftOwnerId != null &&
+      _mediaController.draftOwnerId == _controller.currentConversation?.id &&
+      _mediaController.canInsertKeyboardImage;
+
   void _initIncomingShares() {
     if (!PlatformUtils.isMobile) return;
     _incomingShares = IncomingShareService()
       ..listen(
+        onShareStarted: (id) {
+          if (_editingChat) _shareTargets[id] = _mediaController.capture();
+        },
+        onShareAborted: _shareTargets.remove,
         onChanged: _readIncomingShares,
         onFailed: _showIncomingShareFailure,
       );
@@ -856,7 +996,11 @@ class _HomePageState extends State<HomePage>
     });
     _mediaController.cancelShareImport = () =>
         unawaited(_incomingShares!.cancelImport());
-    WidgetsBinding.instance.addPostFrameCallback((_) => _readIncomingShares());
+    if (widget.safeChat == null) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _readIncomingShares(),
+      );
+    }
   }
 
   void _showIncomingShareFailure() {
@@ -868,68 +1012,137 @@ class _HomePageState extends State<HomePage>
     );
   }
 
-  Future<void> _readIncomingShares() async {
+  void _readIncomingShares() {
+    if (_safeMenuOpen || _waitingForSafeDraft) return;
+    _readWholeShareInbox = true;
+    unawaited(_drainIncomingShares());
+  }
+
+  // One inbox read may also include older, unrelated deliveries. Keep those
+  // in the inbox while we attach the focused draft's stickers.
+  ChatInputBarController? _takeKeyboardTarget(List<IncomingShare> shares) {
+    final editing = _editingChat;
+    final images = <IncomingShare>[];
+    ChatInputBarController? target;
+    for (final share in shares) {
+      final captured = _shareTargets.remove(share.id);
+      if (editing &&
+          share.keyboardImage &&
+          captured?.canInsertKeyboardImage == true) {
+        images.add(share);
+        target = captured;
+      }
+    }
+    if (target != null && images.length < shares.length) {
+      shares
+        ..clear()
+        ..addAll(images);
+      _readWholeShareInbox = true;
+    }
+    return target;
+  }
+
+  Future<void> _drainIncomingShares() async {
     final service = _incomingShares;
-    if (service == null || !mounted) return;
-    _incomingShareChanged = true;
+    if (service == null || !mounted || _safeMenuOpen || _waitingForSafeDraft) {
+      return;
+    }
     if (_readingIncomingShares) return;
     _readingIncomingShares = true;
     try {
       await _chatReady;
-      if (!mounted) return;
+      if (!mounted || _safeMenuOpen) return;
       final drafts = context.read<ChatService>().composerDrafts;
-      while (mounted && _incomingShareChanged) {
-        _incomingShareChanged = false;
-        final pendingShares = await service.pending();
+      while (mounted &&
+          !_safeMenuOpen &&
+          !_waitingForSafeDraft &&
+          (_readWholeShareInbox || _recoveryShares.isNotEmpty)) {
+        final recovery = _recoveryShares.isEmpty
+            ? null
+            : _recoveryShares.removeAt(0);
+        if (recovery == null) _readWholeShareInbox = false;
+        final generation = _shareRecoveryGeneration;
+        bool current() =>
+            !_safeMenuOpen && generation == _shareRecoveryGeneration;
+        final pendingShares = await service.pending(onlyIds: recovery?.ids);
         final shares = <IncomingShare>[];
         for (final share in pendingShares) {
           if (await drafts?.hasShareReceipt(share.id) == true) {
+            _shareTargets.remove(share.id);
             await service.acknowledge([share]);
             await drafts?.acknowledgeShares([share.id]);
           } else {
             shares.add(share);
           }
         }
-        if (!mounted || shares.isEmpty) continue;
+        if (!mounted || !current() || shares.isEmpty) continue;
+        final keyboard = recovery == null && _shareTargets.isNotEmpty
+            ? _takeKeyboardTarget(shares)
+            : null;
         final hasContent = shares.any(
           (share) => share.text.trim().isNotEmpty || share.files.isNotEmpty,
         );
         if (hasContent) {
-          final homeRoute = ModalRoute.of(context);
-          Navigator.of(
-            context,
-          ).popUntil((route) => route == homeRoute || route.isFirst);
-          _drawerController.close();
-          await WidgetsBinding.instance.endOfFrame;
-          if (!mounted) return;
+          if (recovery == null && keyboard == null) {
+            final homeRoute = _homeRoute;
+            Navigator.of(
+              context,
+            ).popUntil((route) => route == homeRoute || route.isFirst);
+            _drawerController.close();
+            await WidgetsBinding.instance.endOfFrame;
+            if (!mounted || !current()) continue;
+          }
           final ChatInputData input;
           try {
             input = await service.prepare(
               shares,
-              uploadDirectory: await drafts?.directoryFor('share-import'),
+              uploadDirectory:
+                  await (keyboard?.uploadDirectory() ??
+                      drafts?.directoryFor('share-import')),
             );
           } on ShareImportCancelled {
             await service.acknowledge(shares);
             continue;
           }
-          var accepted = false;
-          var completed = false;
-          try {
-            if (!mounted) return;
-            // Check the current draft at delivery time: preparing a large
-            // attachment may take long enough for the user to keep typing.
-            accepted = await _controller.acceptIncomingShareDraft(
-              input,
-              shareIds: shares.map((share) => share.id),
-            );
-            completed = true;
-          } finally {
-            // The durable store owns a separate copy; native delivery remains
-            // unacknowledged if persistence failed.
-            if ((completed && drafts != null) ||
-                (drafts == null && !accepted)) {
+          if (!mounted || !current()) {
+            await service.discardPrepared(input);
+            continue;
+          }
+          if (keyboard != null) {
+            if (!_editingChat || !keyboard.canInsertKeyboardImage) {
+              // The original files are still in the inbox. Retry through the
+              // ordinary share flow instead of inserting into another chat.
+              _readWholeShareInbox = true;
               await service.discardPrepared(input);
+              continue;
             }
+            await keyboard.insertKeyboardImages(
+              input.imagePaths,
+              shares.map((share) => share.id),
+            );
+          } else {
+            var accepted = false;
+            var completed = false;
+            try {
+              // Check the current draft at delivery time: preparing a large
+              // attachment may take long enough for the user to keep typing.
+              accepted = await _controller.acceptIncomingShareDraft(
+                input,
+                shareIds: shares.map((share) => share.id),
+                destination: recovery?.target,
+              );
+              completed = true;
+            } finally {
+              // The durable store owns a separate copy; native delivery remains
+              // unacknowledged if persistence failed.
+              if ((completed && drafts != null) ||
+                  (drafts == null && !accepted)) {
+                await service.discardPrepared(input);
+              }
+            }
+            // Recovery can dismiss the ordinary draft conflict dialog. Its
+            // null result did not reject the share on behalf of the user.
+            if (!accepted && (!mounted || !current())) continue;
           }
         }
         if (shares.any((share) => share.failedFiles > 0)) {
@@ -951,6 +1164,10 @@ class _HomePageState extends State<HomePage>
     if (!mounted) return;
     final trimmed = text.trim();
     if (trimmed.isEmpty) return;
+    if (_safeMenuOpen || _waitingForSafeDraft) {
+      (_recoveryProcessText ??= StringBuffer()).write(trimmed);
+      return;
+    }
     final current = _inputController.text;
     final selection = _inputController.selection;
     final start = (selection.start >= 0 && selection.start <= current.length)
@@ -969,7 +1186,7 @@ class _HomePageState extends State<HomePage>
       composing: TextRange.empty,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || _safeMenuOpen) return;
       _controller.forceScrollToBottomSoon(animate: false);
       _inputFocus.requestFocus();
     });
@@ -980,59 +1197,83 @@ class _HomePageState extends State<HomePage>
   // ============================================================================
 
   @override
-  Widget build(BuildContext context) =>
-      // Keep action callbacks on the page's live context. Dialogs must not
-      // capture the deferred theme intended only for this page's contents.
-      SelectionBackScope(
-        selecting: _controller.selecting,
-        onCancel: () {
-          // Only the mobile drawer takes this back first. Its controller keeps
-          // its last value after switching to the wide layout without a drawer.
-          if (MediaQuery.sizeOf(context).width >= AppBreakpoints.tablet ||
-              _drawerController.isClosed) {
-            _controller.cancelSelection();
-          }
-        },
-        child: VisibleRouteTheme(
-          child: UiActionsScope(
-            onDraft: _controller.stageUiDraft,
-            child: UiSearchNavigationScope(
-              navigation: _controller.uiSearchNavigation,
-              child: QuoteInteractionScope(
-                controller: _quoteInteractions,
-                child: _buildPage(context),
-              ),
+  Widget build(BuildContext context) {
+    // Keep action callbacks on the page's live context. Dialogs must not
+    // capture the deferred theme intended only for this page's contents.
+    final page = SelectionBackScope(
+      selecting: _controller.selecting,
+      onCancel: () {
+        if (_chatDrawerClosed) {
+          _controller.cancelSelection();
+        }
+      },
+      child: VisibleRouteTheme(
+        child: UiActionsScope(
+          onDraft: _controller.stageUiDraft,
+          child: UiSearchNavigationScope(
+            navigation: _controller.uiSearchNavigation,
+            child: QuoteInteractionScope(
+              controller: _quoteInteractions,
+              child: _buildPage(context),
             ),
           ),
         ),
-      );
+      ),
+    );
+
+    // A translucent route changes isCurrent even while the chat stays visible.
+    // Observe it here so pushing a dialog doesn't rebuild the chat and sidebar.
+    return Builder(
+      builder: (routeContext) {
+        final route = ModalRoute.of(routeContext);
+        if (route != _homeRoute) {
+          routeObserver.unsubscribe(this);
+          _homeRoute = route;
+          if (route != null) routeObserver.subscribe(this, route);
+        }
+        return page;
+      },
+    );
+  }
 
   void _openCreation({bool closeDrawer = true}) {
     if (closeDrawer) unawaited(_drawerController.close());
     if (_surface == HomeSurface.creation) return;
+    _creationReadingPosition = MessageListReadingPosition.capture(
+      _scrollController,
+    );
     FocusManager.instance.primaryFocus?.unfocus();
     _controller.cancelSelection();
     unawaited(context.read<SettingsProvider>().markMediaEntrySeen());
     setState(() => _surface = HomeSurface.creation);
   }
 
-  void _openChatSurface() {
-    if (_surface != HomeSurface.chat) {
-      setState(() {
-        _surface = HomeSurface.chat;
-        _artworkRequest = null;
-      });
+  void _openChatSurface({bool resumeReading = false}) {
+    if (_surface == HomeSurface.chat) return;
+    final bookmark = _creationReadingPosition;
+    _creationReadingPosition = null;
+    if (resumeReading && !_scrollController.hasClients) {
+      unawaited(
+        _controller.scrollCtrl.resumeReadingPosition(
+          initialPixels: bookmark?.pixels,
+          align: bookmark == null || bookmark.atLatest ? null : bookmark.align,
+        ),
+      );
     }
+    setState(() {
+      _surface = HomeSurface.chat;
+      _artworkRequest = null;
+    });
   }
 
-  Future<void> _handleCreationAction(CreationChatAction action) async {
+  Future<void> _handleChatNavigation(ChatNavigationAction action) async {
     if (!mounted ||
-        _controller.isDesktopPlatform &&
-            ModalRoute.of(context)?.isCurrent == false) {
+        _safeMenuOpen ||
+        _controller.isDesktopPlatform && _homeRoute?.isCurrent == false) {
       return;
     }
-    final serial = ++_creationNavigationSerial;
-    bool current() => mounted && serial == _creationNavigationSerial;
+    final serial = ++_chatNavigationSerial;
+    bool current() => mounted && serial == _chatNavigationSerial;
     if (action is OpenCreationArtwork) {
       if (_controller.isDesktopPlatform) return;
       _openCreation();
@@ -1040,14 +1281,14 @@ class _HomePageState extends State<HomePage>
       return;
     }
     if (!_controller.isDesktopPlatform) {
-      final route = ModalRoute.of(context);
+      final route = _homeRoute;
       if (route != null) {
         Navigator.of(
           context,
         ).popUntil((candidate) => identical(candidate, route));
       }
       unawaited(_drawerController.close());
-      _openChatSurface();
+      _openChatSurface(resumeReading: action is PrefillChatImage);
     }
     try {
       await _chatReady;
@@ -1056,8 +1297,13 @@ class _HomePageState extends State<HomePage>
       switch (action) {
         case PrefillChatImage(:final path):
           if (await _controller.prefillCreationImage(path)) return;
-        case OpenCreationConversation(:final conversationId, :final messageId):
-          if (await _controller.openCreationSource(
+        case OpenConversationMessage(
+          :final conversationId,
+          :final messageId,
+          :final selectVersion,
+        ):
+          if (await _controller.openMessageSource(
+            selectVersion: selectVersion,
             conversationId: conversationId,
             messageId: messageId,
             stillCurrent: current,
@@ -1073,7 +1319,9 @@ class _HomePageState extends State<HomePage>
     if (mounted && current()) {
       showAppSnackBar(
         context,
-        message: AppLocalizations.of(context)!.creationActionFailed,
+        message: action is OpenConversationMessage && !action.selectVersion
+            ? AppLocalizations.of(context)!.storageImageSourceNotFound
+            : AppLocalizations.of(context)!.creationActionFailed,
       );
     }
   }
@@ -1137,7 +1385,7 @@ class _HomePageState extends State<HomePage>
       canPop: !creation,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && creation && _drawerController.isClosed) {
-          _openChatSurface();
+          _openChatSurface(resumeReading: true);
         }
       },
       child: HomeMobileScaffold(
@@ -1155,7 +1403,9 @@ class _HomePageState extends State<HomePage>
         onToggleDrawer: () => _drawerController.toggle(),
         onDismissKeyboard: _controller.dismissKeyboard,
         onSelectConversation: (id) {
-          _openChatSurface();
+          _openChatSurface(
+            resumeReading: id == _controller.currentConversation?.id,
+          );
           _controller.switchConversationAnimated(id);
         },
         onNewConversation: () async {
@@ -1180,16 +1430,12 @@ class _HomePageState extends State<HomePage>
         temporaryConversationEnabled: _controller.isTemporaryConversation,
         onSelectModel: () =>
             showModelSelectSheet(context, controller: _controller),
-        globalSearchMode: _controller.isGlobalSearchMode,
-        globalSearchQuery: _controller.globalSearchQuery,
-        onGlobalSearchQueryChanged: _controller.setGlobalSearchQuery,
-        onEnterGlobalSearch: () =>
-            _controller.enterGlobalSearchMode(preserveQuery: false),
-        onExitGlobalSearch: () =>
-            _controller.exitGlobalSearchMode(clearQuery: true),
-        onOpenGlobalSearchResult: (convId, msgId, surfaceKey) async {
-          _openChatSurface();
-          await _controller.openGlobalSearchResult(
+        onOpenSearchResult: (convId, msgId, surfaceKey) async {
+          _openChatSurface(
+            resumeReading:
+                msgId.isEmpty && convId == _controller.currentConversation?.id,
+          );
+          await _controller.openSearchResult(
             conversationId: convId,
             messageId: msgId,
             surfaceKey: surfaceKey,
@@ -1230,6 +1476,7 @@ class _HomePageState extends State<HomePage>
 
     return ChatInputOverlayLayout(
       topInset: _chatTopOverlayInset(context),
+      editingUserMessage: _controller.isUserMessageEditActive,
       // The full-window artwork already sits behind the Scaffold
       // (MobileBackgroundLayer); painting it again inside the body would only
       // duplicate it in a box that shrinks with the keyboard.
@@ -1330,12 +1577,9 @@ class _HomePageState extends State<HomePage>
       canToggleTemporaryConversation:
           _controller.canToggleTemporaryConversation,
       temporaryConversationEnabled: _controller.isTemporaryConversation,
-      globalSearchMode: _controller.isGlobalSearchMode,
-      globalSearchQuery: _controller.globalSearchQuery,
-      onGlobalSearchQueryChanged: _controller.setGlobalSearchQuery,
-      onOpenGlobalSearchResult: (convId, msgId, surfaceKey) {
+      onOpenSearchResult: (convId, msgId, surfaceKey) {
         _controller.closeCompactSidebar();
-        return _controller.openGlobalSearchResult(
+        return _controller.openSearchResult(
           conversationId: convId,
           messageId: msgId,
           surfaceKey: surfaceKey,
@@ -1437,6 +1681,7 @@ class _HomePageState extends State<HomePage>
 
     return ChatInputOverlayLayout(
       topInset: _chatTopOverlayInset(context),
+      editingUserMessage: _controller.isUserMessageEditActive,
       topBackground: backgroundImageActive
           ? const ChatAssistantBackground(
               desktop: true,
@@ -1481,18 +1726,10 @@ class _HomePageState extends State<HomePage>
               },
               child: SizeChangedLayoutNotifier(
                 child: Builder(
-                  builder: (context) {
-                    Widget input = _buildChatInputBar(context, isTablet: true);
-                    input = Align(
-                      alignment: Alignment.bottomCenter,
-                      heightFactor: 1,
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(maxWidth: maxContentWidth),
-                        child: input,
-                      ),
-                    );
-                    return input;
-                  },
+                  builder: (context) => ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: maxContentWidth),
+                    child: _buildChatInputBar(context, isTablet: true),
+                  ),
                 ),
               ),
             ),
@@ -1589,12 +1826,7 @@ class _HomePageState extends State<HomePage>
         chat: chat,
         task: task,
         anchor: anchor,
-        onRetry: () => _controller.compressContext(
-          options: task.options,
-          targetConversationId: task.conversationId,
-          beforeMessageId: task.protectedMessageId,
-          effectiveMessageIds: task.effectiveMessageIds,
-        ),
+        onRetry: () => _retryCompressionTask(task),
         onAdjust: () => _showCompressContextOptions(
           targetConversationId: task.conversationId,
           initialOptions: task.options,
@@ -1653,6 +1885,7 @@ class _HomePageState extends State<HomePage>
       removingSlotIds: _controller.removingSlotIds,
       hasMoreBefore: _controller.chatController.hasMoreBefore,
       isLoadingWindow: _controller.isLoadingWindow,
+      canPageOnScroll: _controller.canPageOnScroll,
       onLoadMoreBefore: _controller.loadMoreBefore,
       hasMoreAfter: _controller.chatController.hasMoreAfter,
       onLoadMoreAfter: _controller.loadMoreAfter,
@@ -1682,6 +1915,14 @@ class _HomePageState extends State<HomePage>
       showModelIcon: settings.showModelIcon,
       showUserAvatar: settings.showUserAvatar,
       showTokenStats: settings.showTokenStats,
+      tokenFooterSettings: settings.showTokenStats
+          ? (
+              placement: settings.tokenFooterPlacement,
+              items: settings.tokenFooterItems,
+              wholeTurn: settings.showTotalTokens,
+              useEnglish: settings.useEnglishTokenFooter,
+            )
+          : null,
       assistant: assistant,
       onVersionChange: (groupId, version) async {
         await _controller.setSelectedVersion(groupId, version);
@@ -1712,6 +1953,11 @@ class _HomePageState extends State<HomePage>
       onForkConversation: _controller.isTemporaryConversation
           ? null
           : (message) => _controller.forkConversation(message),
+      // A temporary conversation is never stored, so nothing in it can be
+      // returned to.
+      onToggleFavorite: _controller.isTemporaryConversation
+          ? null
+          : (message) => toggleMessageFavorite(context, message.id),
       onSelectMessages: (index, messages) => _controller.startMessageSelection(
         messageIndex: index,
         messageList: messages,
@@ -1913,7 +2159,20 @@ class _HomePageState extends State<HomePage>
       onOpenWorldBook: _openWorldBookPopover,
       onLongPressLearning: _showLearningPromptSheet,
       onClearContext: _clearContextWithNotice,
-      onCompressContext: _handleDesktopCompressContext,
+      onCompressContext: conversation == null
+          ? null
+          : () => _quickCompress(conversation.id),
+      onCustomCompress: conversation == null
+          ? null
+          : () {
+              if (_controller.currentConversation?.id == conversation.id) {
+                _showCompressContextOptions(
+                  targetConversationId: conversation.id,
+                  reviewPending: false,
+                );
+              }
+            },
+      onQuickCompression: (id, notice) => _quickCompress(id, notice: notice),
       onContextOperations: _showContextOperations,
       backgroundImageActive: _assistantBackgroundActive(context),
     );
@@ -2250,6 +2509,17 @@ class _HomePageState extends State<HomePage>
         _inputController.quotes,
         quoteMarker: AppLocalizations.of(context)!.selectionQuoteMarker,
       ),
+      onCompress: () async {
+        await _quickCompress(conversationId);
+      },
+      onCustomize: () async {
+        if (_controller.currentConversation?.id == conversationId) {
+          await _showCompressContextOptions(
+            targetConversationId: conversationId,
+            reviewPending: false,
+          );
+        }
+      },
       onOperations: () =>
           _showContextOperations(targetConversationId: conversationId),
     );
@@ -2458,17 +2728,31 @@ class _HomePageState extends State<HomePage>
                       },
                     );
                   },
-            conversationId: _controller.currentConversation?.id,
+            conversationId: imageConversationId,
             draftText: formatQuotedMessage(
               _inputController.text,
               _inputController.quotes,
               quoteMarker: AppLocalizations.of(context)!.selectionQuoteMarker,
             ),
-            onCompress: () async {
-              await Navigator.of(ctx).maybePop();
-              if (!mounted) return;
-              await _showCompressContextOptions();
-            },
+            onCompress: imageConversationId == null
+                ? null
+                : () async {
+                    await Navigator.of(ctx).maybePop();
+                    if (mounted) await _quickCompress(imageConversationId);
+                  },
+            onCustomCompress: imageConversationId == null
+                ? null
+                : () async {
+                    await Navigator.of(ctx).maybePop();
+                    if (!mounted) return;
+                    if (_controller.currentConversation?.id ==
+                        imageConversationId) {
+                      await _showCompressContextOptions(
+                        targetConversationId: imageConversationId,
+                        reviewPending: false,
+                      );
+                    }
+                  },
             onClear: () async {
               Navigator.of(ctx).maybePop();
               await _clearContextWithNotice();
@@ -2479,8 +2763,101 @@ class _HomePageState extends State<HomePage>
     );
   }
 
-  void _handleDesktopCompressContext() async {
-    await _showCompressContextOptions();
+  Future<void> _retryCompressionTask(ContextCompressionTask task) async {
+    final notice = context.read<ChatService>().contextCompression.noticeFor(
+      task.conversationId,
+    );
+    if (notice?.failedMessage case final failed?) {
+      await _controller.retryCompressionOverflow(failed, notice!.originalParts);
+      return;
+    }
+    await _controller.compressContext(
+      options: task.options,
+      targetConversationId: task.conversationId,
+      beforeMessageId: task.protectedMessageId,
+      effectiveMessageIds: task.effectiveMessageIds,
+    );
+  }
+
+  Future<bool> _quickCompress(String? id, {CompressionNotice? notice}) async {
+    if (id == null || _controller.currentConversation?.id != id) return false;
+    final chat = context.read<ChatService>();
+    if (notice?.failedMessage case final failed?) {
+      return _controller.retryCompressionOverflow(
+        failed,
+        notice!.originalParts,
+      );
+    }
+    final settings = context.read<SettingsProvider>();
+    final model = _resolvedChatModel();
+    final provider = model.providerKey == null || model.modelId == null
+        ? null
+        : settings
+              .getProviderConfig(model.providerKey!)
+              .forModelProtocol(model.modelId!);
+    final config = await chat.compressionConfig(
+      id,
+      settings.compressionDefaults,
+      allowInheritedNative:
+          provider != null && inheritsNativeCompression(provider),
+    );
+    final history = await chat.loadCompressionHistory(id);
+    if (!mounted || _controller.currentConversation?.id != id) return false;
+    final metadata = ContextHistory.project(
+      history.messages,
+      history.operations,
+    );
+    final usage = context.read<ContextUsageService?>()?.snapshot(id);
+    final assistant = context
+        .read<AssistantProvider>()
+        .resolveConversationAssistant(
+          _controller.currentConversation?.assistantId,
+        );
+    final spec = provider == null
+        ? null
+        : ModelSpecResolver.instance.spec(provider, model.modelId!);
+    final budget = CompressionInputBudget(
+      window:
+          spec?.contextWindow ??
+          CompressContextOptions.defaultContextWindowTokens,
+      output:
+          assistant?.maxTokens ??
+          normalizedRequestOutputReserve(const {}, spec?.maxOutput),
+    );
+    final totalChars = metadata.fold<int>(0, (sum, m) => sum + m.contentLength);
+    final used = usage?.usedTokens ?? 0;
+    final historyTokens = usage?.buckets.history ?? 0;
+    final target = budget.target(config);
+    final chars = historyTokens > 0 && used > target
+        ? (totalChars * (target - (used - historyTokens)) / historyTokens)
+              .floor()
+              .clamp(0, totalChars)
+        : target * 4;
+    final keep = quickCompressionKeep(
+      metadata,
+      config.keepRecentUserTurns,
+      characterBudget: chars,
+    );
+    final error = await _controller.compressContext(
+      targetConversationId: id,
+      options: CompressContextOptions(
+        mode: CompressContextLimitMode.keepRecent,
+        keepUserMessages: keep,
+        native: config.nativeEnabled,
+      ),
+    );
+    if (error == null &&
+        identical(chat.contextCompression.noticeFor(id), notice)) {
+      chat.contextCompression.clearNotice(id);
+    }
+    if (error != null && mounted) {
+      showAppSnackBar(
+        context,
+        message: compressionErrorLabel(AppLocalizations.of(context)!, error),
+        type: NotificationType.warning,
+      );
+    }
+    return error == null;
   }
 
   Future<void> _showContextOperations({String? targetConversationId}) async {
@@ -2513,12 +2890,7 @@ class _HomePageState extends State<HomePage>
             _showCompressContextOptions(targetConversationId: id),
         onOpenConversation: _controller.switchConversationAnimated,
       ),
-      onRetry: (task) => _controller.compressContext(
-        options: task.options,
-        targetConversationId: id,
-        beforeMessageId: task.protectedMessageId,
-        effectiveMessageIds: task.effectiveMessageIds,
-      ),
+      onRetry: _retryCompressionTask,
       onAdjust: (task) => _showCompressContextOptions(
         targetConversationId: id,
         initialOptions: task.options,
@@ -2683,6 +3055,13 @@ class _HomePageState extends State<HomePage>
       return;
     }
 
+    final selection = Set.of(_controller.selectedItems);
+    final favorites = await context
+        .read<MessageFavoritesProvider?>()
+        ?.countAmong(selection, allVersions: deleteAllVersions);
+    if (!context.mounted || !setEquals(selection, _controller.selectedItems)) {
+      return;
+    }
     final confirm = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -2692,13 +3071,15 @@ class _HomePageState extends State<HomePage>
               : l10n.chatSelectionDeleteSelected,
         ),
         content: Text(
-          deleteAllVersions
-              ? l10n.chatSelectionDeleteSelectedAllVersionsConfirm(
-                  _controller.selectedItems.length,
-                )
-              : l10n.chatSelectionDeleteSelectedConfirm(
-                  _controller.selectedItems.length,
-                ),
+          withFavoritesDeleteNotice(
+            l10n,
+            deleteAllVersions
+                ? l10n.chatSelectionDeleteSelectedAllVersionsConfirm(
+                    selection.length,
+                  )
+                : l10n.chatSelectionDeleteSelectedConfirm(selection.length),
+            favorites ?? 0,
+          ),
         ),
         actions: [
           TextButton(
@@ -2715,7 +3096,11 @@ class _HomePageState extends State<HomePage>
         ],
       ),
     );
-    if (confirm != true) return;
+    if (confirm != true ||
+        !context.mounted ||
+        !setEquals(selection, _controller.selectedItems)) {
+      return;
+    }
 
     await _controller.deleteSelectedMessages(
       deleteAllVersions: deleteAllVersions,

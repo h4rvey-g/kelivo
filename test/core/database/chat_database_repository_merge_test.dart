@@ -223,6 +223,377 @@ void main() {
     }
 
     test(
+      'appends legacy pages without replacing local revisions and rolls back a later conflict',
+      () async {
+        final timestamp = DateTime.utc(2026);
+        ChatMessage message(String id, {String? group}) => ChatMessage(
+          id: id,
+          conversationId: 'legacy',
+          role: 'user',
+          content: id,
+          timestamp: timestamp,
+          groupId: group,
+        );
+        await live.putMigrationBatch(
+          conversations: [
+            Conversation(
+              id: 'legacy',
+              title: 'Local',
+              createdAt: timestamp,
+              updatedAt: timestamp,
+            ),
+          ],
+          messages: [
+            (message: message('kept', group: 'occupied'), messageOrder: 5),
+          ],
+          toolEventsByMessageId: const {},
+          geminiSignaturesByMessageId: const {},
+        );
+        final incoming = List.generate(36, (i) => message('new-$i'));
+        await expectLater(
+          live.appendBackupMessages('legacy', [
+            ...incoming,
+            message('collision', group: 'occupied'),
+          ]),
+          throwsA(
+            predicate<Object>(
+              (error) => error.toString().contains('UNIQUE constraint failed'),
+            ),
+          ),
+        );
+        expect(await live.getMessageIds('legacy'), ['kept']);
+        expect(
+          await live.appendBackupMessages('legacy', [
+            message('kept'),
+            ...incoming,
+          ]),
+          36,
+        );
+        expect(await live.appendBackupMessages('legacy', incoming), 0);
+        expect(await live.getMessageIds('legacy'), [
+          'kept',
+          ...incoming.map((m) => m.id),
+        ]);
+        final retained = await live.getConversation('legacy');
+        expect(retained!.title, 'Local');
+        expect(retained.updatedAt.toUtc(), timestamp);
+      },
+    );
+
+    test(
+      'subagents follow their remapped parent and revision when a backup is merged twice',
+      () async {
+        final at = DateTime.utc(2026, 12, 10);
+        for (final repo in [live, source]) {
+          await repo.putMigrationBatch(
+            conversations: [
+              Conversation(
+                id: 'parent',
+                title: 'Topic',
+                createdAt: at,
+                updatedAt: at,
+                messageIds: ['origin'],
+              ),
+              Conversation(
+                id: 'child',
+                title: 'Task',
+                createdAt: at,
+                updatedAt: at,
+                messageIds: ['answer'],
+                extras: {
+                  'subagent': {
+                    'parent': 'parent',
+                    'shareParentFiles': true,
+                    'message': 'origin',
+                    'group': 'origin',
+                    'lastMessage': 'answer',
+                    'status': 'completed',
+                    'conclusion':
+                        '[file](kelivo://chat/child/outputs/report.txt)',
+                  },
+                },
+              ),
+            ],
+            messages: [
+              (
+                message: ChatMessage(
+                  id: 'origin',
+                  conversationId: 'parent',
+                  role: 'assistant',
+                  timestamp: at,
+                  content: identical(repo, live)
+                      ? 'local'
+                      : '[delivered](kelivo://chat/child/outputs/report.txt)',
+                ),
+                messageOrder: 0,
+              ),
+              (
+                message: ChatMessage(
+                  id: 'answer',
+                  conversationId: 'child',
+                  role: 'assistant',
+                  timestamp: at,
+                  content:
+                      '[self](kelivo://chat/child/outputs/report.txt) '
+                      '[parent](kelivo://chat/parent/outputs/report.txt) '
+                      '[other](kelivo://chat/external/outputs/report.txt) '
+                      '`kelivo://chat/child/outputs/example.txt`',
+                ),
+                messageOrder: 0,
+              ),
+            ],
+            toolEventsByMessageId: {
+              'origin': [
+                {
+                  'id': 'delegate-call',
+                  'name': 'delegate',
+                  'arguments': const {},
+                  'content': 'Task done',
+                  'metadata': {
+                    'subagents': [
+                      {'id': 'child', 'gist': 'Saved a report'},
+                    ],
+                  },
+                },
+              ],
+              'answer': [
+                {
+                  'id': 'write',
+                  'name': 'write_file',
+                  'arguments': {'path': '/chat/outputs/report.txt'},
+                  'content': jsonEncode({
+                    'link': 'kelivo://chat/child/outputs/report.txt',
+                  }),
+                },
+              ],
+            },
+            geminiSignaturesByMessageId: const {},
+          );
+        }
+        await source.close();
+        sourceClosed = true;
+        final first = await live.mergeBackupSnapshot(sourceFile);
+        final parent = first.remappedConversationIds['parent']!;
+        final child = first.remappedConversationIds['child']!;
+        final data = (await live.getConversation(child))!.extras['subagent'];
+        expect(data['parent'], parent);
+        expect(data['message'], (await live.getMessageIds(parent)).single);
+        expect(data['group'], data['message']);
+        expect(data['lastMessage'], (await live.getMessageIds(child)).single);
+        final parentReply = (await live.getMessage(data['message']))!;
+        final childReply = (await live.getMessage(data['lastMessage']))!;
+        final delegation = (await live.getToolEvents(parentReply.id)).single;
+        expect(delegation['metadata']['subagents'].single['id'], child);
+        expect(
+          parentReply.content,
+          contains('kelivo://chat/$child/outputs/report.txt'),
+        );
+        expect(
+          childReply.content,
+          contains('kelivo://chat/$parent/outputs/report.txt'),
+        );
+        expect(
+          childReply.content,
+          contains('kelivo://chat/$child/outputs/report.txt'),
+        );
+        expect(
+          childReply.content,
+          contains('kelivo://chat/external/outputs/report.txt'),
+        );
+        expect(
+          childReply.content,
+          contains('`kelivo://chat/child/outputs/example.txt`'),
+        );
+        expect(
+          data['conclusion'],
+          contains('kelivo://chat/$child/outputs/report.txt'),
+        );
+        final events = await live.getToolEvents(childReply.id);
+        expect(
+          events.single['content'],
+          contains('kelivo://chat/$child/outputs/report.txt'),
+        );
+        final again = await live.mergeBackupSnapshot(sourceFile);
+        expect(again.remappedConversationIds, first.remappedConversationIds);
+        expect(again.importedConversations, 0);
+        await live.deleteConversation(parent);
+        expect(await live.getConversation(child), isNull);
+        expect(await live.getConversation('child'), isNotNull);
+      },
+    );
+
+    test(
+      'a deduplicated topic and its tools follow a later remapped session without retargeting local links',
+      () async {
+        const raw =
+            '[file](kelivo://chat/z-owner/outputs/report.txt) '
+            '[external](kelivo://chat/unrelated/outputs/result.txt)';
+        for (final repo in [live, source]) {
+          await putConversation(
+            repo,
+            conversationId: 'a-link',
+            title: 'Files',
+            messageId: 'answer',
+            content: raw,
+          );
+          await putConversation(
+            repo,
+            conversationId: 'z-owner',
+            title: 'File owner',
+            messageId: 'output',
+            content: identical(repo, live) ? 'local file' : 'imported file',
+          );
+        }
+        await source.close();
+        sourceClosed = true;
+        Future<BackupMergeReport> merge() => live
+            .mergeBackupSnapshot(sourceFile)
+            .timeout(const Duration(seconds: 8));
+        final first = await merge();
+        final copy = first.remappedConversationIds['a-link']!;
+        final owner = first.remappedConversationIds['z-owner']!;
+        final expected = raw.replaceFirst('/z-owner/', '/$owner/');
+        final reply = (await live.getMessage(
+          (await live.getMessageIds(copy)).single,
+        ))!;
+        expect(reply.content, expected);
+        expect(
+          (await live.getToolEvents(reply.id)).single['content'],
+          expected,
+        );
+        expect((await live.getMessage('answer'))!.content, raw);
+        final again = await merge();
+        expect(again.importedConversations, 0);
+        expect(again.remappedConversationIds, first.remappedConversationIds);
+        await live.updateMessage(reply.copyWith(content: 'my local edit'));
+        final third = await merge();
+        final other = third.remappedConversationIds['a-link']!;
+        expect(other, isNot(copy));
+        expect(third.remappedConversationIds['z-owner'], owner);
+        expect((await live.getMessage(reply.id))!.content, 'my local edit');
+        expect(
+          (await live.getMessage(
+            (await live.getMessageIds(other)).single,
+          ))!.content,
+          expected,
+        );
+      },
+    );
+
+    test(
+      'a queued child with an owner link only in its brief deduplicates on a second restore',
+      () async {
+        const brief = '[parent](kelivo://chat/parent/outputs/report.txt)';
+        final at = DateTime.utc(2026, 12, 10);
+        for (final repo in [live, source]) {
+          await putConversation(
+            repo,
+            conversationId: 'parent',
+            title: 'Parent',
+            messageId: 'origin',
+            content: identical(repo, live) ? 'local' : 'backup',
+          );
+          await repo.putMigrationBatch(
+            conversations: [
+              Conversation(
+                id: 'queued',
+                title: 'Child',
+                createdAt: at,
+                updatedAt: at,
+                messageIds: const [],
+                extras: const {
+                  'subagent': {
+                    'parent': 'parent',
+                    'message': 'origin',
+                    'group': 'origin',
+                    'status': 'queued',
+                    'shareParentFiles': true,
+                    'brief': brief,
+                  },
+                },
+              ),
+            ],
+            messages: const [],
+            toolEventsByMessageId: const {},
+            geminiSignaturesByMessageId: const {},
+          );
+        }
+        await source.close();
+        sourceClosed = true;
+        final first = await live.mergeBackupSnapshot(sourceFile);
+        final parent = first.remappedConversationIds['parent']!;
+        final child = first.remappedConversationIds['queued']!;
+        expect(
+          (await live.getConversation(child))!.extras['subagent']['brief'],
+          brief.replaceFirst('/parent/', '/$parent/'),
+        );
+        expect(
+          (await live.getConversation('queued'))!.extras['subagent']['brief'],
+          brief,
+        );
+        final again = await live.mergeBackupSnapshot(sourceFile);
+        expect(again.remappedConversationIds, first.remappedConversationIds);
+        expect(again.importedConversations, 0);
+      },
+    );
+
+    test(
+      'retains deterministic conflict IDs across fingerprint pages',
+      () async {
+        final instant = DateTime.utc(2026, 8, 7, 12);
+        final ids = List.generate(37, (i) => 'page-$i');
+        for (final repo in [live, source]) {
+          await repo.putMigrationBatch(
+            conversations: [
+              Conversation(
+                id: 'paged',
+                title: '分页',
+                createdAt: instant,
+                updatedAt: instant,
+                messageIds: ids,
+                versionSelections: {ids.last: 0},
+              ),
+            ],
+            messages: [
+              for (final (index, id) in ids.indexed)
+                (
+                  message: ChatMessage(
+                    id: id,
+                    conversationId: 'paged',
+                    timestamp: instant,
+                    role: 'assistant',
+                    content: index == 33 && identical(repo, live)
+                        ? 'local edit'
+                        : '正文😀 "$id"',
+                    reasoningText: index == 16
+                        ? 'first line\nsecond line'
+                        : null,
+                  ),
+                  messageOrder: index * 2,
+                ),
+            ],
+            toolEventsByMessageId: {
+              ids[17]: [
+                {'id': 'tool', 'value': 'a"b'},
+              ],
+            },
+            geminiSignaturesByMessageId: {ids[34]: 'signed'},
+          );
+        }
+        await source.close();
+        sourceClosed = true;
+        final first = await live.mergeBackupSnapshot(sourceFile);
+        final remapped = first.remappedConversationIds['paged'];
+        // Previously imported conflicts must still resolve to this exact ID.
+        expect(remapped, 'merge-f3ddb40c9a609871d237693575d571cd');
+        final again = await live.mergeBackupSnapshot(sourceFile);
+        expect(again.remappedConversationIds['paged'], remapped);
+        expect(again.deduplicatedConversations, 1);
+        expect(await live.getMessageIds(remapped!), hasLength(ids.length));
+      },
+    );
+
+    test(
       'inline quotes follow remapped source revisions and repeated imports deduplicate',
       () async {
         await putConversation(
@@ -290,11 +661,125 @@ void main() {
       },
     );
 
+    test(
+      'double-encoded legacy message extras retain quotes and timeline offsets when file owners collide',
+      () async {
+        const prefix = '[report](kelivo://chat/owner/outputs/report.txt) ';
+        final at = DateTime.utc(2026, 8, 7);
+        await putConversation(
+          live,
+          conversationId: 'owner',
+          title: 'Local',
+          messageId: 's',
+          content: 'local',
+        );
+        await source.putMigrationBatch(
+          conversations: [
+            Conversation(
+              id: 'owner',
+              title: 'Imported',
+              messageIds: const ['s', 'q'],
+              createdAt: at,
+              updatedAt: at,
+            ),
+          ],
+          messages: [
+            (
+              message: ChatMessage(
+                id: 's',
+                conversationId: 'owner',
+                role: 'assistant',
+                content: '${prefix}selected',
+                timestamp: at,
+                reasoningSegmentsJson: jsonEncode({
+                  'contentSplits': {
+                    'offsets': [prefix.length],
+                  },
+                }),
+              ),
+              messageOrder: 0,
+            ),
+            (
+              message: ChatMessage(
+                id: 'q',
+                conversationId: 'owner',
+                role: 'user',
+                content: 'Explain \uFFFC',
+                timestamp: at,
+                quotes: [
+                  QuoteRef(
+                    id: 'quote',
+                    messageId: 's',
+                    start: prefix.length,
+                    end: prefix.length + 8,
+                    text: 'selected',
+                    model: null,
+                    createdAt: at,
+                  ),
+                ],
+              ),
+              messageOrder: 1,
+            ),
+          ],
+          toolEventsByMessageId: const {},
+          geminiSignaturesByMessageId: const {},
+        );
+        await source.close();
+        sourceClosed = true;
+        final raw = sqlite.sqlite3.open(sourceFile.path);
+        try {
+          raw.execute(
+            'UPDATE message_rows SET extras_json=json_quote(extras_json)',
+          );
+          expect(
+            raw
+                .select(
+                  "SELECT count(*) AS n FROM message_rows WHERE json_type(extras_json)='text'",
+                )
+                .single['n'],
+            2,
+          );
+        } finally {
+          raw.close();
+        }
+        final first = await live.mergeBackupSnapshot(sourceFile);
+        final owner = first.remappedConversationIds['owner']!;
+        final replies = await live.getMessagesByIds(
+          await live.getMessageIds(owner),
+        );
+        final original = replies.firstWhere(
+          (reply) => reply.role == 'assistant',
+        );
+        final quote = replies
+            .firstWhere((reply) => reply.role == 'user')
+            .quotes
+            .single;
+        expect(quote.messageId, original.id);
+        expect(
+          original.content,
+          '${prefix.replaceFirst('/owner/', '/$owner/')}selected',
+        );
+        expect(original.content.substring(quote.start, quote.end), 'selected');
+        expect(
+          jsonDecode(
+            original.reasoningSegmentsJson!,
+          )['contentSplits']['offsets'],
+          [quote.start],
+        );
+        expect(
+          (await live.mergeBackupSnapshot(sourceFile)).importedConversations,
+          0,
+        );
+      },
+    );
+
     for (final sourceId in ['a-source', 'z-source']) {
       for (final alreadyImported in [false, true]) {
         test(
           'cross-conversation quote remaps source $sourceId, deduplicated=$alreadyImported',
           () async {
+            final prefix =
+                '[file](kelivo://chat/$sourceId/outputs/report.txt) ';
             await putConversation(
               live,
               conversationId: sourceId,
@@ -307,7 +792,7 @@ void main() {
               conversationId: sourceId,
               title: 'Backup source',
               messageId: 's',
-              content: 'backup text',
+              content: '${prefix}backup text',
             );
             if (alreadyImported) {
               await source.close();
@@ -320,8 +805,8 @@ void main() {
             final quote = QuoteRef(
               id: 'q',
               messageId: 's',
-              start: 0,
-              end: 6,
+              start: prefix.length,
+              end: prefix.length + 6,
               text: 'backup',
               model: 'Model',
               createdAt: DateTime.utc(2026),
@@ -361,11 +846,16 @@ void main() {
             final imported = (await live.getMessage('q-message'))!;
             expect(target.id, isNot('s'));
             expect(imported.quotes.single.messageId, target.id);
+            final selection = imported.quotes.single;
+            expect(
+              target.content.substring(selection.start, selection.end),
+              selection.text,
+            );
             expect(
               (await live.getMessage(
                 imported.quotes.single.messageId,
               ))!.content,
-              'backup text',
+              '${prefix.replaceFirst('/$sourceId/', '/${sourceChat.id}/')}backup text',
             );
             final repeat = await live.mergeBackupSnapshot(sourceFile);
             expect(repeat.importedConversations, 0);
@@ -374,6 +864,50 @@ void main() {
         );
       }
     }
+
+    test(
+      'first merge rolls back a legacy clear beyond the last group',
+      () async {
+        for (final id in ['a-valid', 'b-invalid']) {
+          await source.putMigrationBatch(
+            conversations: [
+              Conversation(
+                id: id,
+                title: id,
+                truncateIndex: id == 'a-valid' ? 1 : 2,
+                messageIds: ['$id-message'],
+              ),
+            ],
+            messages: [
+              (
+                message: ChatMessage(
+                  id: '$id-message',
+                  role: 'user',
+                  content: 'one',
+                  conversationId: id,
+                ),
+                messageOrder: 0,
+              ),
+            ],
+            toolEventsByMessageId: const {},
+            geminiSignaturesByMessageId: const {},
+          );
+        }
+        await source.close();
+        sourceClosed = true;
+        await expectLater(
+          live.mergeBackupSnapshot(sourceFile),
+          throwsA(
+            isA<StateError>().having(
+              (e) => e.message,
+              'message',
+              'context_boundary_missing',
+            ),
+          ),
+        );
+        expect(await live.getAllConversations(), isEmpty);
+      },
+    );
 
     test('无冲突 conversation 原 ID 导入且 order/关联数据完整', () async {
       await putConversation(

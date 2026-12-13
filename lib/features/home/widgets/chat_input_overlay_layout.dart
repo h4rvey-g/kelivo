@@ -9,10 +9,12 @@ class ChatInputOverlayLayout extends StatelessWidget {
     this.topBackground,
     this.foreground,
     this.backgroundImageActive = false,
+    this.editingUserMessage = false,
+    this.bottomFadeHeight = 180,
   });
 
   static const double _topOverlayTailHeight = 16;
-  static const double _bottomOverlayFadeHeight = 180;
+  final double bottomFadeHeight;
   // Leaves room for badges riding 12px above the composer's top edge.
   static const double _bottomOverlayTopGap = 12;
 
@@ -22,6 +24,7 @@ class ChatInputOverlayLayout extends StatelessWidget {
   final Widget? topBackground;
   final Widget? foreground;
   final bool backgroundImageActive;
+  final bool editingUserMessage;
 
   @override
   Widget build(BuildContext context) {
@@ -43,7 +46,7 @@ class ChatInputOverlayLayout extends StatelessWidget {
           0.0,
           size.height,
         );
-        final bottomHeight = _bottomOverlayFadeHeight.clamp(0.0, size.height);
+        final bottomHeight = bottomFadeHeight.clamp(0.0, size.height);
 
         return Stack(
           children: [
@@ -99,9 +102,9 @@ class ChatInputOverlayLayout extends StatelessWidget {
                       backgroundSize: backgroundSize,
                       shaderRect: Rect.fromLTWH(
                         0,
-                        bottomHeight - _bottomOverlayFadeHeight,
+                        bottomHeight - bottomFadeHeight,
                         size.width,
-                        _bottomOverlayFadeHeight,
+                        bottomFadeHeight,
                       ),
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
@@ -116,12 +119,12 @@ class ChatInputOverlayLayout extends StatelessWidget {
                       child: topBackground!,
                     )
                   else if (!backgroundImageActive)
-                    const Positioned(
+                    Positioned(
                       left: 0,
                       right: 0,
                       bottom: 0,
-                      height: _bottomOverlayFadeHeight,
-                      child: _BottomOverlayFade(),
+                      height: bottomFadeHeight,
+                      child: const _BottomOverlayFade(),
                     ),
                   if (foreground != null) Positioned.fill(child: foreground!),
                 ],
@@ -133,7 +136,14 @@ class ChatInputOverlayLayout extends StatelessWidget {
               top: topInset + _bottomOverlayTopGap,
               child: Align(
                 alignment: Alignment.bottomCenter,
-                child: bottomOverlay,
+                // Keep clicks in the composer's padding, including the gap
+                // above the keyboard, from cancelling an in-progress edit.
+                child: Listener(
+                  behavior: editingUserMessage
+                      ? HitTestBehavior.opaque
+                      : HitTestBehavior.deferToChild,
+                  child: bottomOverlay,
+                ),
               ),
             ),
             // SafeArea padding is not hit-testable. Keep gestures starting there
@@ -176,30 +186,36 @@ class _BackgroundOverlay extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Cover the clip by an extra physical pixel on each side. A fractional
+    // layer position can otherwise leave an unmasked row of wallpaper.
+    final pixel = 1 / MediaQuery.devicePixelRatioOf(context);
+    final gradientBounds = shaderRect.shift(Offset(pixel, pixel));
     return Positioned.fromRect(
-      rect: rect,
+      rect: rect.inflate(pixel),
       child: IgnorePointer(
         key: overlayKey,
         child: RepaintBoundary(
           child: ShaderMask(
             blendMode: BlendMode.dstIn,
-            shaderCallback: (_) => gradient.createShader(shaderRect),
-            // Clip inside the mask so its offscreen layer's child paint bounds
-            // also stay within the strip, despite the overflowing artwork.
-            child: ClipRect(
-              // Cover messages even while an image is loading or has alpha.
-              // For opaque wallpaper this adds no visible tint.
-              child: ColoredBox(
-                color: Theme.of(context).colorScheme.surface,
-                child: OverflowBox(
-                  alignment: Alignment.topLeft,
-                  minWidth: backgroundSize.width,
-                  maxWidth: backgroundSize.width,
-                  minHeight: backgroundSize.height,
-                  maxHeight: backgroundSize.height,
-                  child: Transform.translate(
-                    offset: -rect.topLeft,
-                    child: child,
+            shaderCallback: (_) => gradient.createShader(gradientBounds),
+            child: Padding(
+              padding: EdgeInsets.all(pixel),
+              // Bound the offscreen layer to the strip despite the overflowing artwork.
+              child: ClipRect(
+                // Cover messages even while an image is loading or has alpha.
+                // For opaque wallpaper this adds no visible tint.
+                child: ColoredBox(
+                  color: Theme.of(context).colorScheme.surface,
+                  child: OverflowBox(
+                    alignment: Alignment.topLeft,
+                    minWidth: backgroundSize.width,
+                    maxWidth: backgroundSize.width,
+                    minHeight: backgroundSize.height,
+                    maxHeight: backgroundSize.height,
+                    child: Transform.translate(
+                      offset: -rect.topLeft,
+                      child: child,
+                    ),
                   ),
                 ),
               ),

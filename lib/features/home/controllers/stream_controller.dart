@@ -1,7 +1,10 @@
+import '../../../core/services/api/request_tool_declarations.dart';
+import '../../../core/services/subagent/delegation.dart';
 import '../../../core/services/api/request_image_context.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/material.dart';
 import '../../../core/models/chat_message.dart';
 import '../../../core/models/message_part.dart';
@@ -12,6 +15,7 @@ import '../../../core/services/api/stream/stream_chunk.dart';
 import '../../../core/services/api/stream/stream_chunk_handler.dart';
 import 'assistant_part_snapshots.dart';
 import '../../../core/services/api/stream/stream_text_buffer.dart';
+import '../../../core/services/workspace/workspace_tool_preview.dart';
 import '../../chat/widgets/chat_message_widget.dart';
 import '../../chat/utils/tool_event_deduplication.dart';
 import '../../../utils/markdown_media_sanitizer.dart';
@@ -160,9 +164,23 @@ class StreamController {
   final Map<String, _StreamSmoothState> _streamSmoothStates =
       <String, _StreamSmoothState>{};
   bool _presentationEnabled = true;
+  final _subtaskViews = <Object, String>{};
 
   bool _isPresented(String conversationId) =>
-      _presentationEnabled && getCurrentConversationId() == conversationId;
+      (_presentationEnabled && getCurrentConversationId() == conversationId) ||
+      _subtaskViews.containsValue(conversationId);
+
+  /// A visible transcript can stream alongside the main chat on desktop or
+  /// in place of the covered home route on mobile.
+  void setSubtaskView(Object view, String? conversationId) {
+    if (_subtaskViews[view] == conversationId) return;
+    if (conversationId == null) {
+      _subtaskViews.remove(view);
+    } else {
+      _subtaskViews[view] = conversationId;
+    }
+    refreshPresentation();
+  }
 
   /// Pause presentation while the home route/app is hidden; ingestion continues.
   void setPresentationEnabled(bool enabled) {
@@ -611,13 +629,16 @@ class StreamController {
     state.reasoningDirty = false;
     state.reasoningActivityDirty = false;
     state.partsDirty = false;
-    state.updateMessageInList?.call(
-      messageId,
-      state.targetContent,
-      state.totalTokens,
-    );
-    onMessagePresented?.call(messageId);
-    onStreamTick?.call();
+    if (_presentationEnabled &&
+        getCurrentConversationId() == state.conversationId) {
+      state.updateMessageInList?.call(
+        messageId,
+        state.targetContent,
+        state.totalTokens,
+      );
+      onMessagePresented?.call(messageId);
+      onStreamTick?.call();
+    }
   }
 
   /// Let the smooth-stream buffer catch up before the reply is finalized.
@@ -917,6 +938,7 @@ class StreamController {
         arguments: call.arguments,
         metadata: call.metadata,
         loading: true,
+        inputStreaming: chunk is ToolCallStart,
       );
       _storeToolPart(
         state,
@@ -943,6 +965,53 @@ class StreamController {
       if (call.metadata != null && call.metadata!.isNotEmpty)
         'metadata': call.metadata,
     });
+  }
+
+  /// Show a workspace step's title, and a command as it is typed, while the
+  /// call's arguments still stream.
+  void handleToolCallDelta(String id, StreamingState state) {
+    final previous = _toolParts[state.messageId];
+    if (previous == null) return;
+    final index = state._toolIndex.lookup(previous, id);
+    if (index == null || index < 0) return;
+    final current = previous[index];
+    if (!current.loading) return;
+    // Some OpenAI-compatible streams send the call id first and the tool's
+    // name in a later event.
+    final name = current.toolName.isNotEmpty
+        ? current.toolName
+        : (state.pendingToolNames[id] ?? '');
+    final preview = name == 'delegate'
+        ? state.partsHandler.delegatePreview(id)
+        : workspaceToolPreviewArguments(
+            name,
+            state.partsHandler.toolInputHead(id),
+          );
+    if (name == current.toolName &&
+        (preview == null || mapEquals(preview, current.arguments))) {
+      return;
+    }
+    _storeToolPart(
+      state,
+      previous,
+      index,
+      index,
+      ToolUIPart(
+        id: current.id,
+        toolName: name,
+        arguments: preview ?? current.arguments,
+        metadata: current.metadata,
+        loading: true,
+        inputStreaming: true,
+      ),
+    );
+    _toolPartsChanged(
+      state.messageId,
+      state.conversationId,
+      state.contentSplitOffsets,
+      state.reasoningCountAtSplit,
+      state.toolCountAtSplit,
+    );
   }
 
   /// Process a tool-result [StreamChunk] (local result, server tool, or citations).
@@ -1529,32 +1598,7 @@ class StreamController {
       _reasoning[messageId] = rd;
     }
 
-    // Restore tool events
-    try {
-      final events = dedupeToolEvents(getToolEventsFromDb(messageId));
-      if (events.isNotEmpty) {
-        _toolParts[messageId] = ToolPartSnapshot(
-          events
-              .map(
-                (e) => ToolUIPart(
-                  id: (e['id'] ?? '').toString(),
-                  toolName: (e['name'] ?? '').toString(),
-                  arguments:
-                      (e['arguments'] as Map?)?.cast<String, dynamic>() ??
-                      const <String, dynamic>{},
-                  content: (e['content']?.toString().isNotEmpty == true)
-                      ? e['content'].toString()
-                      : null,
-                  metadata: e['metadata'] is Map
-                      ? Map<String, dynamic>.from(e['metadata'] as Map)
-                      : null,
-                  loading: !(e['content']?.toString().isNotEmpty == true),
-                ),
-              )
-              .toList(),
-        );
-      }
-    } catch (_) {}
+    restoreToolParts(messageId, getToolEventsFromDb);
 
     // Restore reasoning segments (single JSON decode shared by all views)
     final payload = _decodedReasoningPayloadFor(
@@ -1595,6 +1639,38 @@ class StreamController {
     }
   }
 
+  /// Rebuild a finished tool card without resetting reasoning expansion or scroll state.
+  void restoreToolParts(
+    String messageId,
+    List<Map<String, dynamic>> Function(String) readEvents,
+  ) {
+    try {
+      final events = dedupeToolEvents(readEvents(messageId));
+      if (events.isNotEmpty) {
+        _toolParts[messageId] = ToolPartSnapshot(
+          events
+              .map(
+                (e) => ToolUIPart(
+                  id: (e['id'] ?? '').toString(),
+                  toolName: (e['name'] ?? '').toString(),
+                  arguments:
+                      (e['arguments'] as Map?)?.cast<String, dynamic>() ??
+                      const <String, dynamic>{},
+                  content: (e['content']?.toString().isNotEmpty == true)
+                      ? e['content'].toString()
+                      : null,
+                  metadata: e['metadata'] is Map
+                      ? Map<String, dynamic>.from(e['metadata'] as Map)
+                      : null,
+                  loading: !(e['content']?.toString().isNotEmpty == true),
+                ),
+              )
+              .toList(),
+        );
+      }
+    } catch (_) {}
+  }
+
   _DecodedReasoningPayload _decodedReasoningPayloadFor(
     String messageId,
     String? json,
@@ -1613,6 +1689,7 @@ class StreamController {
 
   /// Dispose of all resources.
   void dispose() {
+    _subtaskViews.clear();
     _cancelAllTimers();
     streamingContentNotifier.dispose();
   }
@@ -1637,6 +1714,7 @@ class GenerationContext {
     required this.settings,
     required this.config,
     required this.toolDefs,
+    this.delegationModels = const {},
     this.onToolCall,
     this.extraHeaders,
     this.extraBody,
@@ -1665,6 +1743,7 @@ class GenerationContext {
   final SettingsProvider settings;
   final ProviderConfig config;
   final List<Map<String, dynamic>> toolDefs;
+  final Map<String, SubagentModel> delegationModels;
   final ToolCallHandler? onToolCall;
   final Map<String, String>? extraHeaders;
   final Map<String, dynamic>? extraBody;
@@ -1715,13 +1794,17 @@ class _StreamingToolIndex {
 
 /// State object for streaming message generation.
 class StreamingState {
+  RequestToolDeclarations? appControlDeclarations;
+  VoidCallback? stopWatchingProfileAccess;
   StreamingState(this.ctx, {this.responsesTurnPrefix, this.claudeTurnPrefix})
-    : _content = StreamTextBuffer(ctx.assistantMessage.content),
-      totalTokens = ctx.assistantMessage.totalTokens ?? 0,
+    : totalTokens = ctx.assistantMessage.totalTokens ?? 0,
       firstResponseMs = ctx.assistantMessage.firstResponseMs,
       firstTokenMs = ctx.assistantMessage.firstTokenMs,
-      _previousUsage = ctx.assistantMessage.tokenUsage,
-      partsHandler = StreamChunkHandler(seed: ctx.assistantMessage.parts);
+      _previousUsage = ctx.assistantMessage.requestCount == 1
+          ? ctx.assistantMessage.tokenUsage.withInferredSplit()
+          : ctx.assistantMessage.tokenUsage,
+      partsHandler = StreamChunkHandler(seed: ctx.assistantMessage.parts)
+        ..arrivalText = ctx.assistantMessage.content;
 
   final GenerationContext ctx;
   final _toolIndex = _StreamingToolIndex();
@@ -1729,16 +1812,47 @@ class StreamingState {
   /// Immutable native history already owned by this message before resuming.
   final String? responsesTurnPrefix;
   final String? claudeTurnPrefix;
-  final StreamTextBuffer _content;
-  String get fullContentRaw => _content.value;
-  set fullContentRaw(String text) => _content.value = text;
-  bool get hasContent => !_content.isEmpty;
-  void appendContent(String delta) => _content.add(delta);
+  String get fullContentRaw => partsHandler.arrivalText;
+  set fullContentRaw(String text) => partsHandler.arrivalText = text;
+  bool get hasContent => partsHandler.hasArrivalText;
+
+  void handleChunk(StreamChunk chunk) =>
+      partsHandler.handle(chunk, captureArrivalText: !finishHandled);
+
   int totalTokens;
-  TokenUsage? usage;
+  TokenUsage? get usage {
+    final current = partsHandler.usage;
+    return current != null && current.hasReportedTokens
+        ? current.withInferredSplit()
+        : null;
+  }
+
   final TokenUsage _previousUsage;
+  List<TokenUsage> get requestUsages {
+    final previous = ctx.assistantMessage;
+    final completed = partsHandler.completedRequests;
+    final hasPrevious = _previousUsage.totalTokens > 0;
+    if (!hasPrevious && completed.isEmpty) return const [];
+    // A continuation may start from a message without request boundaries.
+    // Never count that older aggregate as one long prompt.
+    if (hasPrevious &&
+        previous.requestUsages.isEmpty &&
+        previous.requestCount != 1) {
+      return const [];
+    }
+    final requests = [
+      if (previous.requestUsages.isNotEmpty)
+        ...previous.requestUsages
+      else if (hasPrevious)
+        _previousUsage,
+      ...completed,
+      if (usage case final current?) current,
+    ];
+    return requests.length > 1 ? requests : const [];
+  }
+
   TokenUsage? get totalUsage {
-    final current = partsHandler.totalUsage ?? usage;
+    final current = partsHandler.totalUsage;
     // Answering a tool question can resume the same persisted message.
     return _previousUsage.hasReportedTokens
         ? _previousUsage + (current ?? const TokenUsage())
@@ -1753,7 +1867,21 @@ class StreamingState {
   bool finishHandled = false;
   bool terminalPersisted = false;
   bool titleQueued = false;
-  bool requestDispatched = false;
+  int _dispatchedRequests = 0;
+  bool get requestDispatched => _dispatchedRequests > 0;
+  void recordRequestDispatch() {
+    _dispatchedRequests++;
+    partsHandler.startRequest();
+  }
+
+  int? get requestCount {
+    final previous = ctx.assistantMessage.requestCount;
+    // Resuming a historical reply cannot recover its earlier request count.
+    if (ctx.isContinuation && previous == null) return null;
+    if (_dispatchedRequests == 0) return previous;
+    return (previous ?? 0) + _dispatchedRequests;
+  }
+
   DateTime? requestStartedAt;
   DateTime? requestFinishedAt;
   int? firstResponseMs;
@@ -1778,7 +1906,14 @@ class StreamingState {
 
   /// Capture arrival before queued database work or UI updates can delay it.
   void recordStreamArrival(StreamChunk chunk) {
-    if (requestFinishedAt != null || !ctx.streamOutput) return;
+    if (requestFinishedAt != null) return;
+    if (chunk is Usage) {
+      // Dispatch callbacks can run while the previous request's UI events are
+      // queued. Record usage on arrival so it belongs to the right request.
+      partsHandler.handle(chunk);
+      totalTokens = totalUsage?.totalTokens ?? 0;
+    }
+    if (!ctx.streamOutput) return;
     final receivedAt = DateTime.now();
     if (chunk is ReasoningStart) {
       reasoningReceivedAt.putIfAbsent(chunk.id, () => receivedAt);

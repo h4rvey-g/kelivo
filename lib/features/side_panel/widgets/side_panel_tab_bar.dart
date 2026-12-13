@@ -4,7 +4,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:lucide_icons_flutter/lucide_icons.dart';
 import 'package:path/path.dart' as p;
+import 'package:provider/provider.dart';
 
+import '../../../core/services/chat/chat_service.dart';
+import '../../subagent/subagent_avatar.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../desktop/widgets/desktop_pointer_surface.dart';
 import '../../../shared/widgets/ios_tactile.dart';
@@ -18,6 +21,7 @@ String sidePanelTabTitle(SidePanelTab tab, AppLocalizations l) => switch (tab) {
   PinnedTab(kind: SidePanelTabKind.topics) => l.sidePanelTopics,
   PinnedTab() => l.sidePanelFiles,
   PreviewTab() => p.basename(tab.path),
+  SubagentTab() => tab.title,
   WebTab() =>
     tab.page?.title.isNotEmpty == true
         ? tab.page!.title
@@ -32,6 +36,14 @@ class SidePanelTabIcon extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final value = tab;
+    if (value is SubagentTab) {
+      final child = context.read<ChatService?>()?.getConversation(
+        value.childId,
+      );
+      return child == null
+          ? const GeneralSubagentAvatar(size: 17)
+          : subagentAvatar(context, child, 17);
+    }
     if (value is WebTab) {
       return SizedBox.square(
         dimension: 16,
@@ -352,16 +364,23 @@ class SidePanelIconButton extends StatelessWidget {
     required this.icon,
     required this.label,
     this.onTap,
+    this.color,
+    this.focusNode,
   });
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
+  final Color? color;
+  final FocusNode? focusNode;
   @override
   Widget build(BuildContext context) => Tooltip(
     message: label,
     child: IosIconButton(
       icon: icon,
       semanticLabel: label,
+      enabled: onTap != null,
+      color: color,
+      focusNode: focusNode,
       size: 14,
       minSize: 24,
       padding: const EdgeInsets.all(4),
@@ -489,7 +508,24 @@ class _TabButtonState extends State<_TabButton> {
                         ? MainAxisAlignment.center
                         : MainAxisAlignment.start,
                     children: [
-                      SidePanelTabIcon(tab: widget.tab),
+                      if (widget.tab case PreviewTab(editing: final session?))
+                        ListenableBuilder(
+                          listenable: session,
+                          builder: (context, _) => session.dirty
+                              ? Tooltip(
+                                  message: AppLocalizations.of(
+                                    context,
+                                  )!.workspaceEditorUnsaved,
+                                  child: Icon(
+                                    LucideIcons.circleSmall,
+                                    size: 15,
+                                    color: cs.primary,
+                                  ),
+                                )
+                              : SidePanelTabIcon(tab: widget.tab),
+                        )
+                      else
+                        SidePanelTabIcon(tab: widget.tab),
                       if (!tight) const SizedBox(width: 4),
                       Flexible(
                         fit: widget.tab.pinned ? FlexFit.loose : FlexFit.tight,

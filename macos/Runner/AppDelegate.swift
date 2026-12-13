@@ -7,6 +7,9 @@ class AppDelegate: FlutterAppDelegate {
   private var sparkleUpdateController: SparkleUpdateController?
   private var loginLaunch: Bool?
   private var launchCallbacks: [(Bool) -> Void] = []
+  private var defaultsObserver: NSObjectProtocol?
+  private var appearanceObserver: NSKeyValueObservation?
+  private var usingDarkDockIcon = false
 
   func registerSparkleUpdateChannel(binaryMessenger: FlutterBinaryMessenger) {
     let controller = sparkleUpdateController ?? SparkleUpdateController()
@@ -21,6 +24,27 @@ class AppDelegate: FlutterAppDelegate {
     loginLaunch = launchedAtLogin
     for callback in launchCallbacks { callback(launchedAtLogin) }
     launchCallbacks.removeAll()
+
+    defaultsObserver = NotificationCenter.default.addObserver(
+      forName: UserDefaults.didChangeNotification, object: UserDefaults.standard, queue: .main
+    ) { [weak self] _ in self?.updateDockIcon() }
+    appearanceObserver = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) {
+      [weak self] _, _ in self?.updateDockIcon()
+    }
+  }
+
+  deinit {
+    if let defaultsObserver { NotificationCenter.default.removeObserver(defaultsObserver) }
+  }
+
+  private func updateDockIcon() {
+    // SharedPreferences stores BusinessKeyRegistry's device-local key with a flutter. prefix.
+    let followsAppearance = UserDefaults.standard.bool(forKey: "flutter.macos_dock_icon_follows_appearance_v1")
+    let useDarkIcon = followsAppearance
+      && NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    guard useDarkIcon != usingDarkDockIcon else { return }
+    usingDarkDockIcon = useDarkIcon
+    NSApp.applicationIconImage = useDarkIcon ? NSImage(named: "DockIconDark") : nil
   }
 
   func readLoginLaunch(_ completion: @escaping (Bool) -> Void) {
@@ -65,6 +89,7 @@ private protocol SparkleAutomaticUserDriverDelegate: AnyObject {
     totalBytes: UInt64?
   )
   func failUpdate(message: String)
+  func downloadReady()
   func finishUpdate()
 }
 
@@ -73,6 +98,8 @@ private final class SparkleAutomaticUserDriver: NSObject, SPUUserDriver {
 
   private var receivedBytes: UInt64 = 0
   private var totalBytes: UInt64?
+  var cancellation: (() -> Void)?
+  var installChoice: ((SPUUserUpdateChoice) -> Void)?
 
   func resetProgress() {
     receivedBytes = 0
@@ -92,6 +119,7 @@ private final class SparkleAutomaticUserDriver: NSObject, SPUUserDriver {
   }
 
   func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {
+    self.cancellation = cancellation
     delegate?.emitProgress(
       phase: "preparing",
       receivedBytes: 0,
@@ -104,6 +132,11 @@ private final class SparkleAutomaticUserDriver: NSObject, SPUUserDriver {
     state: SPUUserUpdateState,
     reply: @escaping (SPUUserUpdateChoice) -> Void
   ) {
+    cancellation = nil
+    guard let expectedVersion = delegate?.expectedVersion else {
+      reply(.dismiss)
+      return
+    }
     guard !appcastItem.isInformationOnlyUpdate else {
       delegate?.failUpdate(
         message: "This release cannot be installed automatically."
@@ -112,8 +145,7 @@ private final class SparkleAutomaticUserDriver: NSObject, SPUUserDriver {
       return
     }
 
-    if let expectedVersion = delegate?.expectedVersion,
-       appcastItem.displayVersionString != expectedVersion {
+    if appcastItem.displayVersionString != expectedVersion {
       delegate?.failUpdate(
         message: "The update feed does not match version \(expectedVersion)."
       )
@@ -145,6 +177,7 @@ private final class SparkleAutomaticUserDriver: NSObject, SPUUserDriver {
   }
 
   func showDownloadInitiated(cancellation: @escaping () -> Void) {
+    self.cancellation = cancellation
     resetProgress()
     delegate?.emitProgress(
       phase: "downloading",
@@ -174,6 +207,7 @@ private final class SparkleAutomaticUserDriver: NSObject, SPUUserDriver {
   }
 
   func showDownloadDidStartExtractingUpdate() {
+    cancellation = nil
     delegate?.emitProgress(
       phase: "preparing",
       receivedBytes: receivedBytes,
@@ -192,12 +226,14 @@ private final class SparkleAutomaticUserDriver: NSObject, SPUUserDriver {
   func showReady(
     toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void
   ) {
-    delegate?.emitProgress(
-      phase: "installing",
-      receivedBytes: receivedBytes,
-      totalBytes: totalBytes
-    )
-    reply(.install)
+    guard delegate?.expectedVersion != nil else {
+      // At this stage dismiss can still install on exit; skip cancels this attempt.
+      reply(.skip)
+      return
+    }
+    // Flutter asks about active replies before authorizing a relaunch.
+    installChoice = reply
+    delegate?.downloadReady()
   }
 
   func showInstallingUpdate(
@@ -281,7 +317,27 @@ private final class SparkleUpdateController:
   }
 
   private func handle(call: FlutterMethodCall, result: @escaping FlutterResult) {
-    guard call.method == "installAvailableUpdate" else {
+    if call.method == "cancelDownload" {
+      let cancel = userDriver.cancellation
+      let choice = userDriver.installChoice
+      let pending = takePendingResult()
+      cancel?()
+      choice?(.skip)
+      pending?(FlutterError(code: "cancelled", message: nil, details: nil))
+      result(nil)
+      return
+    }
+    if call.method == "installUpdate" {
+      guard let choice = userDriver.installChoice, pendingResult == nil else {
+        result(FlutterError(code: "not_ready", message: nil, details: nil))
+        return
+      }
+      userDriver.installChoice = nil
+      pendingResult = result
+      choice(.install)
+      return
+    }
+    guard call.method == "downloadUpdate" else {
       result(FlutterMethodNotImplemented)
       return
     }
@@ -295,7 +351,7 @@ private final class SparkleUpdateController:
       )
       return
     }
-    guard pendingResult == nil, updater.canCheckForUpdates else {
+    guard expectedVersion == nil, updater.canCheckForUpdates else {
       result(
         FlutterError(
           code: "updater_busy",
@@ -351,6 +407,12 @@ private final class SparkleUpdateController:
     )
   }
 
+  func downloadReady() {
+    let result = pendingResult
+    pendingResult = nil
+    result?(nil)
+  }
+
   func finishUpdate() {
     takePendingResult()?(nil)
   }
@@ -359,6 +421,8 @@ private final class SparkleUpdateController:
     let result = pendingResult
     pendingResult = nil
     expectedVersion = nil
+    userDriver.installChoice = nil
+    userDriver.cancellation = nil
     return result
   }
 }

@@ -1,3 +1,13 @@
+import 'package:uuid/uuid.dart';
+
+// Unicode Emoji (UTS #51) defines country flags as pairs of regional
+// indicators and regional flags as black-flag tag sequences.
+final _flagEmojiPattern = RegExp(
+  r'^(?:[\u{1F1E6}-\u{1F1FF}]{2}|'
+  r'\u{1F3F4}[\u{E0030}-\u{E0039}\u{E0061}-\u{E007A}]{3,30}\u{E007F})$',
+  unicode: true,
+);
+
 class LanguageOption {
   const LanguageOption({
     required this.code,
@@ -6,10 +16,28 @@ class LanguageOption {
     required this.flag,
   });
 
+  factory LanguageOption.custom(String name, {String flag = '', String? code}) {
+    final label = name.trim();
+    final symbol = flag.trim();
+    return LanguageOption(
+      code: code ?? 'custom:${const Uuid().v4()}',
+      displayName: label,
+      nativeName: label,
+      flag: symbol.isNotEmpty && isValidCustomFlag(symbol) ? symbol : '🌐',
+    );
+  }
+
   final String code;
   final String displayName;
   final String nativeName;
   final String flag;
+
+  bool get isCustom => code.startsWith('custom:');
+
+  static bool isValidCustomFlag(String flag) {
+    final symbol = flag.trim();
+    return symbol.isEmpty || _flagEmojiPattern.hasMatch(symbol);
+  }
 }
 
 const supportedLanguages = [
@@ -106,3 +134,28 @@ LanguageOption standaloneTranslationLanguage(
       (isChinese ? null : byCode['en']) ??
       languages.first;
 }
+
+LanguageOption selectionTranslationLanguage(
+  List<LanguageOption> languages,
+  String preferred,
+) =>
+    languages.where((language) => language.code == preferred).firstOrNull ??
+    languages
+        .where(
+          (language) =>
+              language.displayName == preferred ||
+              language.nativeName == preferred,
+        )
+        .firstOrNull ??
+    languages.first;
+
+final _translationPromptVariables = RegExp(r'\{source_text\}|\{target_lang\}');
+
+String formatTranslationPrompt(
+  String template, {
+  required String sourceText,
+  required String targetLanguage,
+}) => template.replaceAllMapped(
+  _translationPromptVariables,
+  (match) => match[0] == '{source_text}' ? sourceText : targetLanguage,
+);

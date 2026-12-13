@@ -1,6 +1,7 @@
 import '../../core/models/media_creation.dart';
 import '../../features/model/widgets/creation_default_models.dart';
-import '../../features/chat/widgets/compression_template_library.dart';
+import '../../features/model/widgets/title_generation_timing.dart';
+import '../../features/chat/widgets/compression_settings_page.dart';
 import '../../features/home/widgets/model_icon.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -243,7 +244,8 @@ class DesktopDefaultModelPane extends StatelessWidget {
                         );
                       }
                     },
-                    configAction: () => _showCompressPromptDialog(context),
+                    configTooltip: l10n.compressionSettingsTitle,
+                    configAction: () => showDesktopCompressionSettings(context),
                     footer: const _ThinkingSwitchRow(
                       task: _BackgroundModelTask.compress,
                       trailing: SizedBox.shrink(),
@@ -378,7 +380,7 @@ class DesktopDefaultModelPane extends StatelessWidget {
               ),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 600),
-                child: Padding(
+                child: SingleChildScrollView(
                   padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -391,6 +393,8 @@ class DesktopDefaultModelPane extends StatelessWidget {
                           onTap: () => Navigator.of(ctx).maybePop(),
                         ),
                       ),
+                      const SizedBox(height: 16),
+                      const TitleGenerationTiming(),
                       const SizedBox(height: 16),
                       Text(
                         l10n.defaultModelPagePromptLabel,
@@ -423,6 +427,7 @@ class DesktopDefaultModelPane extends StatelessWidget {
                             onTap: () async {
                               await sp.resetTitlePrompt();
                               await sp.resetTitleGenerationThinkingEnabled();
+                              await sp.setTitleOnFirstMessage(true);
                               ctrl.text = sp.titlePrompt;
                             },
                           ),
@@ -734,10 +739,6 @@ class DesktopDefaultModelPane extends StatelessWidget {
     );
   }
 
-  Future<void> _showCompressPromptDialog(BuildContext context) async {
-    await showCompressionTemplateLibrary(context);
-  }
-
   Future<void> _showSuggestionPromptDialog(BuildContext context) async {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
@@ -854,6 +855,7 @@ class _ModelCard extends StatefulWidget {
     this.onReset,
     this.onDisable,
     this.configAction,
+    this.configTooltip,
     this.footer,
   });
 
@@ -871,6 +873,7 @@ class _ModelCard extends StatefulWidget {
   final VoidCallback? onDisable;
   final VoidCallback onPick;
   final VoidCallback? configAction;
+  final String? configTooltip;
   final Widget? footer;
 
   @override
@@ -972,9 +975,12 @@ class _ModelCardState extends State<_ModelCard> {
                     ),
                   ),
                 if (widget.configAction != null)
-                  _SmallIconBtn(
-                    icon: lucide.Lucide.Settings,
-                    onTap: widget.configAction!,
+                  Tooltip(
+                    message: widget.configTooltip ?? l10n.settingsPageTitle,
+                    child: _SmallIconBtn(
+                      icon: lucide.Lucide.Settings,
+                      onTap: widget.configAction!,
+                    ),
                   ),
               ],
             ),

@@ -1,3 +1,4 @@
+import '../core/models/usage_event.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -118,9 +119,11 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
 
     final cfg = settings.getProviderConfig(providerKey);
 
-    final prompt = settings.translatePrompt
-        .replaceAll('{source_text}', text)
-        .replaceAll('{target_lang}', languageDisplayName(l10n, target.code));
+    final prompt = formatTranslationPrompt(
+      settings.translatePrompt,
+      sourceText: text,
+      targetLanguage: languageDisplayName(l10n, target),
+    );
 
     setState(() {
       _translating = true;
@@ -129,6 +132,7 @@ class _DesktopTranslatePageState extends State<DesktopTranslatePage> {
 
     try {
       final stream = ChatApiService.sendMessageStream(
+        attribution: const UsageAttribution(UsagePurpose.translate),
         config: cfg,
         modelId: modelId,
         messages: [
@@ -544,7 +548,7 @@ class _LanguageDropdownState extends State<_LanguageDropdown> {
     final borderColor = _open || _hover ? hoverBorder : baseBorder;
 
     final selected = widget.value;
-    final label = languageDisplayName(l10n, selected.code);
+    final label = languageDisplayName(l10n, selected);
 
     return CompositedTransformTarget(
       link: _link,
@@ -801,7 +805,7 @@ class _LangOptionTileState extends State<_LangOptionTile> {
                   child: Text(
                     languageDisplayName(
                       AppLocalizations.of(context)!,
-                      widget.option.code,
+                      widget.option,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,

@@ -60,6 +60,7 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
   TabController? _tab;
 
   late final McpOAuthFormController _oauth;
+  McpServerConfig? _original;
   bool _enabled = true;
   McpServerIcon? _icon;
   String? _groupId;
@@ -71,6 +72,7 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
   String? _argsError;
   final _cwdCtrl = TextEditingController();
   String? _workspaceId;
+  bool _followWorkspace = false;
   final List<_HeaderEntry> _env = [];
   final List<_HeaderEntry> _headers = [];
 
@@ -86,6 +88,7 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
       _tab = TabController(length: 2, vsync: this);
       _tab!.addListener(_onTabChanged);
       final server = context.read<McpProvider>().getById(widget.serverId!)!;
+      _original = server;
       final presentation = context.read<McpProvider>().presentationFor(
         server.id,
       );
@@ -99,6 +102,7 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
       _argsCtrl.text = StdioArguments.format(server.args);
       _cwdCtrl.text = server.workingDirectory ?? '';
       _workspaceId = server.workspaceId;
+      _followWorkspace = server.followConversationWorkspace;
       server.env.forEach(
         (k, v) => _env.add(
           _HeaderEntry(
@@ -278,6 +282,9 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
             McpWorkspaceBindingField(
               workspaceId: _workspaceId,
               onChanged: (id) => setState(() => _workspaceId = id),
+              followConversation: _followWorkspace,
+              onFollowChanged: (value) =>
+                  setState(() => _followWorkspace = value),
             ),
             _inputRow(
               label: l10n.mcpServerEditSheetStdioCommandLabel,
@@ -292,7 +299,9 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
               label: l10n.mcpServerEditSheetStdioWorkingDirectoryLabel,
               controller: _cwdCtrl,
               literalInput: true,
-              hint: _workspaceId == null ? '/root' : '/workspace',
+              hint: _followWorkspace
+                  ? null
+                  : (_workspaceId == null ? '/root' : '/workspace'),
             ),
             const SizedBox(height: 16),
             Text(l10n.mcpServerEditSheetStdioEnvironmentTitle),
@@ -464,12 +473,34 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
   }
 
   Future<void> _onSave() async {
+    try {
+      await _saveCurrent();
+    } on McpServerEditConflict {
+      if (mounted) {
+        showAppSnackBar(
+          context,
+          message: AppLocalizations.of(context)!.appControlEditConflict,
+          type: NotificationType.warning,
+        );
+      }
+    }
+  }
+
+  Future<void> _saveCurrent() async {
     var savedId = widget.serverId;
     final mcp = context.read<McpProvider>();
+    void check() {
+      if (_original case final original?) mcp.checkEditedServer(original);
+    }
+
+    check();
     // Built-in: only toggle enabled
     if (isEdit && _transport == McpTransportType.inmemory) {
       final old = mcp.getById(widget.serverId!)!;
-      await mcp.updateServerMetadata(old.copyWith(enabled: _enabled));
+      await mcp.updateServerMetadata(
+        old.copyWith(enabled: _enabled),
+        beforeCommit: check,
+      );
       await _savePresentation(mcp, savedId!);
       if (mounted) Navigator.of(context).pop();
       return;
@@ -527,7 +558,9 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
             clearWorkingDirectory: clearing,
             workspaceId: _workspaceId,
             clearWorkspace: _workspaceId == null,
+            followConversationWorkspace: _followWorkspace,
           ),
+          beforeCommit: check,
         );
       } else {
         savedId = await mcp.addServer(
@@ -539,6 +572,7 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
           env: env,
           workingDirectory: cwd.isEmpty ? null : cwd,
           workspaceId: _workspaceId,
+          followConversationWorkspace: _followWorkspace,
         );
       }
       await _savePresentation(mcp, savedId!);
@@ -588,6 +622,7 @@ class _McpServerEditSheetState extends State<_McpServerEditSheet>
           clearOAuthRedirectUri: _oauth.redirectUri == null,
           clearWorkspace: true,
         ),
+        beforeCommit: check,
         replaceOAuthSettings: true,
       );
     } else {

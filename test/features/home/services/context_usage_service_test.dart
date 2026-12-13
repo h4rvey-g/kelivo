@@ -16,6 +16,7 @@ import 'package:Kelivo/core/models/image_context.dart';
 import 'package:Kelivo/core/models/request_budget.dart';
 import 'package:Kelivo/core/models/message_part.dart';
 import 'package:Kelivo/core/models/token_usage.dart';
+import 'package:Kelivo/core/models/tool_schema_override.dart';
 import 'package:Kelivo/core/providers/assistant_provider.dart';
 import 'package:Kelivo/core/providers/instruction_injection_provider.dart';
 import 'package:Kelivo/core/providers/settings_provider.dart';
@@ -23,6 +24,8 @@ import 'package:Kelivo/core/providers/world_book_provider.dart';
 import 'package:Kelivo/core/services/chat/chat_service.dart';
 import 'package:Kelivo/core/services/api/request_image_context.dart';
 import 'package:Kelivo/core/services/model_spec/model_list_metadata_cache.dart';
+import 'package:Kelivo/core/services/subagent/delegation.dart';
+import 'package:Kelivo/core/services/tools/tool_schema_overrides.dart';
 import 'package:Kelivo/core/utils/token_estimator.dart';
 import 'package:Kelivo/features/home/services/context_assembly.dart';
 import 'package:Kelivo/features/home/services/context_usage_service.dart';
@@ -208,7 +211,133 @@ void main() {
     conversation: conversation,
   );
 
-  String tokenWords(int count) => List.filled(count, 'aa').join(' ');
+  String tokenWords(int count) => 'abcd' * count;
+
+  test(
+    'delegation previews refresh for model choices and custom descriptions',
+    () async {
+      final chat = await createChat();
+      final providers = await createProviders();
+      final settings = providers.settings;
+      final config = settings.getProviderConfig('TestProvider');
+      await settings.setProviderConfig(
+        'TestProvider',
+        config.copyWith(
+          modelOverrides: const {
+            'window-model': {
+              'abilities': ['tool'],
+            },
+          },
+        ),
+      );
+      final id = await providers.assistants.addAssistant(name: 'Main');
+      final assistant = providers.assistants.getById(id)!;
+      await providers.assistants.updateAssistant(
+        assistant.copyWith(delegationEnabled: true),
+      );
+      final conversation = await chat.createDraftConversation(
+        title: 'Delegate',
+        assistantId: assistant.id,
+      );
+      final usage = createUsage(
+        chat: chat,
+        settings: settings,
+        assistants: providers.assistants,
+        assemble:
+            ({
+              required conversationId,
+              required providerKey,
+              required modelId,
+              required assistantId,
+            }) async => ContextAssemblyPreview(
+              systemText: '',
+              injectionsText: '',
+              historyText: '',
+              tools: ToolSchemaOverrides.apply([
+                Delegation.definition(
+                  [],
+                  models: Delegation.modelChoices(settings).keys,
+                ),
+              ], settings.toolSchemaOverrides),
+              images: [],
+            ),
+      );
+      usage.setActiveConversation(conversation.id);
+      await usage.refresh(conversation.id, force: true);
+      final initial = usage.current!.buckets.tools;
+      final modelDescription = ToolSchemaOverride(
+        paramDescriptions: {'tasks.items.model': tokenWords(200)},
+      );
+      // Without favorites this field is editable but absent from the request.
+      final beforeEdit = usage.current;
+      await settings.setToolSchemaOverride(Delegation.name, modelDescription);
+      expect(usage.current, same(beforeEdit));
+      await settings.resetToolSchemaOverride(Delegation.name);
+      await settings.togglePinModel('TestProvider', 'plain-model');
+      await usage.refresh(conversation.id);
+      expect(usage.current!.buckets.tools, greaterThan(initial));
+      final withModel = usage.current!.buckets.tools;
+      await settings.setToolSchemaOverride(Delegation.name, modelDescription);
+      await usage.refresh(conversation.id);
+      expect(usage.current!.buckets.tools, greaterThan(withModel));
+      await settings.resetToolSchemaOverride(Delegation.name);
+      await usage.refresh(conversation.id);
+      expect(usage.current!.buckets.tools, withModel);
+      await settings.togglePinModel('TestProvider', 'plain-model');
+      await usage.refresh(conversation.id);
+      expect(usage.current!.buckets.tools, initial);
+    },
+  );
+
+  test(
+    'delegate descriptions only count if Gemini accepts client tools',
+    () async {
+      const model = 'gemini-2.5-flash';
+      final providers = await createProviders(modelId: model);
+      final settings = providers.settings;
+      final id = await providers.assistants.addAssistant(name: 'Main');
+      final assistant = providers.assistants
+          .getById(id)!
+          .copyWith(delegationEnabled: true);
+      final conversation = Conversation(title: 'Delegate', assistantId: id);
+      final config = settings
+          .getProviderConfig('TestProvider')
+          .copyWith(
+            providerType: ProviderKind.google,
+            modelOverrides: const {
+              model: {
+                'abilities': ['tool'],
+                'builtInTools': ['search'],
+              },
+            },
+          );
+      ContextUsageConfiguration snapshot({bool customTools = false}) =>
+          contextUsageConfiguration(
+            settings: settings,
+            config: config,
+            providerKey: 'TestProvider',
+            modelId: model,
+            assistant: customTools
+                ? assistant.copyWith(
+                    customBody: const [
+                      {'key': 'tools', 'value': '[]'},
+                    ],
+                  )
+                : assistant,
+            conversation: conversation,
+            instructions: null,
+            worldBooks: null,
+          );
+      final nativeOnly = snapshot();
+      final custom = snapshot(customTools: true);
+      await settings.setToolSchemaOverride(
+        Delegation.name,
+        const ToolSchemaOverride(description: 'Assign reviews only.'),
+      );
+      expect(snapshot(), nativeOnly);
+      expect(snapshot(customTools: true), isNot(custom));
+    },
+  );
 
   test('model list metadata refreshes the active context window', () async {
     final chat = await createChat();
@@ -273,6 +402,47 @@ void main() {
             ),
       );
       expect(requestConfiguration(providers), isNot(providerChanged));
+    },
+  );
+
+  test(
+    'changing the text attachment limit rejects usage from the earlier request',
+    () async {
+      final chat = await createChat();
+      final providers = await createProviders();
+      final conversation = await chat.createDraftConversation(
+        title: 'Attachment',
+      );
+      final usage = createUsage(
+        chat: chat,
+        settings: providers.settings,
+        assistants: providers.assistants,
+      );
+      usage.setActiveConversation(conversation.id);
+      final configuration = requestConfiguration(providers);
+      Future<void> respond() => usage.recordUsage(
+        requestRevision: chat.contextRevision(conversation.id),
+        requestConfiguration: configuration,
+        conversationId: conversation.id,
+        providerKey: 'TestProvider',
+        modelId: 'window-model',
+        assistantId: null,
+        usage: const TokenUsage(promptTokens: 100, completionTokens: 1),
+        assistantMessage: ChatMessage(
+          role: 'assistant',
+          content: 'x',
+          conversationId: conversation.id,
+        ),
+      );
+      await respond();
+      expect(usage.current!.state, ContextUsageState.exact);
+      await providers.settings.setTextAttachmentLimitMiB(64);
+      expect(usage.current!.state, isNot(ContextUsageState.exact));
+      await respond();
+      await waitUntil(
+        () => usage.current?.state == ContextUsageState.estimated,
+      );
+      expect(usage.current!.calibrated, isFalse);
     },
   );
 
@@ -1107,7 +1277,7 @@ void main() {
       );
       usage.setActiveConversation(conversation.id);
       await usage.refresh(conversation.id);
-      expect(usage.current!.usedTokens, 1);
+      expect(usage.current!.usedTokens, estimateTokens('short'));
       final sentConfiguration = requestConfiguration(providers);
       await settings.setMemoryRulesPromptEn(tokenWords(100));
       await usage.refresh(conversation.id);
@@ -1385,7 +1555,7 @@ void main() {
 
     final snap = usage.snapshot(conversation.id)!;
     final expected = 100 + estimateTokens(content) + estimateTokens(reasoning);
-    expect(snap.state, ContextUsageState.exact);
+    expect(snap.state, ContextUsageState.estimated);
     expect(snap.usedTokens, expected);
     expect(snap.contextWindow, 1000);
     expect(snap.ratio, expected / 1000);
@@ -1565,7 +1735,7 @@ void main() {
 
       await usage.refresh(conversation.id, draftText: 'typed later');
       final folded = usage.snapshot(conversation.id)!;
-      expect(folded.state, ContextUsageState.exact);
+      expect(folded.state, ContextUsageState.estimated);
       expect(folded.calibrated, isTrue);
       expect(folded.buckets.draft, estimateTokens('typed later'));
       expect(folded.usedTokens, 41646 + folded.buckets.draft);
@@ -1815,6 +1985,232 @@ void main() {
     expect(usage.snapshot(conversation.id)!.state, ContextUsageState.exact);
     expect(usage.snapshot(conversation.id)!.usedTokens, 41646);
   });
+
+  test(
+    'reopening the chat database restores verified usage and prices only the new tail',
+    () async {
+      var chat = await createChat();
+      var providers = await createProviders();
+      final id = (await chat.createConversation(title: 'Cold start')).id;
+      final first = await chat.addMessage(
+        conversationId: id,
+        role: 'user',
+        content: 'old',
+      );
+      final reply = await chat.addMessage(
+        conversationId: id,
+        role: 'assistant',
+        content: 'done',
+      );
+      Map<String, dynamic> message(ChatMessage m) => {
+        'role': m.role,
+        'content': m.content,
+        imageContextOwnerKey: m.id,
+      };
+      ContextUsageService openUsage() {
+        final source = chat;
+        return createUsage(
+          chat: source,
+          settings: providers.settings,
+          assistants: providers.assistants,
+          assemble:
+              ({
+                required conversationId,
+                required providerKey,
+                required modelId,
+                required assistantId,
+              }) async => ContextAssemblyPreview.fromApiMessages(
+                apiMessages: [
+                  for (final m in await source.loadMessages(conversationId))
+                    message(m),
+                ],
+                tools: const [],
+                mcpToolNames: const {},
+                images: const [],
+              ),
+        )..setActiveConversation(id);
+      }
+
+      var usage = openUsage();
+      Future<void> restart() async {
+        disposers.remove(usage.dispose);
+        usage.dispose();
+        services.remove(chat);
+        await chat.close();
+        chat = await createChat();
+        providers = await createProviders();
+        usage = openUsage();
+      }
+
+      await usage.recordUsage(
+        conversationId: id,
+        providerKey: 'TestProvider',
+        modelId: 'window-model',
+        assistantId: null,
+        usage: const TokenUsage(promptTokens: 21400, completionTokens: 200),
+        assistantMessage: reply,
+        requestConfiguration: requestConfiguration(providers),
+        requestRevision: chat.contextRevision(id),
+        sentInput: ContextSentInput(
+          messages: [message(first)],
+          tools: [],
+          imageCount: 0,
+        ),
+      );
+      await usage.refresh(id, force: true);
+      expect(usage.current!.state, ContextUsageState.exact);
+      expect(usage.current!.usedTokens, 21600);
+
+      await restart();
+      await usage.refresh(id);
+      expect(usage.current!.usedTokens, 21600);
+      expect(usage.current!.state, ContextUsageState.exact);
+      expect(usage.current!.buckets.history, 21600);
+      expect(usage.current!.lastRequestInputTokens, 21400);
+
+      await chat.addMessage(
+        conversationId: id,
+        role: 'user',
+        content: '你好hello',
+      );
+      await restart();
+      await usage.refresh(id, draftText: 'draft');
+      expect(usage.current!.state, ContextUsageState.estimated);
+      expect(usage.current!.usedTokens, 21600 + 3 + 2);
+      expect(usage.current!.buckets.history, 21603);
+      expect(usage.current!.lastRequestInputTokens, 21400);
+
+      await chat.addMessage(
+        conversationId: id,
+        role: 'assistant',
+        content: 'unreported',
+      );
+      await restart();
+      await usage.refresh(id);
+      expect(
+        usage.current!.usedTokens,
+        21600 + estimateTokens('你好hellounreported'),
+      );
+      expect(usage.current!.lastRequestInputTokens, 21400);
+
+      await chat.updateMessage(first.id, content: 'changed');
+      await restart();
+      await usage.refresh(id);
+      expect(usage.current!.state, ContextUsageState.estimated);
+      expect(usage.current!.calibrated, isFalse);
+      expect(
+        usage.current!.usedTokens,
+        estimateTokens('changeddone你好hellounreported'),
+      );
+    },
+  );
+
+  test(
+    'append uses the final request once, and an edit drops its receipt',
+    () async {
+      final chat = await createChat();
+      final providers = await createProviders();
+      final id = (await chat.createDraftConversation(title: 'Append')).id;
+      final first = await chat.addMessage(
+        conversationId: id,
+        role: 'user',
+        content: 'old',
+      );
+      final reply = await chat.addMessage(
+        conversationId: id,
+        role: 'assistant',
+        content: 'done',
+      );
+      final usage = createUsage(
+        chat: chat,
+        settings: providers.settings,
+        assistants: providers.assistants,
+        useRealIsolate: true,
+        assemble:
+            ({
+              required conversationId,
+              required providerKey,
+              required modelId,
+              required assistantId,
+            }) async {
+              final messages = await chat.loadMessages(conversationId);
+              return ContextAssemblyPreview.fromApiMessages(
+                apiMessages: [
+                  for (final m in messages)
+                    {
+                      'role': m.role,
+                      'content': m.content,
+                      imageContextOwnerKey: m.id,
+                    },
+                ],
+                tools: [],
+                mcpToolNames: {},
+                images: [],
+              );
+            },
+      )..setActiveConversation(id);
+      final before = chat.contextRevision(id);
+      Future<void> record(ChatMessage message, int input, int revision) async {
+        final history = await chat.loadMessages(id);
+        await usage.recordUsage(
+          conversationId: id,
+          assistantId: null,
+          providerKey: 'TestProvider',
+          modelId: 'window-model',
+          requestRevision: revision,
+          requestConfiguration: requestConfiguration(providers),
+          usage: TokenUsage(promptTokens: input, completionTokens: 5),
+          assistantMessage: message,
+          sentInput: ContextSentInput(
+            messages: [
+              for (final m in history.takeWhile((m) => m.id != message.id))
+                {
+                  'role': m.role,
+                  'content': m.content,
+                  imageContextOwnerKey: m.id,
+                },
+            ],
+            tools: [],
+            imageCount: 0,
+          ),
+        );
+      }
+
+      await record(reply, 200, before);
+      await usage.refresh(id, force: true);
+      expect(usage.current!.usedTokens, 205);
+
+      await chat.addMessage(
+        conversationId: id,
+        role: 'user',
+        content: '你好hello',
+      );
+      await usage.refresh(id, draftText: 'abcde');
+      expect(usage.current!.usedTokens, 210); // 205 + 3 sent + 2 draft.
+      expect(usage.current!.lastRequestInputTokens, 200);
+      expect(usage.current!.state, ContextUsageState.estimated);
+      expect(usage.current!.buckets.total, 210);
+
+      final newer = await chat.addMessage(
+        conversationId: id,
+        role: 'assistant',
+        content: 'more',
+      );
+      await usage.refresh(id, draftText: '', force: true);
+      expect(usage.current!.usedTokens, 209); // 205 + ceil(15 UTF-8 bytes / 4).
+      await record(newer, 300, chat.contextRevision(id));
+      await record(reply, 200, before);
+      await usage.refresh(id, force: true);
+      expect(usage.current!.lastRequestInputTokens, 300);
+      expect(usage.current!.usedTokens, 305);
+
+      await chat.updateMessage(first.id, content: 'new');
+      await usage.refresh(id, force: true);
+      expect(usage.current!.usedTokens, estimateTokens('newdone你好hellomore'));
+      expect(usage.current!.state, ContextUsageState.estimated);
+      expect(usage.current!.lastRequestInputTokens, 300);
+    },
+  );
 
   test('revision bump after recordUsage drops back to estimated', () async {
     final chat = await createChat();

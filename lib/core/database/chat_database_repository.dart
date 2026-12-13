@@ -2,6 +2,10 @@ import 'package:Kelivo/utils/utf16_safe_cut.dart';
 import '../models/carried_original.dart';
 import '../models/attachment_retention.dart';
 import 'compression_repository.dart';
+import 'message_favorites_repository.dart';
+import 'message_search_index.dart';
+import 'conversation_session_copy.dart';
+import '../services/workspace/session_file_links.dart' show SessionTextShift;
 import 'extension_entity_store.dart';
 import '../models/compression_config.dart';
 import '../models/image_context.dart';
@@ -28,16 +32,19 @@ import 'dart:io';
 import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
+
+import '../services/backup/backup_sha256.dart';
 import 'package:collection/collection.dart';
 import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:path/path.dart' as p;
 import 'package:flutter/foundation.dart'
-    show compute, debugPrint, visibleForTesting, listEquals;
+    show compute, debugPrint, visibleForTesting, listEquals, mapEquals;
 import 'package:sqlite3/sqlite3.dart' as sqlite;
 import 'package:uuid/uuid.dart';
 
 import '../models/chat_message.dart';
+import '../models/message_version_selection.dart';
 import '../models/context_operation.dart';
 import '../models/context_operation_summary.dart';
 import '../models/compress_context_options.dart';
@@ -54,6 +61,7 @@ import '../models/memory_entry.dart';
 import '../models/user_profile_field.dart';
 import 'app_database.dart';
 import 'media_repository.dart';
+import 'usage_ledger_repository.dart';
 import 'empty_database_recovery_guard.dart';
 import 'empty_database_permission.dart';
 import 'message_timeline_index.dart';
@@ -76,6 +84,37 @@ import '../services/backup/restore_previous_plan.dart';
 part 'chat_context_repository.dart';
 part 'chat_image_context_repository.dart';
 part 'chat_compression_repository.dart';
+
+// Read only the two identities needed for session links. Subtask metadata can
+// also contain large prompts and conclusions that file ownership never needs.
+const sharedFileSessionsSql = r"""
+  SELECT id, json_extract(extras_json,'$.subagent.parent') AS parent
+  FROM conversation_rows WHERE CASE WHEN json_valid(extras_json)
+    THEN json_type(extras_json,'$.subagent.shareParentFiles') = 'true'
+         AND json_type(extras_json,'$.subagent.parent') = 'text' END
+""";
+
+Map<String, String> decodeSharedFileSessions(Iterable<(String, Object?)> rows) {
+  final owners = <String, String>{};
+  for (final (id, parent) in rows) {
+    final owner = Conversation.fileSessionIdFor(id, {
+      'subagent': {'shareParentFiles': true, 'parent': parent},
+    });
+    if (owner != id) owners[id] = owner;
+  }
+  return owners;
+}
+
+/// Attachment inventory queries use alias p. An inline URI cannot name a
+/// managed file. Keep other fields intact, including the malformed-row signal.
+const attachmentReferencePayloadSql = r'''
+  CASE WHEN p.kind IN ('image','file') THEN CASE
+    WHEN NOT json_valid(p.payload) THEN '{'
+    WHEN substr(ltrim(json_extract(p.payload, '$.uri')), 1, 5) = 'data:'
+      THEN json_replace(p.payload, '$.uri', 'data:,')
+    ELSE p.payload END
+  ELSE p.payload END
+''';
 
 typedef ChatDatabaseSnapshotInfo = ({
   int schemaVersion,
@@ -160,6 +199,7 @@ typedef PersistedChatMessage = ({
 typedef DeletedMessagesResult = ({
   Conversation conversation,
   List<ChatMessage> messages,
+  Map<String, String> anchorReplacements,
 });
 
 typedef GenerationBeginResult = ({
@@ -168,6 +208,13 @@ typedef GenerationBeginResult = ({
   ChatMessage assistantMessage,
   GenerationRun run,
 });
+
+const _mergeLinksReceipt = 'backupSessionLinkReceipt';
+
+final class _MergeSessionConflict implements Exception {
+  const _MergeSessionConflict(this.pairs);
+  final Set<(String, String)> pairs;
+}
 
 class BackupMergeReport {
   const BackupMergeReport({
@@ -205,6 +252,21 @@ class SandboxPathMigrationResult {
   final int skippedParts;
 }
 
+typedef SafeLaunchEntry = ({String id, String title, DateTime? updatedAt});
+
+/// JsonUtf8Encoder closes its output after one value. The surrounding hash
+/// also receives the array separators and is finalized after the last field.
+final class _FingerprintFragmentSink implements Sink<List<int>> {
+  const _FingerprintFragmentSink(this.hash);
+  final ByteConversionSink hash;
+
+  @override
+  void add(List<int> data) => hash.add(data);
+
+  @override
+  void close() {}
+}
+
 class ChatDatabaseRepository {
   ChatDatabaseRepository(
     this._db, {
@@ -214,10 +276,26 @@ class ChatDatabaseRepository {
        _observer = observer ?? ChatDatabaseObserver.instance;
 
   final AppDatabase _db;
+  bool get _readOnly => _db is TimelineReadDatabase;
+  ChatDatabaseRepository? _navigationReader;
+
+  ChatDatabaseRepository get timelineReader {
+    final file = _databaseFile;
+    if (file == null) return this;
+    if (_closeFuture != null) throw StateError('database_closed');
+    return _navigationReader ??= ChatDatabaseRepository(
+      TimelineReadDatabase(file.path),
+      observer: _observer,
+    );
+  }
+
   late final MediaRepository mediaRepository = MediaRepository(_db);
+  late final UsageLedgerRepository usageLedger = UsageLedgerRepository(_db);
   late final compression = CompressionRepository(ExtensionEntityStore(_db));
   late final _timelineIndex = MessageTimelineIndex(_db);
   late final _contextIndex = ContextOperationIndex(_db);
+  late final messageSearch = MessageSearchIndex(_db);
+  late final favorites = MessageFavoritesRepository(_db);
   ({String id, String revision, List<ContextOperation> operations})?
   _contextOperationCache;
   final Zone _lifetimeZone = Zone.current;
@@ -244,10 +322,54 @@ class ChatDatabaseRepository {
 
   Future<T> _writeTransaction<T>(Future<T> Function() action) =>
       genUiStates.transaction(action);
+
+  // Drift starts SQLite transactions with BEGIN IMMEDIATE. Use a deferred
+  // snapshot for related SELECTs so a WAL writer can keep its lock. A
+  // savepoint also works inside a caller's existing transaction.
+  Future<T> _readSnapshot<T>(Future<T> Function() read) =>
+      _db.exclusively(() async {
+        await _db.customStatement('SAVEPOINT kelivo_read_snapshot');
+        try {
+          return await read();
+        } finally {
+          await _db.customStatement('RELEASE kelivo_read_snapshot');
+        }
+      });
+
   final File? _databaseFile;
+
+  /// Recovery lists must never materialize message bodies, previews or avatars.
+  Future<List<SafeLaunchEntry>> safeLaunchEntries({
+    required bool assistants,
+    required int offset,
+    required int limit,
+  }) async {
+    final sql = assistants
+        ? '''SELECT id, CASE WHEN json_valid(payload) THEN
+               substr(json_extract(payload, '\$.name'), 1, 160) END AS title,
+               NULL AS updated_at FROM assistant_rows ORDER BY sort_order, id'''
+        : '''SELECT id, substr(title, 1, 160) AS title, updated_at
+             FROM conversation_rows WHERE (CASE WHEN json_valid(extras_json) THEN json_type(extras_json, '\$.subagent') END) IS NULL ORDER BY updated_at DESC, id''';
+    final rows = await _db
+        .customSelect(
+          '$sql LIMIT ? OFFSET ?',
+          variables: [Variable.withInt(limit), Variable.withInt(offset)],
+        )
+        .get();
+    return [
+      for (final row in rows)
+        (
+          id: row.read<String>('id'),
+          title: row.readNullable<String>('title') ?? '',
+          updatedAt: assistants
+              ? null
+              : _dateTimeFromSqlite(row.data['updated_at']),
+        ),
+    ];
+  }
+
   File? get databaseFile => _databaseFile;
   final ChatDatabaseObserver _observer;
-  bool _messageSearchFtsReady = false;
 
   static ChatDatabaseRepository open({
     File? file,
@@ -368,6 +490,9 @@ class ChatDatabaseRepository {
           database.execute(sql);
         }
         for (final sql in ContextOperationIndex.discardStatements) {
+          database.execute(sql);
+        }
+        for (final sql in MessageSearchIndex.discardStatements) {
           database.execute(sql);
         }
         // A newer index's WHERE clause may depend on a column we must drop.
@@ -895,6 +1020,9 @@ class ChatDatabaseRepository {
     // of this method checkpoints, switches to DELETE and deletes sidecars.
     final snapshotSchemaVersion = SchemaMigrations.readSchemaVersion(
       snapshotFile,
+      // A retained family can carry a hot rollback journal. Let SQLite replay
+      // it on this disposable copy before the first schema check.
+      writable: true,
     );
     if (SchemaMigrations.needsUpgrade(snapshotSchemaVersion)) {
       await SchemaMigrations.upgradeFileInPlace(snapshotFile);
@@ -923,6 +1051,9 @@ class ChatDatabaseRepository {
           database.execute(sql);
         }
         for (final sql in ContextOperationIndex.discardStatements) {
+          database.execute(sql);
+        }
+        for (final sql in MessageSearchIndex.discardStatements) {
           database.execute(sql);
         }
         database.execute(
@@ -1326,6 +1457,52 @@ class ChatDatabaseRepository {
       'search_text',
       'updated_at',
     ],
+    'usage_event_rows': [
+      'id',
+      'timestamp',
+      'local_day',
+      'purpose',
+      'provider_id',
+      'model_id',
+      'assistant_id',
+      'conversation_id',
+      'message_id',
+      'input_tokens',
+      'output_tokens',
+      'cache_read_tokens',
+      'cache_write_tokens',
+      'reasoning_tokens',
+      'estimated',
+      'status',
+      'duration_ms',
+      'ttft_ms',
+      'cost_micros',
+      'currency',
+      'source',
+      'media_request_id',
+      'media_usage_json',
+    ],
+    'usage_day_rows': [
+      'local_day',
+      'provider_id',
+      'model_id',
+      'purpose',
+      'assistant_id',
+      'currency',
+      'requests',
+      'estimated_requests',
+      'input_tokens',
+      'output_tokens',
+      'cache_read_tokens',
+      'cache_write_tokens',
+      'reasoning_tokens',
+      'cost_micros',
+      'speed_tokens',
+      'speed_ms',
+      'image_count',
+      'video_count',
+      'video_seconds',
+    ],
   };
 
   static void _validateRawSchema(sqlite.Database database) {
@@ -1690,15 +1867,7 @@ class ChatDatabaseRepository {
 
   static int? _peekSchemaVersion(File file, {required bool writable}) {
     try {
-      final database = sqlite.sqlite3.open(
-        file.absolute.path,
-        mode: writable ? sqlite.OpenMode.readWrite : sqlite.OpenMode.readOnly,
-      );
-      try {
-        return database.userVersion;
-      } finally {
-        database.close();
-      }
+      return SchemaMigrations.readSchemaVersion(file, writable: writable);
     } catch (_) {
       return null;
     }
@@ -1750,7 +1919,11 @@ class ChatDatabaseRepository {
       } finally {
         composerDrafts.dispose();
         genUiStates.discardAfterCutover();
-        await _db.close();
+        try {
+          await _navigationReader?._db.close();
+        } finally {
+          await _db.close();
+        }
       }
     }
   });
@@ -2001,26 +2174,38 @@ class ChatDatabaseRepository {
     return !SandboxPathResolver.localFileExists(nextUri);
   }
 
-  Future<bool> needsAssetReferenceBackfill({
+  Future<({bool backfill, bool pendingImageRemoval})>
+  readAssetMaintenanceState({
     required int version,
     required String targetRoot,
   }) async {
-    final row =
+    final rows =
         await (_db.select(_db.chatStorageMetaRows)..where(
-              (table) => table.key.equals(
+              (table) => table.key.isIn([
                 ChatStorageMetaKeys.assetReferenceBackfillVersion,
-              ),
+                ChatStorageMetaKeys.pendingImageRemoval,
+                ChatStorageMetaKeys.pendingImageCopies,
+              ]),
             ))
-            .getSingleOrNull();
-    if (row == null) return true;
-    try {
-      final value = jsonDecode(row.value);
-      return value is! Map<String, dynamic> ||
-          value['version'] != version ||
-          value['targetRoot'] != targetRoot;
-    } on FormatException {
-      return true;
+            .get();
+    var backfill = true;
+    var pendingImageRemoval = false;
+    for (final row in rows) {
+      if (row.key != ChatStorageMetaKeys.assetReferenceBackfillVersion) {
+        pendingImageRemoval = true;
+        continue;
+      }
+      try {
+        final value = jsonDecode(row.value);
+        backfill =
+            value is! Map ||
+            value['version'] != version ||
+            value['targetRoot'] != targetRoot;
+      } on FormatException {
+        // An invalid receipt requires a fresh backfill.
+      }
     }
+    return (backfill: backfill, pendingImageRemoval: pendingImageRemoval);
   }
 
   Future<void> markAssetReferenceBackfillComplete({
@@ -2037,16 +2222,17 @@ class ChatDatabaseRepository {
         );
   }
 
-  Future<List<ChatMessage>> getMessagesForAssetReferenceBackfill({
+  Future<List<({String id, String conversationId, List<MessagePart> parts})>>
+  getMessagesForAssetReferenceBackfill({
     required String afterMessageId,
     required bool includeLegacyCandidates,
     int limit = 360,
   }) async {
-    if (limit <= 0) return const <ChatMessage>[];
+    if (limit <= 0) return const [];
     final rows = await _db
         .customSelect(
           '''
-          SELECT m.* FROM message_rows m
+          WITH candidates AS (SELECT m.id, m.conversation_id FROM message_rows m
           WHERE m.id > ? AND (
             EXISTS (
               SELECT 1 FROM asset_reference_dirty_rows d
@@ -2064,19 +2250,57 @@ class ChatDatabaseRepository {
               )
             ))
           )
-          ORDER BY m.id LIMIT ?;
+          ORDER BY m.id LIMIT ?)
+          SELECT c.id, c.conversation_id, p.ordinal, p.kind,
+            $attachmentReferencePayloadSql AS payload
+          FROM candidates c LEFT JOIN message_part_rows p ON p.revision_id = c.id
+            AND (p.kind IN ('image','file') OR (p.kind = 'tool_call' AND
+              (instr(p.payload, '"previewImage"') OR instr(p.payload, '"chatImage"'))))
+          ORDER BY c.id, p.ordinal;
         ''',
           variables: [
             Variable<String>(afterMessageId),
             Variable<bool>(includeLegacyCandidates),
             Variable<int>(limit),
           ],
-          readsFrom: {_db.messageRows, _db.messagePartRows},
+          readsFrom: {
+            _db.messageRows,
+            _db.messagePartRows,
+            _db.assetReferenceDirtyRows,
+            _db.messageAssetRows,
+          },
         )
         .get();
-    return _messagesFromRowsWithParts(
-      rows.map((row) => _db.messageRows.map(row.data)).toList(growable: false),
-    );
+    // Empty sets still need to clear obsolete links. Keep only attachment
+    // parts and never transfer a historical base64 body to the UI isolate.
+    final revisions =
+        <
+          String,
+          ({String id, String conversationId, List<MessagePart> parts})
+        >{};
+    for (final row in rows) {
+      final id = row.read<String>('id');
+      final revision = revisions.putIfAbsent(
+        id,
+        () => (
+          id: id,
+          conversationId: row.read<String>('conversation_id'),
+          parts: <MessagePart>[],
+        ),
+      );
+      final kind = row.readNullable<String>('kind');
+      if (kind != null) {
+        revision.parts.add(
+          _hydratePart(
+            revisionId: id,
+            ordinal: row.read<int>('ordinal'),
+            kind: kind,
+            payload: row.read<String>('payload'),
+          ),
+        );
+      }
+    }
+    return revisions.values.toList(growable: false);
   }
 
   Future<bool> hasPendingAssetReferenceSync() async {
@@ -2320,21 +2544,49 @@ class ChatDatabaseRepository {
     );
   });
 
-  Future<Conversation?> getConversation(String id) async {
+  Future<Set<String>> existingConversationIds(List<String> candidates) async {
+    final existing = <String>{};
+    final table = _db.conversationRows;
+    for (final ids in candidates.slices(512)) {
+      final query = _db.selectOnly(table)
+        ..addColumns([table.id])
+        ..where(table.id.isIn(ids));
+      existing.addAll(await query.map((row) => row.read(table.id)!).get());
+    }
+    return existing;
+  }
+
+  Future<Conversation?> getConversation(
+    String id, {
+    bool includeMessageIds = true,
+  }) async {
     return _observer.measure(ChatDatabaseOperation.queryConversation, () async {
       final row = await (_db.select(
         _db.conversationRows,
       )..where((t) => t.id.equals(id))).getSingleOrNull();
       if (row == null) return null;
-      return _conversationFromRow(row);
+      return _conversationFromRow(row, includeMessageIds: includeMessageIds);
     }, resultCount: (conversation) => conversation == null ? 0 : 1);
   }
 
   Future<int> getMessageCount(String conversationId) async {
     return _observer.measure(ChatDatabaseOperation.queryMessageCount, () async {
-      await _timelineIndex.ensureConversation(conversationId);
-      return _indexedMessageCount(conversationId);
+      final count = await _timelineIndex.readyMessageCount(conversationId);
+      if (count != null) return count;
+      final row = await _db
+          .customSelect(
+            'SELECT COUNT(*) AS n FROM message_rows WHERE conversation_id=?',
+            variables: [Variable<String>(conversationId)],
+          )
+          .getSingle();
+      return row.read<int>('n');
     }, resultCount: (count) => count);
+  }
+
+  Future<String> _timelineSource(String id) async {
+    if (_readOnly) return _timelineIndex.readSource(id);
+    await _timelineIndex.ensureConversation(id);
+    return '';
   }
 
   Future<int> _indexedMessageCount(String conversationId) async {
@@ -3528,16 +3780,18 @@ ORDER BY m.message_order DESC LIMIT 20
     String condition,
     List<Variable<Object>> values,
     bool descending,
-    int size,
-  ) {
+    int size, {
+    String source = '',
+  }) {
     final direction = descending ? 'DESC' : 'ASC';
     return _db
         .customSelect(
-          'SELECT g.group_id,g.anchor_order,g.version_count,'
+          '${source}SELECT g.group_id,g.anchor_order,g.version_count,t.group_count,'
           '${MessageTimelineIndex.selectedRevision('g')} AS revision_id '
           'FROM timeline_group_rows g '
+          'JOIN timeline_state t ON t.conversation_id=g.conversation_id '
           'LEFT JOIN timeline_selection_rows s ON s.conversation_id=g.conversation_id AND s.group_id=g.group_id '
-          'WHERE g.conversation_id = ? $condition '
+          'WHERE g.conversation_id = ?1 $condition '
           'ORDER BY g.anchor_order $direction,g.group_id $direction LIMIT ?',
           variables: [
             Variable<String>(conversationId),
@@ -3612,16 +3866,8 @@ ORDER BY m.message_order DESC LIMIT 20
     if (cursors.length > 1 || (fromStart && cursors.isNotEmpty)) {
       throw ArgumentError('Only one linear message cursor may be supplied.');
     }
-    await _timelineIndex.ensureConversation(conversationId);
-    return _db.transaction(() async {
-      final state = await _db
-          .customSelect(
-            'SELECT group_count FROM timeline_state WHERE conversation_id = ?',
-            variables: [Variable<String>(conversationId)],
-          )
-          .getSingleOrNull();
-      final total = state?.read<int>('group_count') ?? 0;
-      if (total == 0) return empty;
+    final source = await _timelineSource(conversationId);
+    Future<LinearMessageWindow> readWindow() async {
       Future<List<QueryRow>> readPage(
         String condition,
         List<Variable<Object>> values,
@@ -3633,11 +3879,15 @@ ORDER BY m.message_order DESC LIMIT 20
         values,
         descending,
         size,
+        source: source,
       );
       int index = 0;
+      final int total;
       List<QueryRow> rows;
       if (cursors.isEmpty) {
         rows = await readPage('', [], !fromStart, limit);
+        if (rows.isEmpty) return empty;
+        total = rows.first.read<int>('group_count');
         if (!fromStart) {
           rows = rows.reversed.toList();
           index = total - rows.length;
@@ -3645,9 +3895,10 @@ ORDER BY m.message_order DESC LIMIT 20
       } else {
         final cursor = await _db
             .customSelect(
-              'SELECT g.group_id,g.anchor_order FROM message_rows m '
+              '${source}SELECT g.group_id,g.anchor_order,t.group_count FROM message_rows m '
               'JOIN timeline_group_rows g ON g.conversation_id=m.conversation_id AND g.group_id=COALESCE(m.group_id,m.id) '
-              'WHERE m.conversation_id=? AND m.id=?',
+              'JOIN timeline_state t ON t.conversation_id=g.conversation_id '
+              'WHERE m.conversation_id=?1 AND m.id=?',
               variables: [
                 Variable<String>(conversationId),
                 Variable<String>(cursors.single),
@@ -3655,6 +3906,7 @@ ORDER BY m.message_order DESC LIMIT 20
             )
             .getSingleOrNull();
         if (cursor == null) return empty;
+        total = cursor.read<int>('group_count');
         final cursorValues = <Variable<Object>>[
           Variable<int>(cursor.read<int>('anchor_order')),
           Variable<String>(cursor.read<String>('group_id')),
@@ -3663,7 +3915,7 @@ ORDER BY m.message_order DESC LIMIT 20
         // never hydrates history or performs window-function ranking/sorting.
         final suffix = await _db
             .customSelect(
-              'SELECT COUNT(*) AS n FROM timeline_group_rows WHERE conversation_id=? '
+              '${source}SELECT COUNT(*) AS n FROM timeline_group_rows WHERE conversation_id=?1 '
               'AND (anchor_order,group_id)>(?,?)',
               variables: [Variable<String>(conversationId), ...cursorValues],
             )
@@ -3732,7 +3984,39 @@ ORDER BY m.message_order DESC LIMIT 20
         hasMoreBefore: index > 0,
         hasMoreAfter: index + slots.length < total,
       );
-    });
+    }
+
+    // The first page and its count come from one SELECT. A Drift transaction
+    // would acquire SQLite's write lock just to display an existing chat.
+    return cursors.isEmpty ? readWindow() : _readSnapshot(readWindow);
+  }
+
+  Future<(LinearMessageWindow, List<ChatMessage>)> loadTimelineMessages({
+    required String conversationId,
+    String? beforeRevisionId,
+    String? afterRevisionId,
+    String? aroundRevisionId,
+    required bool fromStart,
+    required int limit,
+  }) {
+    Future<(LinearMessageWindow, List<ChatMessage>)> read() async {
+      final window = await loadLinearMessageWindow(
+        conversationId: conversationId,
+        beforeRevisionId: beforeRevisionId,
+        afterRevisionId: afterRevisionId,
+        aroundRevisionId: aroundRevisionId,
+        fromStart: fromStart,
+        limit: limit,
+      );
+      final messages = await getMessagesByIds([
+        for (final slot in window.slots) slot.revisionId,
+      ]);
+      return (window, messages);
+    }
+
+    // A writer can delete a selected revision between the header and body
+    // queries. Hold the reader's WAL snapshot until both have been hydrated.
+    return _readOnly ? _readSnapshot(read) : read();
   }
 
   Future<List<ChatMessage>> getMessagesByIds(
@@ -3800,24 +4084,46 @@ ORDER BY m.message_order DESC LIMIT 20
   Future<List<ChatMessage>> getMessageVersionHeaders(
     String conversationId,
     Iterable<String> groupIds,
+  ) => _versionHeadersForGroups(
+    conversationId,
+    groupIds,
+    'SELECT value FROM json_each(?2)',
+  );
+
+  Future<List<ChatMessage>> getVersionHeadersForRevisions(
+    String conversationId,
+    Set<String> revisionIds,
+  ) => _versionHeadersForGroups(conversationId, revisionIds, '''
+    SELECT DISTINCT COALESCE(m.group_id,m.id) FROM json_each(?2) ids
+    CROSS JOIN message_rows m ON m.id=ids.value WHERE m.conversation_id=?1
+  ''');
+
+  /// Drive both indexed lookups from the requested groups. A revision whose
+  /// group_id is null can still anchor siblings whose group_id is its id.
+  Future<List<ChatMessage>> _versionHeadersForGroups(
+    String conversationId,
+    Iterable<String> ids,
+    String groupQuery,
   ) async {
-    final ids = groupIds.toSet();
     if (ids.isEmpty) return const [];
-    final placeholders = List.filled(ids.length, '?').join(',');
+    const columns =
+        'm.id,m.role,m.timestamp,m.group_id,m.version,m.message_order';
     final rows = await _db
         .customSelect(
-          'SELECT id,role,timestamp,group_id,version,message_order FROM message_rows '
-          'WHERE conversation_id=? AND group_id IN ($placeholders) '
-          'UNION ALL '
-          'SELECT id,role,timestamp,group_id,version,message_order FROM message_rows '
-          'WHERE conversation_id=? AND group_id IS NULL AND id IN ($placeholders) '
-          'ORDER BY message_order',
+          '''
+WITH groups(id) AS MATERIALIZED ($groupQuery)
+SELECT $columns FROM groups g CROSS JOIN message_rows m
+  ON m.conversation_id=?1 AND m.group_id=g.id
+UNION ALL
+SELECT $columns FROM groups g CROSS JOIN message_rows m ON m.id=g.id
+WHERE m.conversation_id=?1 AND m.group_id IS NULL
+ORDER BY message_order
+''',
           variables: [
             Variable<String>(conversationId),
-            ...ids.map(Variable<String>.new),
-            Variable<String>(conversationId),
-            ...ids.map(Variable<String>.new),
+            Variable<String>(jsonEncode(ids.toSet().toList())),
           ],
+          readsFrom: {_db.messageRows},
         )
         .get();
     return [
@@ -3830,7 +4136,7 @@ ORDER BY m.message_order DESC LIMIT 20
           timestamp: _dateTimeFromSqlite(row.data['timestamp']),
           groupId: row.readNullable<String>('group_id'),
           version: row.read<int>('version'),
-        ),
+        )..hydrateStorageOrder(row.read<int>('message_order')),
     ];
   }
 
@@ -3957,38 +4263,14 @@ ORDER BY m.message_order DESC LIMIT 20
         .toSet()
         .toList();
     if (cleanTokens.isEmpty || limit <= 0) return const [];
-    await _ensureMessageSearchFts();
+    final tokenJson = MessageSearchIndex.tokenBindings(
+      cleanTokens,
+      prefix: false,
+    );
+    if (tokenJson == null) return const [];
+    await messageSearch.catchUp();
     await _genUiSearch.ensure();
-    final useSubstringFallback = cleanTokens.any(_requiresCjkFallback);
     Future<List<ConversationSearchMatch>> read() => _db.transaction(() async {
-      String escapeLike(String value) => value
-          .replaceAll(r'\', r'\\')
-          .replaceAll('%', r'\%')
-          .replaceAll('_', r'\_');
-      final tokenJson = jsonEncode([
-        for (final token in cleanTokens)
-          {
-            'pattern': '%${escapeLike(token)}%',
-            'fts': '"${token.replaceAll('"', '""')}"',
-          },
-      ]);
-      // Two fixed SELECTs, independent of token count. One UNION per token hits
-      // SQLite's compound SELECT ceiling for an otherwise valid long query.
-      final hits = useSubstringFallback
-          ? '''
-      SELECT t.token_index, p.revision_id FROM tokens t CROSS JOIN message_part_rows p
-      WHERE p.kind='text' AND LOWER(p.payload) LIKE t.pattern ESCAPE '\\'
-      UNION
-      SELECT t.token_index, s.revision_id FROM tokens t CROSS JOIN gen_ui_surface_state_rows s
-      WHERE LOWER(s.search_text) LIKE t.pattern ESCAPE '\\'
-    '''
-          : '''
-      SELECT t.token_index, f.revision_id FROM tokens t CROSS JOIN message_search_fts f
-      WHERE f.payload MATCH t.fts
-      UNION
-      SELECT t.token_index, s.revision_id FROM tokens t CROSS JOIN gen_ui_surface_search f
-      JOIN gen_ui_surface_state_rows s ON s.rowid=f.rowid WHERE f.search_text MATCH t.fts
-    ''';
       final scopeArgs = <Variable>[];
       var scopeSql = '';
       if (conversationId != null && conversationId.isNotEmpty) {
@@ -3998,6 +4280,10 @@ ORDER BY m.message_order DESC LIMIT 20
           excludeConversationId.isNotEmpty) {
         scopeSql = 'AND c.id <> ?';
         scopeArgs.add(Variable<String>(excludeConversationId));
+      }
+      if (conversationId == null || conversationId.isEmpty) {
+        scopeSql +=
+            " AND (CASE WHEN json_valid(c.extras_json) THEN json_type(c.extras_json, '\$.subagent') END) IS NULL";
       }
       if (assistantId != null && assistantId.isNotEmpty) {
         scopeSql += ' AND (c.assistant_id = ? OR c.assistant_id IS NULL)';
@@ -4024,10 +4310,10 @@ ORDER BY m.message_order DESC LIMIT 20
         FROM message_rows m LEFT JOIN selections s
           ON s.conversation_id=m.conversation_id AND s.group_id=COALESCE(m.group_id,m.id)
         GROUP BY m.conversation_id, COALESCE(m.group_id,m.id)
-      ), tokens AS (
-        SELECT CAST(key AS INTEGER) AS token_index, json_extract(value,'\$.pattern') AS pattern,
-          json_extract(value,'\$.fts') AS fts FROM json_each(?)
-      ), token_hits AS ($hits)
+      ), ${MessageSearchIndex.tokensCte}, token_hits AS (
+        SELECT h.token_index, h.revision_id FROM (${MessageSearchIndex.hitsSql}) h
+        JOIN message_rows hm ON hm.id = h.revision_id WHERE hm.is_streaming = 0
+      )
       SELECT c.id AS conversation_id, c.title AS conversation_title, c.updated_at,
         m.id AS message_id, m.role AS message_role, m.group_id, m.version,
         (SELECT GROUP_CONCAT(payload, '') FROM (
@@ -4226,9 +4512,33 @@ ORDER BY m.message_order DESC LIMIT 20
       }
       return matches;
     });
-    return useSubstringFallback
-        ? read()
-        : _genUiSearch.retryOnFtsCorruption(read);
+    return _genUiSearch.retryOnFtsCorruption(read);
+  }
+
+  /// Newest visible messages containing every one of [tokens].
+  ///
+  /// Searches whatever is indexed so far; call [MessageSearchIndex.catchUp]
+  /// on [messageSearch] to finish indexing.
+  Future<List<MessageSearchHit>> searchMessages({
+    required List<String> tokens,
+    Set<String>? assistantIds,
+    Set<String> excludedConversationIds = const {},
+    int limit = 2000,
+  }) async {
+    await messageSearch.ensureInstalled();
+    await _genUiSearch.ensure();
+    return _observer.measure(
+      ChatDatabaseOperation.querySearch,
+      () => _genUiSearch.retryOnFtsCorruption(
+        () => messageSearch.search(
+          tokens: tokens,
+          assistantIds: assistantIds,
+          excludedConversationIds: excludedConversationIds,
+          limit: limit,
+        ),
+      ),
+      resultCount: (rows) => rows.length,
+    );
   }
 
   Future<Map<String, UiSearchText>> _searchTextForCandidates(
@@ -4250,184 +4560,6 @@ ORDER BY m.message_order DESC LIMIT 20
       }
     }
     return result;
-  }
-
-  Future<ChatStatsAggregate> queryStatsAggregate({
-    required DateTime? rangeStart,
-    required DateTime? rangeEndExclusive,
-    required DateTime heatmapStart,
-    required DateTime trendStart,
-    required DateTime trendEndExclusive,
-  }) async {
-    final start = rangeStart?.microsecondsSinceEpoch;
-    final end = rangeEndExclusive?.microsecondsSinceEpoch;
-    final rangeClause = <String>[
-      if (start != null) 'm.timestamp >= ?',
-      if (end != null) 'm.timestamp < ?',
-    ].join(' AND ');
-    final rangeWhere = rangeClause.isEmpty ? '' : 'AND $rangeClause';
-    final rangeVariables = <Variable>[
-      if (start != null) Variable<int>(start),
-      if (end != null) Variable<int>(end),
-    ];
-    final conversationRangeClause = <String>[
-      if (start != null) 'c.created_at >= ?',
-      if (end != null) 'c.created_at < ?',
-    ].join(' AND ');
-
-    final summary = await _db
-        .customSelect(
-          '''
-      SELECT
-        (SELECT COUNT(*) FROM conversation_rows c
-          ${conversationRangeClause.isEmpty ? '' : 'WHERE $conversationRangeClause'}) AS conversations,
-        COUNT(*) AS messages,
-        COALESCE(SUM(prompt_tokens), 0) AS input_tokens,
-        COALESCE(SUM(completion_tokens), 0) AS output_tokens,
-        COALESCE(SUM(cached_tokens), 0) AS cached_tokens
-      FROM message_rows m WHERE 1 = 1 $rangeWhere;
-    ''',
-          variables: [...rangeVariables, ...rangeVariables],
-        )
-        .getSingle();
-
-    final heatmapRows = await _db
-        .customSelect(
-          '''
-      SELECT strftime('%Y-%m-%d', m.timestamp / 1000000.0,
-          'unixepoch', 'localtime') AS day,
-        COUNT(*) AS message_count
-      FROM message_rows m
-      WHERE m.timestamp >= ?
-      GROUP BY day ORDER BY day;
-    ''',
-          variables: [Variable<int>(heatmapStart.microsecondsSinceEpoch)],
-        )
-        .get();
-
-    final trendRows = await _db
-        .customSelect(
-          '''
-      SELECT strftime('%Y-%m-%d', m.timestamp / 1000000.0,
-          'unixepoch', 'localtime') AS day,
-        COALESCE(NULLIF(TRIM(m.provider_id), ''), '_unknown') AS provider_id,
-        COUNT(*) AS activity_count,
-        COALESCE(SUM(m.prompt_tokens), 0) AS input_tokens,
-        COALESCE(SUM(m.completion_tokens), 0) AS output_tokens,
-        COALESCE(SUM(m.cached_tokens), 0) AS cached_tokens,
-        COALESCE(SUM(MAX(COALESCE(m.total_tokens, 0)
-          - COALESCE(m.prompt_tokens, 0)
-          - COALESCE(m.completion_tokens, 0), 0)), 0) AS uncategorized_tokens
-      FROM message_rows m
-      WHERE m.timestamp >= ? AND m.timestamp < ?
-        AND (NULLIF(TRIM(m.provider_id), '') IS NOT NULL
-          OR COALESCE(m.prompt_tokens, 0) != 0
-          OR COALESCE(m.completion_tokens, 0) != 0
-          OR COALESCE(m.cached_tokens, 0) != 0
-          OR COALESCE(m.total_tokens, 0) != 0)
-      GROUP BY day, provider_id ORDER BY day, provider_id;
-    ''',
-          variables: [
-            Variable<int>(trendStart.microsecondsSinceEpoch),
-            Variable<int>(trendEndExclusive.microsecondsSinceEpoch),
-          ],
-        )
-        .get();
-
-    final modelRows = await _db.customSelect('''
-      SELECT m.model_id AS id, NULLIF(TRIM(m.provider_id), '') AS provider_id,
-        CASE WHEN MIN(m.provider_id) = MAX(m.provider_id)
-          THEN MIN(m.provider_id) END AS original_provider_id,
-        COUNT(*) AS item_count,
-        COALESCE(SUM(m.prompt_tokens), 0) AS input_tokens,
-        COALESCE(SUM(m.completion_tokens), 0) AS output_tokens,
-        COALESCE(SUM(m.cached_tokens), 0) AS cached_tokens,
-        COALESCE(SUM(CAST(json_extract(m.extras_json, '\$."tokens.cacheWrite"')
-          AS INTEGER)), 0) AS cache_write_tokens
-      FROM message_rows m
-      WHERE NULLIF(TRIM(m.model_id), '') IS NOT NULL $rangeWhere
-      GROUP BY m.model_id, NULLIF(TRIM(m.provider_id), '')
-      ORDER BY item_count DESC, id, provider_id;
-    ''', variables: rangeVariables).get();
-    final topicRows = await _db.customSelect('''
-      SELECT c.id AS id, c.title AS label, COUNT(*) AS item_count
-      FROM message_rows m
-      JOIN conversation_rows c ON c.id = m.conversation_id
-      WHERE 1 = 1 $rangeWhere
-      GROUP BY c.id, c.title ORDER BY item_count DESC, c.id;
-    ''', variables: rangeVariables).get();
-    final conversationRange = <String>[
-      if (start != null) 'created_at >= ?',
-      if (end != null) 'created_at < ?',
-    ].join(' AND ');
-    final assistantRows = await _db.customSelect('''
-      SELECT COALESCE(NULLIF(TRIM(assistant_id), ''), '_default') AS id,
-        COUNT(*) AS item_count
-      FROM conversation_rows
-      ${conversationRange.isEmpty ? '' : 'WHERE $conversationRange'}
-      GROUP BY id ORDER BY item_count DESC, id;
-    ''', variables: rangeVariables).get();
-
-    return ChatStatsAggregate(
-      conversations: summary.read<int>('conversations'),
-      totals: ChatStatsTotals(
-        messages: summary.read<int>('messages'),
-        inputTokens: summary.read<int>('input_tokens'),
-        outputTokens: summary.read<int>('output_tokens'),
-        cachedTokens: summary.read<int>('cached_tokens'),
-      ),
-      heatmap: [
-        for (final row in heatmapRows)
-          ChatStatsDayCount(
-            day: DateTime.parse(row.read<String>('day')),
-            count: row.read<int>('message_count'),
-          ),
-      ],
-      trend: [
-        for (final row in trendRows)
-          ChatStatsTrendBucket(
-            day: DateTime.parse(row.read<String>('day')),
-            providerId: row.read<String>('provider_id'),
-            activityCount: row.read<int>('activity_count'),
-            inputTokens: row.read<int>('input_tokens'),
-            outputTokens: row.read<int>('output_tokens'),
-            cachedTokens: row.read<int>('cached_tokens'),
-            uncategorizedTokens: row.read<int>('uncategorized_tokens'),
-          ),
-      ],
-      models: [
-        for (final row in modelRows)
-          ChatStatsRank(
-            id: row.read<String>('id'),
-            label: row.read<String>('id'),
-            count: row.read<int>('item_count'),
-            providerId: row.readNullable<String>('provider_id'),
-            originalProviderId: row.readNullable<String>(
-              'original_provider_id',
-            ),
-            inputTokens: row.read<int>('input_tokens'),
-            outputTokens: row.read<int>('output_tokens'),
-            cachedTokens: row.read<int>('cached_tokens'),
-            cacheWriteTokens: row.read<int>('cache_write_tokens'),
-          ),
-      ],
-      assistants: [
-        for (final row in assistantRows)
-          ChatStatsRank(
-            id: row.read<String>('id'),
-            label: row.read<String>('id'),
-            count: row.read<int>('item_count'),
-          ),
-      ],
-      topics: [
-        for (final row in topicRows)
-          ChatStatsRank(
-            id: row.read<String>('id'),
-            label: row.read<String>('label'),
-            count: row.read<int>('item_count'),
-          ),
-      ],
-    );
   }
 
   Future<void> registerAsset({
@@ -4578,6 +4710,12 @@ ORDER BY m.message_order DESC LIMIT 20
       [revisionId, assetId],
     );
   }
+
+  Future<bool> hasTrackedAssets() async =>
+      await _db
+          .customSelect('SELECT 1 FROM asset_rows LIMIT 1')
+          .getSingleOrNull() !=
+      null;
 
   Future<int> getAttachmentRetentionDays() async => AttachmentRetention.days(
     await BusinessRepository(
@@ -4976,188 +5114,6 @@ ORDER BY m.message_order DESC LIMIT 20
     });
   }
 
-  bool _requiresCjkFallback(String token) {
-    return RegExp(
-      r'[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]',
-    ).hasMatch(token);
-  }
-
-  Future<void> _ensureMessageSearchFts() async {
-    if (_messageSearchFtsReady) return;
-    final existing = await _db
-        .customSelect(
-          "SELECT sql FROM sqlite_master "
-          "WHERE type = 'table' AND name = 'message_search_fts';",
-        )
-        .getSingleOrNull();
-    final existingSql = existing?.readNullable<String>('sql') ?? '';
-    final externalContent =
-        existingSql.contains("content='message_part_rows'") &&
-        existingSql.contains("content_rowid='part_id'");
-    if (existing != null && !externalContent) {
-      await _db.transaction(() async {
-        await _db.customStatement(
-          'DROP TRIGGER IF EXISTS message_search_fts_insert;',
-        );
-        await _db.customStatement(
-          'DROP TRIGGER IF EXISTS message_search_fts_delete;',
-        );
-        await _db.customStatement(
-          'DROP TRIGGER IF EXISTS message_search_fts_update;',
-        );
-        await _db.customStatement(
-          'DROP TRIGGER IF EXISTS message_search_fts_finalize;',
-        );
-        await _db.customStatement(
-          'DROP TRIGGER IF EXISTS message_search_fts_unindex;',
-        );
-        await _db.customStatement(
-          'DROP TRIGGER IF EXISTS message_search_fts_message_delete;',
-        );
-        await _db.customStatement('DROP TABLE message_search_fts;');
-      });
-    }
-    final needsRebuild = existing == null || !externalContent;
-    await _db.customStatement('''
-      CREATE VIRTUAL TABLE IF NOT EXISTS message_search_fts USING fts5(
-        revision_id UNINDEXED,
-        conversation_id UNINDEXED,
-        payload,
-        content='message_part_rows',
-        content_rowid='part_id',
-        tokenize = 'unicode61 remove_diacritics 2'
-      );
-    ''');
-    // Index only finalized text parts. Positive EXISTS (not NOT EXISTS) so a
-    // deferred part insert that races ahead of its message_rows parent stays
-    // out of the index until a later finalize/rebuild path can see is_streaming=0.
-    await _db.customStatement('''
-      CREATE TRIGGER IF NOT EXISTS message_search_fts_insert
-      AFTER INSERT ON message_part_rows
-      WHEN new.kind = 'text'
-       AND EXISTS (
-         SELECT 1 FROM message_rows m
-         WHERE m.id = new.revision_id AND m.is_streaming = 0
-       )
-      BEGIN
-        INSERT INTO message_search_fts(
-          rowid, revision_id, conversation_id, payload
-        ) VALUES (
-          new.part_id, new.revision_id, new.conversation_id, new.payload
-        );
-      END;
-    ''');
-    // Symmetric with insert: only reverse-delete postings that were indexed.
-    // During ON DELETE CASCADE the parent message_rows row is already gone, so
-    // this WHEN fails — message_search_fts_message_delete covers that path.
-    await _db.customStatement('''
-      CREATE TRIGGER IF NOT EXISTS message_search_fts_delete
-      AFTER DELETE ON message_part_rows
-      WHEN old.kind = 'text'
-       AND EXISTS (
-         SELECT 1 FROM message_rows m
-         WHERE m.id = old.revision_id AND m.is_streaming = 0
-       )
-      BEGIN
-        INSERT INTO message_search_fts(
-          message_search_fts, rowid, revision_id, conversation_id, payload
-        ) VALUES (
-          'delete', old.part_id, old.revision_id, old.conversation_id,
-          old.payload
-        );
-      END;
-    ''');
-    // Payload updates include streaming checkpoints and sandbox path rewrites.
-    await _db.customStatement('''
-      CREATE TRIGGER IF NOT EXISTS message_search_fts_update
-      AFTER UPDATE OF payload, conversation_id, kind ON message_part_rows
-      WHEN (old.kind = 'text' OR new.kind = 'text')
-       AND EXISTS (
-         SELECT 1 FROM message_rows m
-         WHERE m.id = new.revision_id AND m.is_streaming = 0
-       )
-      BEGIN
-        INSERT INTO message_search_fts(
-          message_search_fts, rowid, revision_id, conversation_id, payload
-        )
-        SELECT
-          'delete', old.part_id, old.revision_id, old.conversation_id,
-          old.payload
-        WHERE old.kind = 'text';
-        INSERT INTO message_search_fts(
-          rowid, revision_id, conversation_id, payload
-        )
-        SELECT
-          new.part_id, new.revision_id, new.conversation_id, new.payload
-        WHERE new.kind = 'text';
-      END;
-    ''');
-    // Streaming checkpoints defer FTS; when is_streaming flips to 0, index the
-    // text parts present at that moment. The subsequent part rewrite (if any)
-    // then updates changed parts under the finalized gate.
-    await _db.customStatement('''
-      CREATE TRIGGER IF NOT EXISTS message_search_fts_finalize
-      AFTER UPDATE OF is_streaming ON message_rows
-      WHEN old.is_streaming <> 0 AND new.is_streaming = 0
-      BEGIN
-        INSERT INTO message_search_fts(
-          rowid, revision_id, conversation_id, payload
-        )
-        SELECT
-          p.part_id, p.revision_id, p.conversation_id, p.payload
-        FROM message_part_rows p
-        WHERE p.revision_id = new.id AND p.kind = 'text';
-      END;
-    ''');
-    // Symmetric with finalize: reopening a finished revision (0→1) must drop
-    // its postings before streaming checkpoints rewrite parts under the
-    // is_streaming≠0 gate that would otherwise leave orphan FTS rows.
-    await _db.customStatement('''
-      CREATE TRIGGER IF NOT EXISTS message_search_fts_unindex
-      AFTER UPDATE OF is_streaming ON message_rows
-      WHEN old.is_streaming = 0 AND new.is_streaming <> 0
-      BEGIN
-        INSERT INTO message_search_fts(
-          message_search_fts, rowid, revision_id, conversation_id, payload
-        )
-        SELECT
-          'delete', p.part_id, p.revision_id, p.conversation_id, p.payload
-        FROM message_part_rows p
-        WHERE p.revision_id = new.id AND p.kind = 'text';
-      END;
-    ''');
-    // Cascade deletes remove parts after the parent row is invisible to the
-    // part DELETE trigger's EXISTS gate. Clean FTS here first, and only for
-    // revisions that were eligible to be indexed (is_streaming = 0).
-    await _db.customStatement('''
-      CREATE TRIGGER IF NOT EXISTS message_search_fts_message_delete
-      BEFORE DELETE ON message_rows
-      WHEN old.is_streaming = 0
-      BEGIN
-        INSERT INTO message_search_fts(
-          message_search_fts, rowid, revision_id, conversation_id, payload
-        )
-        SELECT
-          'delete', p.part_id, p.revision_id, p.conversation_id, p.payload
-        FROM message_part_rows p
-        WHERE p.revision_id = old.id AND p.kind = 'text';
-      END;
-    ''');
-    if (needsRebuild) {
-      await _db.customStatement('''
-        INSERT INTO message_search_fts(
-          rowid, revision_id, conversation_id, payload
-        )
-        SELECT
-          p.part_id, p.revision_id, p.conversation_id, p.payload
-        FROM message_part_rows p
-        INNER JOIN message_rows m ON m.id = p.revision_id
-        WHERE p.kind = 'text' AND m.is_streaming = 0;
-      ''');
-    }
-    _messageSearchFtsReady = true;
-  }
-
   Future<void> _invalidateEmptyAcknowledgement() async {
     final file = _databaseFile;
     if (file != null) {
@@ -5192,6 +5148,24 @@ ORDER BY m.message_order DESC LIMIT 20
         );
   }
 
+  Future<void> putSubagentConversations(
+    String parentId,
+    String messageId,
+    List<Conversation> children,
+  ) => _writeTransaction(() async {
+    final owner =
+        await (_db.select(_db.messageRows)..where(
+              (m) => m.id.equals(messageId) & m.conversationId.equals(parentId),
+            ))
+            .getSingleOrNull();
+    if (owner == null || owner.role != 'assistant') {
+      throw StateError('parent_message_removed');
+    }
+    for (final child in children) {
+      await putConversation(child);
+    }
+  });
+
   Future<void> putConversation(Conversation conversation) async {
     await _db.transaction(() async {
       await _invalidateEmptyAcknowledgement();
@@ -5207,12 +5181,35 @@ ORDER BY m.message_order DESC LIMIT 20
             ),
           );
       if (updated == 0) {
+        // The insert trigger initializes the empty timeline in this write.
+        // Its first reader can then open the chat without taking a write lock.
+        await _timelineIndex.ensureInstalled();
         await _db
             .into(_db.conversationRows)
             .insert(_conversationCompanion(conversation));
       }
       await _replaceMcpServers(conversation.id, conversation.mcpServerIds);
     });
+  }
+
+  Future<bool> updateConversationTitle(
+    String id,
+    String title,
+    DateTime updatedAt, {
+    String? expectedTitle,
+  }) async {
+    final query = _db.update(_db.conversationRows)
+      ..where((r) => r.id.equals(id));
+    if (expectedTitle != null) {
+      query.where((r) => r.title.equals(expectedTitle));
+    }
+    final changed = await query.write(
+      ConversationRowsCompanion(
+        title: Value(title),
+        updatedAt: Value(updatedAt),
+      ),
+    );
+    return changed != 0;
   }
 
   /// Reads [conversationId]'s extras, applies [update], and writes the result
@@ -5293,9 +5290,67 @@ ORDER BY m.message_order DESC LIMIT 20
         await putConversation(conversation);
       });
 
-  Future<Conversation?> duplicateConversation(String sourceId) async {
+  Future<Conversation?> _copyConversation(
+    String sourceId,
+    Future<Conversation?> Function(String targetId) copyRows,
+  ) async {
     await genUiStates.flush();
-    return _writeTransaction(() async {
+    final targetId = const Uuid().v4();
+    final files = await _filesForCopy(sourceId, targetId);
+    Future<Conversation?> write() => _writeTransaction(() async {
+      final copied = await copyRows(targetId);
+      if (copied != null) {
+        await files?.copyReferencedFiles(_db);
+        await _sealGenUiSearch(copied.messageIds);
+      }
+      return copied;
+    });
+    return files == null ? write() : files.protect(write);
+  }
+
+  Future<ConversationSessionCopy?> _filesForCopy(
+    String sourceId,
+    String targetId, {
+    Map<String, String> transientFileSessions = const {},
+  }) async {
+    if (_databaseFile == null) return null;
+    final rows = await _db.customSelect(sharedFileSessionsSql).get();
+    final fileSessions = decodeSharedFileSessions(
+      rows.map((row) => (row.read<String>('id'), row.data['parent'])),
+    )..addAll(transientFileSessions);
+    return ConversationSessionCopy.locate(
+      _databaseFile,
+      sourceId,
+      targetId,
+      fileSessions: fileSessions,
+    );
+  }
+
+  /// A promoted temporary transcript already has cloned revisions in an
+  /// unpublished persistent chat. Give the retained files their own owner
+  /// before exposing that chat or releasing its source attachments.
+  Future<void> copyPromotedSessionFiles({
+    required String sourceId,
+    required String targetId,
+    required Map<String, String> transientFileSessions,
+  }) async {
+    final files = await _filesForCopy(
+      sourceId,
+      targetId,
+      transientFileSessions: transientFileSessions,
+    );
+    if (files != null) {
+      await files.protect(
+        () => _writeTransaction(() async {
+          await files.copyReferencedFiles(_db);
+          await _sealGenUiSearch(await _messageIds('main', targetId));
+        }),
+      );
+    }
+  }
+
+  Future<Conversation?> duplicateConversation(String sourceId) {
+    return _copyConversation(sourceId, (targetId) async {
       await readContextOperations(sourceId);
       final sourceRow = await (_db.select(
         _db.conversationRows,
@@ -5308,7 +5363,6 @@ ORDER BY m.message_order DESC LIMIT 20
                 ..orderBy([(row) => OrderingTerm.asc(row.messageOrder)]))
               .get();
       const uuid = Uuid();
-      final targetId = uuid.v4();
       final messageIdMap = {
         for (final message in sourceMessages) message.id: uuid.v4(),
       };
@@ -5328,7 +5382,8 @@ ORDER BY m.message_order DESC LIMIT 20
       final duplicatedAt = DateTime.now();
       final duplicate = source.copyWith(
         title: await _nextForkTitle(source.title),
-        extras: ToolPermissionMode.withoutGrant(source.extras),
+        extras: ToolPermissionMode.withoutGrant(source.extras)
+          ..remove('subagent'),
         id: targetId,
         createdAt: duplicatedAt,
         updatedAt: duplicatedAt,
@@ -5471,7 +5526,6 @@ ORDER BY m.message_order DESC LIMIT 20
       messageIdMap: messageIdMap,
       targetConversationId: targetConversationId,
     );
-    await _sealGenUiSearch(messageIdMap.values);
     await _db.customStatement(
       'INSERT OR IGNORE INTO asset_reference_dirty_rows(revision_id) '
       'SELECT revision_id FROM message_asset_rows WHERE conversation_id = ? '
@@ -5489,9 +5543,8 @@ ORDER BY m.message_order DESC LIMIT 20
     required String targetRevisionId,
     String? assistantId,
     bool preserveVersions = true,
-  }) async {
-    await genUiStates.flush();
-    return _writeTransaction(() async {
+  }) {
+    return _copyConversation(sourceId, (targetId) async {
       await readContextOperations(sourceId);
       final sourceRow = await (_db.select(
         _db.conversationRows,
@@ -5551,7 +5604,6 @@ ORDER BY m.message_order DESC LIMIT 20
         }
       }
       const uuid = Uuid();
-      final targetId = uuid.v4();
       final messageIdMap = {for (final message in kept) message.id: uuid.v4()};
       final groupIdMap = <String, String>{};
       for (final message in kept) {
@@ -5616,7 +5668,8 @@ ORDER BY m.message_order DESC LIMIT 20
                 messageIds: [
                   for (final message in kept) messageIdMap[message.id]!,
                 ],
-                extras: ToolPermissionMode.withoutGrant(source.extras),
+                extras: ToolPermissionMode.withoutGrant(source.extras)
+                  ..remove('subagent'),
               ),
             ),
           );
@@ -5857,6 +5910,10 @@ ORDER BY m.message_order DESC LIMIT 20
       ChatDatabaseOperation.commandAppendMessage,
       () => _writeTransaction(() async {
         await _assertContextState(conversation.id, expectedContextState);
+        await _deleteSubagents(
+          conversation.id,
+          groupId: assistantMessage.groupId!,
+        );
         var current = conversation;
         if (truncateFuture) {
           current = await _truncateLinearMessageGroupsAfter(
@@ -5932,41 +5989,42 @@ ORDER BY m.message_order DESC LIMIT 20
     );
   }
 
+  Future<int> _groupAnchorOrder(String conversationId, String groupId) async {
+    await _timelineIndex.ensureConversation(conversationId);
+    final row = await _db
+        .customSelect(
+          'SELECT anchor_order FROM timeline_group_rows WHERE conversation_id=? AND group_id=?',
+          variables: [
+            Variable<String>(conversationId),
+            Variable<String>(groupId),
+          ],
+        )
+        .getSingleOrNull();
+    if (row == null) throw StateError('linear_message_group_missing');
+    return row.read<int>('anchor_order');
+  }
+
   Future<Conversation> _truncateLinearMessageGroupsAfter({
     required Conversation conversation,
     required String anchorGroupId,
   }) async {
-    final rows =
-        await (_db.select(_db.messageRows)
-              ..where((row) => row.conversationId.equals(conversation.id))
-              ..orderBy([(row) => OrderingTerm.asc(row.messageOrder)]))
-            .get();
-    final firstOrderByGroup = <String, int>{};
-    for (final row in rows) {
-      final groupId = row.groupId ?? row.id;
-      final current = firstOrderByGroup[groupId];
-      if (current == null || row.messageOrder < current) {
-        firstOrderByGroup[groupId] = row.messageOrder;
-      }
-    }
-    final anchorOrder = firstOrderByGroup[anchorGroupId];
-    if (anchorOrder == null) {
-      throw StateError('linear_message_group_missing');
-    }
-    final trailingGroupIds = {
-      for (final entry in firstOrderByGroup.entries)
-        if (entry.value > anchorOrder) entry.key,
-    };
-    if (trailingGroupIds.isEmpty) return conversation;
-
-    final trailing = rows
-        .where((row) => trailingGroupIds.contains(row.groupId ?? row.id))
-        .toList(growable: false);
+    final anchor = await _groupAnchorOrder(conversation.id, anchorGroupId);
+    final trailing = await _db
+        .customSelect(
+          '''
+SELECT r.revision_id, g.group_id FROM timeline_group_rows g
+CROSS JOIN timeline_revision_rows r ON r.conversation_id=g.conversation_id AND r.group_id=g.group_id
+WHERE g.conversation_id=? AND g.anchor_order>?
+''',
+          variables: [Variable<String>(conversation.id), Variable<int>(anchor)],
+        )
+        .get();
+    if (trailing.isEmpty) return conversation;
     final deleted = await _deleteMessages(
       conversationId: conversation.id,
-      messageIds: trailing.map((row) => row.id).toSet(),
+      messageIds: {for (final row in trailing) row.read<String>('revision_id')},
       versionSelectionChanges: {
-        for (final groupId in trailingGroupIds) groupId: null,
+        for (final row in trailing) row.read<String>('group_id'): null,
       },
     );
     return deleted?.conversation ?? conversation;
@@ -6050,6 +6108,7 @@ ORDER BY m.message_order DESC LIMIT 20
     ChatMessage message, {
     List<Map<String, dynamic>>? toolEvents,
     bool streamingCheckpoint = false,
+    bool publishStorageParts = true,
   }) async {
     // Other writers (edits, imports, recovery) invalidate the streaming base
     // immediately. A rollback only costs a cache miss, never skipped writes.
@@ -6081,10 +6140,14 @@ ORDER BY m.message_order DESC LIMIT 20
     if (effectiveReasoningText != null && effectiveReasoningText.isNotEmpty) {
       message = message.copyWith(reasoningText: effectiveReasoningText);
     }
-    final parts = _partsForPersistence(message, toolEvents);
+    final parts = _partsForPersistence(
+      message,
+      toolEvents,
+      streamingCheckpoint: streamingCheckpoint,
+    );
     final canonical = message.copyWith(parts: parts);
     await genUiStates.reconcileSource(canonical);
-    if (UiMessageSource.of(parts).hasCandidate) {
+    if (publishStorageParts && UiMessageSource.of(parts).hasCandidate) {
       // Validate/copy before COMMIT. Publishing cannot throw after durability.
       final publishParts = originalMessage.prepareStorageParts(parts);
       genUiStates.afterCommit(publishParts);
@@ -6230,7 +6293,7 @@ ORDER BY m.message_order DESC LIMIT 20
                 ..where((row) => row.id.equals(originalRow.conversationId)))
               .getSingleOrNull();
       if (conversationRow == null) return null;
-      await _assertContextState(
+      final checkedState = await _assertContextState(
         originalRow.conversationId,
         expectedContextState,
       );
@@ -6238,7 +6301,9 @@ ORDER BY m.message_order DESC LIMIT 20
       await _invalidateEmptyAcknowledgement();
       // Metadata only — body text is written via message parts.
       final groupId = originalRow.groupId ?? originalRow.id;
-      await _revokeContextForGroups(originalRow.conversationId, {groupId});
+      await _revokeContextForGroups(originalRow.conversationId, {
+        groupId,
+      }, checkedState: checkedState);
       final maxVersion = _db.messageRows.version.max();
       final maxVersionRow =
           await (_db.selectOnly(_db.messageRows)
@@ -6331,9 +6396,7 @@ ORDER BY m.message_order DESC LIMIT 20
           await _upsertProviderArtifact(message.id, artifact.kind, payload);
         }
       }
-      await (_db.update(_db.conversationRows)
-            ..where((row) => row.id.equals(conversation.id)))
-          .write(_conversationCompanion(conversation));
+      await _writeConversationVersions(conversation);
       if (draftSubmission != null) {
         await composerDrafts.consumeInTransaction(draftSubmission);
       }
@@ -6371,16 +6434,18 @@ ORDER BY m.message_order DESC LIMIT 20
       throw ArgumentError.value(version, 'version', 'must not be negative');
     }
     return _db.transaction(() async {
-      await _assertContextState(conversationId, expectedContextState);
+      final checkedState = await _assertContextState(
+        conversationId,
+        expectedContextState,
+      );
       final row =
           await (_db.select(_db.conversationRows)..where(
                 (conversation) => conversation.id.equals(conversationId),
               ))
               .getSingleOrNull();
       if (row == null) return null;
-      if (expectedContextState == null) {
-        await readContextMutationState(conversationId);
-      }
+      final state =
+          checkedState ?? await _readContextMutationState(conversationId);
       final current = await _conversationFromRow(row, includeMessageIds: false);
       final selections = Map<String, int>.from(current.versionSelections);
       if (version == null) {
@@ -6389,23 +6454,44 @@ ORDER BY m.message_order DESC LIMIT 20
         selections[groupId] = version;
       }
       if (jsonEncode(selections) != jsonEncode(current.versionSelections)) {
-        await _revokeContextForGroups(conversationId, {groupId});
+        await _revokeContextForGroups(conversationId, {
+          groupId,
+        }, checkedState: state);
       }
       final conversation = current.copyWith(
         truncateIndex: -1,
         versionSelections: selections,
         updatedAt: DateTime.now(),
       );
-      await (_db.update(_db.conversationRows)
-            ..where((conversation) => conversation.id.equals(conversationId)))
-          .write(_conversationCompanion(conversation));
+      await _writeConversationVersions(conversation);
       return conversation;
     });
   }
 
+  // Updating the conversation primary key, even to itself, makes SQLite check
+  // its foreign keys against the entire message history.
+  Future<int> _writeConversationVersions(
+    Conversation conversation, {
+    bool clearSuggestions = false,
+  }) =>
+      (_db.update(
+        _db.conversationRows,
+      )..where((row) => row.id.equals(conversation.id))).write(
+        ConversationRowsCompanion(
+          updatedAt: Value(conversation.updatedAt),
+          truncateIndex: Value(conversation.truncateIndex),
+          versionSelectionsJson: Value(
+            jsonEncode(conversation.versionSelections),
+          ),
+          chatSuggestionsJson: clearSuggestions
+              ? const Value('[]')
+              : const Value.absent(),
+        ),
+      );
+
   Future<void> putMigrationBatch({
     required List<Conversation> conversations,
-    required List<({ChatMessage message, int messageOrder})> messages,
+    required Iterable<({ChatMessage message, int messageOrder})> messages,
     required Map<String, List<Map<String, dynamic>>> toolEventsByMessageId,
     required Map<String, String> geminiSignaturesByMessageId,
   }) async {
@@ -6417,7 +6503,7 @@ ORDER BY m.message_order DESC LIMIT 20
     }
 
     await _writeTransaction(() async {
-      await _writeBackupData(
+      await _writeBackupDataBatched(
         conversations: conversations,
         messages: messages,
         toolEventsByMessageId: toolEventsByMessageId,
@@ -6481,12 +6567,7 @@ ORDER BY m.message_order DESC LIMIT 20
           messages.add((message: message, messageOrder: messageOrder));
         }
       }
-      await _writeBackupData(
-        conversations: conversations,
-        messages: messages,
-        toolEventsByMessageId: const {},
-        geminiSignaturesByMessageId: const {},
-      );
+      await _writeBackupData(conversations: conversations, messages: messages);
 
       for (final conversation in conversations) {
         await compression.saveOverrides(conversation.id, {'mode': 'off'});
@@ -6508,6 +6589,9 @@ ORDER BY m.message_order DESC LIMIT 20
         }
       }
 
+      await usageLedger.backfillFromMessages(
+        conversations.map((conversation) => conversation.id),
+      );
       await businessRepository.transformSnapshot(
         transformBusiness,
         writeReceipt: true,
@@ -6518,17 +6602,20 @@ ORDER BY m.message_order DESC LIMIT 20
 
   Future<void> replaceBackupData({
     required List<Conversation> conversations,
-    required List<({ChatMessage message, int messageOrder})> messages,
+    required Iterable<({ChatMessage message, int messageOrder})> messages,
     required Map<String, List<Map<String, dynamic>>> toolEventsByMessageId,
     required Map<String, String> geminiSignaturesByMessageId,
   }) async {
     await _writeTransaction(() async {
       await _clearChatRows();
-      await _writeBackupData(
+      await _writeBackupDataBatched(
         conversations: conversations,
         messages: messages,
         toolEventsByMessageId: toolEventsByMessageId,
         geminiSignaturesByMessageId: geminiSignaturesByMessageId,
+      );
+      await usageLedger.backfillFromMessages(
+        conversations.map((conversation) => conversation.id),
       );
       await _writeMigrationCompleteReceipt();
       await _acknowledgeIntentionalEmptyState();
@@ -6550,7 +6637,18 @@ ORDER BY m.message_order DESC LIMIT 20
         snapshotFile.absolute.path,
       ]);
       attached = true;
-      return await _writeTransaction(() async {
+      // An otherwise identical local topic may point at a different copy of
+      // an owner sorted later in the snapshot. Retry the transaction only when
+      // the complete ID map proves a candidate would bind the wrong file.
+      final rejected = <(String, String)>{};
+      final sourceFingerprints = <String, String>{};
+      final receiptStore = ExtensionEntityStore(_db);
+      Set<String>? linkCandidates;
+      Future<String> sourceFingerprint(String id) async =>
+          sourceFingerprints[id] ??=
+              await _conversationFingerprint('merge_source', id) ??
+              (throw StateError('merge_source_conversation'));
+      Future<BackupMergeReport> merge() => _writeTransaction(() async {
         // These rows own the workspace references carried by imported chats.
         // Device-local external folder grants are deliberately excluded.
         await _db.customStatement(
@@ -6560,18 +6658,35 @@ ORDER BY m.message_order DESC LIMIT 20
           "FROM merge_source.extension_entity_rows WHERE kind IN ('workspace', 'skill', 'composerPublishedFile');",
         );
         final compressionTemplateIds = await _importCompressionLibrary();
-        final sourceRows = await _db
-            .customSelect(
-              'SELECT id FROM merge_source.conversation_rows ORDER BY id;',
-            )
-            .get();
+        final sourceRows = await _db.customSelect(
+          r"""SELECT id,CASE WHEN json_valid(extras_json) THEN json_extract(extras_json,'$.subagent.parent') END AS parent,
+                      CASE WHEN json_valid(extras_json) THEN json_extract(extras_json,'$.subagent.message') END AS origin
+                      FROM merge_source.conversation_rows ORDER BY parent IS NOT NULL,id""",
+        ).get();
         var imported = 0;
         var deduplicated = 0;
         var skipped = 0;
         final remapped = <String, String>{};
         final importedIds = <String>[];
-        final allMessageIds = <String, String>{};
-        final importedQuoteExtras = <String, String>{};
+        final inserted = <String, String>{};
+        final matched =
+            <String, ({String target, Map<String, String> owners})>{};
+        final skippedIds = <String>{};
+        final creationRows = await _db
+            .customSelect(
+              'SELECT DISTINCT message_id FROM merge_source.generation_batch_rows WHERE message_id IS NOT NULL',
+            )
+            .get();
+        final creationSources = {
+          for (final row in creationRows) row.read<String>('message_id'),
+        };
+        final mappedIds = <String, String>{};
+        final importedQuoteIds = <String>[];
+        void rememberMapping(String source, String target) {
+          if (source != target || creationSources.contains(source)) {
+            mappedIds[source] = target;
+          }
+        }
 
         Future<void> mapExistingMessages(
           List<String> sourceIds,
@@ -6579,49 +6694,82 @@ ORDER BY m.message_order DESC LIMIT 20
         ) async {
           final targetIds = await _messageIds('main', targetId);
           for (var i = 0; i < sourceIds.length; i++) {
-            allMessageIds[sourceIds[i]] = targetIds[i];
+            rememberMapping(sourceIds[i], targetIds[i]);
           }
         }
 
         for (final sourceRow in sourceRows) {
           final sourceId = sourceRow.read<String>('id');
-          try {
-            await _requireValidMessageOrder('merge_source', sourceId);
-          } on StateError catch (error) {
-            if (error.message != 'conversation_message_order') rethrow;
-            skipped += 1;
+          final sourceParent = sourceRow.readNullable<String>('parent');
+          final sourceOrigin = sourceRow.readNullable<String>('origin');
+          final parent = remapped[sourceParent] ?? sourceParent;
+          final origin = mappedIds[sourceOrigin] ?? sourceOrigin;
+          if (sourceParent != null &&
+              (origin == null ||
+                  skippedIds.contains(sourceParent) ||
+                  await getMessageConversationId(origin) != parent)) {
+            skipped++;
+            skippedIds.add(sourceId);
             continue;
           }
-          final sourceFingerprint = await _conversationFingerprint(
-            'merge_source',
-            sourceId,
-          );
-          if (sourceFingerprint == null) {
-            throw StateError('merge_source_conversation');
-          }
-          final existingFingerprint = await _conversationFingerprint(
-            'main',
-            sourceId,
-          );
-          final sourceMessageIds = await _messageIds('merge_source', sourceId);
-          if (existingFingerprint == sourceFingerprint) {
-            await mapExistingMessages(sourceMessageIds, sourceId);
-            deduplicated += 1;
-            continue;
+          Future<bool> sameOwner(String candidate) async {
+            if (sourceParent == null) return true;
+            final owner = await _db
+                .customSelect(
+                  r"""SELECT json_extract(extras_json,'$.subagent.parent') AS parent,
+                json_extract(extras_json,'$.subagent.message') AS origin FROM conversation_rows WHERE id=?""",
+                  variables: [Variable<String>(candidate)],
+                )
+                .getSingleOrNull();
+            return owner?.data['parent'] == parent &&
+                owner?.data['origin'] == origin;
           }
 
-          final hasConversationConflict = existingFingerprint != null;
-          final hasMessageConflict = await _anyMessageIdExists(
-            sourceMessageIds,
-          );
+          final sourceMessageIds = await _orderedMergeSourceIds(sourceId);
+          if (sourceMessageIds == null) {
+            skipped++;
+            skippedIds.add(sourceId);
+            continue;
+          }
           var targetId = sourceId;
-          var remapWholeConversation =
-              hasConversationConflict || hasMessageConflict;
+          final remapWholeConversation = await _hasMergeIdConflict(sourceId);
           if (remapWholeConversation) {
+            final fingerprint = await sourceFingerprint(sourceId);
+            Future<bool> matches(String id, String? current) async {
+              if (current == null ||
+                  rejected.contains((sourceId, id)) ||
+                  !await sameOwner(id)) {
+                return false;
+              }
+              Map<String, String> owners = const {};
+              final receipt = (await receiptStore.get(
+                _mergeLinksReceipt,
+                id,
+              ))?.payload;
+              if (receipt?['source'] == sourceId &&
+                  receipt?['before'] == fingerprint &&
+                  receipt?['after'] == current &&
+                  receipt?['owners'] is Map) {
+                owners = Map<String, String>.from(receipt!['owners'] as Map);
+              } else if (current != fingerprint) {
+                return false;
+              }
+              matched[sourceId] = (target: id, owners: owners);
+              return true;
+            }
+
+            if (await matches(
+              sourceId,
+              await _conversationFingerprint('main', sourceId),
+            )) {
+              await mapExistingMessages(sourceMessageIds, sourceId);
+              deduplicated += 1;
+              continue;
+            }
             targetId = _deterministicMergeId(
               'conversation',
               sourceId,
-              sourceFingerprint,
+              fingerprint,
             );
             var suffix = 0;
             while (true) {
@@ -6630,7 +6778,7 @@ ORDER BY m.message_order DESC LIMIT 20
                 targetId,
               );
               if (candidateFingerprint == null) break;
-              if (candidateFingerprint == sourceFingerprint) {
+              if (await matches(targetId, candidateFingerprint)) {
                 await mapExistingMessages(sourceMessageIds, targetId);
                 deduplicated += 1;
                 remapped[sourceId] = targetId;
@@ -6639,7 +6787,7 @@ ORDER BY m.message_order DESC LIMIT 20
               }
               suffix += 1;
               targetId =
-                  '${_deterministicMergeId('conversation', sourceId, sourceFingerprint)}-$suffix';
+                  '${_deterministicMergeId('conversation', sourceId, fingerprint)}-$suffix';
             }
             if (targetId.isEmpty) continue;
             remapped[sourceId] = targetId;
@@ -6651,29 +6799,196 @@ ORDER BY m.message_order DESC LIMIT 20
                 ? _deterministicMergeId('message', messageId, targetId)
                 : messageId;
           }
-          allMessageIds.addAll(messageIdMap);
+          messageIdMap.forEach(rememberMapping);
           await _insertMergedConversation(
             sourceId: sourceId,
             targetId: targetId,
             messageIdMap: messageIdMap,
-            importedQuoteExtras: importedQuoteExtras,
+            importedQuoteIds: importedQuoteIds,
             compressionTemplateIds: compressionTemplateIds,
           );
+          if (parent != null && origin != null) {
+            // A snapshot can collide with both parent and child IDs. Bind the
+            // imported transcript to the selected copy, even on a later merge.
+            await _db.customStatement(
+              r"""
+              UPDATE conversation_rows SET extras_json=json_set(extras_json,
+                '$.subagent.parent',?, '$.subagent.message',?,
+                '$.subagent.group',(SELECT COALESCE(group_id,id) FROM message_rows WHERE id=?))
+              WHERE id=?""",
+              [parent, origin, origin, targetId],
+            );
+            if (remapWholeConversation) {
+              final row = await _db
+                  .customSelect(
+                    r"SELECT json_extract(extras_json,'$.subagent.lastMessage') AS id FROM conversation_rows WHERE id=?",
+                    variables: [Variable<String>(targetId)],
+                  )
+                  .getSingle();
+              if (messageIdMap[row.data['id']] case final String last) {
+                await _db.customStatement(
+                  r"UPDATE conversation_rows SET extras_json=json_set(extras_json,'$.subagent.lastMessage',?) WHERE id=?",
+                  [last, targetId],
+                );
+              }
+            }
+          }
           imported += 1;
           importedIds.add(targetId);
+          inserted[sourceId] = targetId;
         }
 
         // A quote can refer to a different conversation, including one sorted
         // later or deduplicated against an earlier import. Resolve only after
         // every source revision has its final destination, in this transaction.
-        for (final entry in importedQuoteExtras.entries) {
-          final remappedExtras = _remapQuoteExtras(entry.value, allMessageIds);
-          if (remappedExtras != entry.value) {
-            await _db.customStatement(
-              'UPDATE main.message_rows SET extras_json = ? WHERE id = ?',
-              [remappedExtras, entry.key],
+        final quotedSources = <String>{};
+        for (final ids in importedQuoteIds.slices(16)) {
+          final rows =
+              await (_db.selectOnly(_db.messageRows)
+                    ..addColumns([
+                      _db.messageRows.id,
+                      _db.messageRows.extrasJson,
+                    ])
+                    ..where(_db.messageRows.id.isIn(ids)))
+                  .get();
+          for (final row in rows) {
+            final raw = row.read(_db.messageRows.extrasJson)!;
+            if (remapped.isNotEmpty) {
+              final extras = _decodeExtrasJson(raw);
+              quotedSources.addAll(
+                QuoteRef.decodeList(extras['quotes'])
+                    .where((quote) => quote.hasSourceRange)
+                    .map((quote) => quote.messageId),
+              );
+            }
+            final extras = _remapQuoteExtras(raw, mappedIds);
+            if (extras != raw) {
+              await _db.customStatement(
+                'UPDATE main.message_rows SET extras_json = ? WHERE id = ?',
+                [extras, row.read(_db.messageRows.id)!],
+              );
+            }
+          }
+        }
+
+        if (remapped.isNotEmpty ||
+            matched.values.any((match) => match.owners.isNotEmpty)) {
+          linkCandidates ??= await ConversationSessionCopy.mergeLinkCandidates(
+            _db,
+          );
+        }
+        final candidates = linkCandidates ?? const <String>{};
+        final wrongTargets = <(String, String)>{};
+        for (final entry in matched.entries) {
+          if (!candidates.contains(entry.key)) continue;
+          final old = entry.value.owners;
+          if (!mapEquals(old, remapped) &&
+              (await ConversationSessionCopy.relinkMergedRows(
+                _db,
+                entry.key,
+                remapped,
+                inspectSource: true,
+                previousDestinations: old,
+              )).isNotEmpty) {
+            wrongTargets.add((entry.key, entry.value.target));
+          }
+        }
+        if (wrongTargets.isNotEmpty) throw _MergeSessionConflict(wrongTargets);
+
+        if (remapped.isNotEmpty) {
+          final shifts = <String, List<SessionTextShift>>{};
+          final uses = <String, Set<String>>{};
+          for (final entry in inserted.entries) {
+            if (!candidates.contains(entry.key)) continue;
+            final target = entry.value;
+            final used = await ConversationSessionCopy.relinkMergedRows(
+              _db,
+              target,
+              remapped,
+              textShifts: shifts,
+            );
+            if (used.isEmpty) continue;
+            await _genUiSearch.sealImportedConversation(target);
+            uses[entry.key] = used;
+          }
+          // A newly restored selection can refer to a body restored earlier.
+          // Reconstruct its UTF-16 edits from the source only when needed.
+          final reusedQuoteOwners = <String>{};
+          for (final ids in quotedSources.toList().slices(128)) {
+            final rows = await _db
+                .customSelect(
+                  'SELECT DISTINCT conversation_id FROM merge_source.message_rows '
+                  'WHERE id IN (${List.filled(ids.length, '?').join(',')})',
+                  variables: ids.map(Variable.withString).toList(),
+                )
+                .get();
+            reusedQuoteOwners.addAll(
+              rows.map((row) => row.read<String>('conversation_id')),
             );
           }
+          for (final source in reusedQuoteOwners) {
+            if (!candidates.contains(source) || !matched.containsKey(source)) {
+              continue;
+            }
+            final original = <String, List<SessionTextShift>>{};
+            await ConversationSessionCopy.relinkMergedRows(
+              _db,
+              source,
+              remapped,
+              inspectSource: true,
+              textShifts: original,
+            );
+            for (final entry in original.entries) {
+              shifts[mappedIds[entry.key] ?? entry.key] = entry.value;
+            }
+          }
+          for (final entry in inserted.entries) {
+            final target = entry.value;
+            final shifted =
+                shifts.isNotEmpty &&
+                await ConversationSessionCopy.moveTextRanges(
+                  _db,
+                  target,
+                  shifts,
+                );
+            final used = uses[entry.key] ?? const <String>{};
+            if (!shifted && used.isEmpty) continue;
+            // ID-rewriting changes actual message bytes. Keep both fingerprints
+            // so a repeat import can reuse this copy only while it is unedited.
+            await receiptStore.upsert(_mergeLinksReceipt, target, {
+              'source': entry.key,
+              'before': await sourceFingerprint(entry.key),
+              'after': await _conversationFingerprint('main', target),
+              'owners': {for (final id in used) id: remapped[id]},
+            }, ownerId: target);
+          }
+        }
+
+        // A favorite follows its message to the id the merge settled on,
+        // whether that message was imported or already here.
+        final favorites = await _db
+            .customSelect(
+              'SELECT f.id, f.owner_id, f.sort_order '
+              'FROM merge_source.extension_entity_rows f '
+              'JOIN merge_source.message_rows m '
+              'ON m.id = f.id AND m.conversation_id = f.owner_id '
+              'WHERE f.kind = ?',
+              variables: [
+                const Variable<String>(MessageFavoritesRepository.kind),
+              ],
+            )
+            .get();
+        for (final favorite in favorites) {
+          if (skippedIds.contains(favorite.readNullable<String>('owner_id'))) {
+            continue;
+          }
+          final id = favorite.read<String>('id');
+          await this.favorites.add(
+            mappedIds[id] ?? id,
+            at: DateTime.fromMicrosecondsSinceEpoch(
+              favorite.read<int>('sort_order'),
+            ),
+          );
         }
 
         final foreignKeyFailures = await _db
@@ -6682,25 +6997,28 @@ ORDER BY m.message_order DESC LIMIT 20
         if (foreignKeyFailures.isNotEmpty) {
           throw StateError('foreign_key_check');
         }
-        final creationSources = await _db
-            .customSelect(
-              'SELECT DISTINCT message_id FROM merge_source.generation_batch_rows WHERE message_id IS NOT NULL',
-            )
-            .get();
+        // The source's own ledger has no identity to merge by; the imported
+        // messages carry the usage that can be told apart.
+        await usageLedger.backfillFromMessages(importedIds);
         return BackupMergeReport(
           importedConversations: imported,
           deduplicatedConversations: deduplicated,
           skippedConversations: skipped,
           remappedConversationIds: Map.unmodifiable(remapped),
           mergedMessageIds: Map.unmodifiable({
-            for (final row in creationSources)
-              if (allMessageIds[row.read<String>('message_id')]
-                  case final target?)
-                row.read<String>('message_id'): target,
+            for (final source in creationSources)
+              if (mappedIds[source] case final target?) source: target,
           }),
           importedConversationIds: List.unmodifiable(importedIds),
         );
       });
+      while (true) {
+        try {
+          return await merge();
+        } on _MergeSessionConflict catch (conflict) {
+          rejected.addAll(conflict.pairs);
+        }
+      }
     } finally {
       if (attached) {
         await _db.customStatement('DETACH DATABASE merge_source;');
@@ -6708,83 +7026,78 @@ ORDER BY m.message_order DESC LIMIT 20
     }
   }
 
+  // An available data/HTTP attachment never needs a disk check. Extract only
+  // the scheme on the SQLite worker so inline image bytes stay out of Dart.
+  // Let the existing decoders handle malformed or missing fields.
+  static const _attachmentMayNeedCheck =
+      "CASE WHEN NOT json_valid(payload) THEN 1 "
+      r"WHEN json_type(payload, '$.unavailable') = 'true' THEN 1 "
+      r"ELSE COALESCE(lower(substr(json_extract(payload, '$.uri'),1,5)), '') != 'data:' "
+      r"AND COALESCE(lower(substr(json_extract(payload, '$.uri'),1,7)), '') != 'http://' "
+      r"AND COALESCE(lower(substr(json_extract(payload, '$.uri'),1,8)), '') != 'https://' END";
+
   /// Chats-only restore/merge: mark local attachment parts unavailable unless
   /// remote/data. Does not reuse path/hash coincidence from asset_rows.
   Future<int> recomputeAttachmentAvailabilityForConversations({
     required Iterable<String> conversationIds,
     required bool filesRestored,
   }) async {
-    final ids = conversationIds.toList(growable: false);
-    if (ids.isEmpty) return 0;
     var updated = 0;
-    for (final conversationId in ids) {
-      final messages = await getMessagesRange(
-        conversationId,
-        start: 0,
-        limit: 100000,
-      );
-      for (final message in messages) {
-        final nextParts = <MessagePart>[];
-        var changed = false;
-        for (final part in message.parts) {
-          if (part is ImagePart) {
-            final unavailable = await _unavailableForRestoredPart(
-              uri: part.uri,
-              filesRestored: filesRestored,
-            );
-            if (unavailable != part.unavailable) changed = true;
-            nextParts.add(
-              ImagePart(
-                uri: part.uri,
-                mime: part.mime,
-                assetId: part.assetId,
-                generationItemId: part.generationItemId,
-                unavailable: unavailable,
-              ),
-            );
-          } else if (part is FilePart) {
-            final unavailable = await _unavailableForRestoredPart(
-              uri: part.uri,
-              filesRestored: filesRestored,
-            );
-            if (unavailable != part.unavailable) changed = true;
-            nextParts.add(
-              FilePart(
-                uri: part.uri,
-                name: part.name,
-                mime: part.mime,
-                assetId: part.assetId,
-                unavailable: unavailable,
-              ),
-            );
-          } else {
-            nextParts.add(part);
+    for (final conversationId in conversationIds) {
+      updated += await _writeTransaction(() async {
+        final candidates = await _db
+            .customSelect(
+              'SELECT p.part_id FROM message_rows m JOIN message_part_rows p ON p.revision_id = m.id '
+              "WHERE m.conversation_id = ? AND p.kind IN ('image','file') AND $_attachmentMayNeedCheck",
+              variables: [Variable<String>(conversationId)],
+            )
+            .get();
+        final changed = <String>{};
+        for (final candidate in candidates) {
+          final partId = candidate.read<int>('part_id');
+          final row = await (_db.select(
+            _db.messagePartRows,
+          )..where((p) => p.partId.equals(partId))).getSingle();
+          final MessagePart part;
+          try {
+            part = MessagePart.fromRow(row.kind, row.payload);
+          } on FormatException {
+            continue;
           }
+          final (uri, wasUnavailable) = switch (part) {
+            ImagePart(:final uri, :final unavailable) ||
+            FilePart(:final uri, :final unavailable) => (uri, unavailable),
+            _ => throw StateError('unexpected_attachment_kind'),
+          };
+          final unavailable =
+              !isRemoteOrDataUri(uri) &&
+              (!filesRestored || !SandboxPathResolver.localFileExists(uri));
+          if (unavailable == wasUnavailable) continue;
+          // Only this flag changes. Other parts, context summaries, and any
+          // pending interactive UI state keep their original content.
+          final payload = unavailable
+              ? r"json_set(payload, '$.unavailable', json('true'))"
+              : r"json_remove(payload, '$.unavailable')";
+          await _db.customUpdate(
+            'UPDATE message_part_rows SET payload = $payload, updated_at = MAX(created_at, ?) WHERE part_id = ?',
+            variables: [
+              Variable<int>(DateTime.now().microsecondsSinceEpoch),
+              Variable<int>(partId),
+            ],
+            updates: {_db.messagePartRows},
+          );
+          changed.add(row.revisionId);
         }
-        if (!changed) continue;
-        // Availability is local restore bookkeeping, not an edit of the
-        // original attachment. Preserve summaries that reference this message.
-        await _writeTransaction(
-          () => _replaceMessageParts(message.copyWith(parts: nextParts)),
-        );
-        updated += 1;
-      }
+        for (final id in changed) {
+          _checkpointParts.remove(id);
+          _checkpointRoundPayloads.remove(id);
+          _checkpointProjections.remove(id);
+        }
+        await _markMessageAssetReferencesDirtyBatch(changed.toList());
+        return changed.length;
+      });
     }
     return updated;
-  }
-
-  Future<bool> _unavailableForRestoredPart({
-    required String uri,
-    required bool filesRestored,
-  }) async {
-    if (isRemoteOrDataUri(uri)) return false;
-    if (filesRestored) {
-      return !SandboxPathResolver.localFileExists(uri);
-    }
-    // Chats-only: never trust candidate asset_rows path / content_hash
-    // coincidence on the target machine (same path may hold different bytes).
-    // Reuse would require hashing the live target file and comparing bytes.
-    return true;
   }
 
   /// Open [databaseFile] with raw sqlite3 and mark local attachments
@@ -6811,10 +7124,6 @@ ORDER BY m.message_order DESC LIMIT 20
     return Future<int>.sync(() {
       final db = sqlite.sqlite3.open(databaseFile.absolute.path);
       try {
-        final rows = db.select(
-          "SELECT revision_id, ordinal, kind, payload "
-          "FROM message_part_rows WHERE kind IN ('image', 'file');",
-        );
         final localRoot = localSnapshotAppDataDirectory?.absolute.path;
         final resolvedRoot = localSnapshotAppDataDirectory
             ?.resolveSymbolicLinksSync();
@@ -6824,7 +7133,18 @@ ORDER BY m.message_order DESC LIMIT 20
           'WHERE revision_id = ? AND ordinal = ?;',
         );
         try {
-          for (final row in rows) {
+          db.execute('BEGIN IMMEDIATE');
+          int? after;
+          while (true) {
+            final rows = db.select(
+              "SELECT part_id, revision_id, ordinal, payload FROM message_part_rows "
+              "WHERE kind IN ('image', 'file') AND $_attachmentMayNeedCheck "
+              "${after == null ? '' : 'AND part_id > ?'} ORDER BY part_id LIMIT 1",
+              [if (after != null) after],
+            );
+            if (rows.isEmpty) break;
+            final row = rows.single;
+            after = row['part_id'] as int;
             final payload = row['payload'] as String;
             final decoded = jsonDecode(payload);
             if (decoded is! Map) continue;
@@ -6857,6 +7177,10 @@ ORDER BY m.message_order DESC LIMIT 20
             stmt.execute([jsonEncode(map), row['revision_id'], row['ordinal']]);
             updated += 1;
           }
+          db.execute('COMMIT');
+        } catch (_) {
+          if (!db.autocommit) db.execute('ROLLBACK');
+          rethrow;
         } finally {
           stmt.close();
         }
@@ -6932,165 +7256,193 @@ ORDER BY m.message_order DESC LIMIT 20
           variables: [Variable<String>(id)],
         )
         .get();
-    // Message rows fingerprint everything semantic, including sender_id and
-    // extras_json — a backup that differs only in who authored a message must
-    // not be judged a duplicate. updated_at is deliberately excluded
-    // (bookkeeping; equal content must hash equally across devices), and
-    // conversation-level extras_json follows the chat_model_provider/-id
-    // precedent: preserved verbatim on import, but not fingerprinted, so a
-    // device-local binding difference alone never duplicates a conversation.
-    final messageRows = await _db
+    // Keep only IDs for the whole conversation. The remap ID is derived from
+    // the exact JSON bytes, including punctuation and the original field order.
+    final identities = await _db
         .customSelect(
-          'SELECT id, role, timestamp, model_id, provider_id, '
-          'total_tokens, is_streaming, reasoning_start_at, '
-          'reasoning_finished_at, translation, reasoning_segments_json, group_id, '
-          'version, prompt_tokens, completion_tokens, cached_tokens, duration_ms, '
-          'message_order, sender_id, extras_json '
-          'FROM $schema.message_rows WHERE conversation_id = ? '
-          'ORDER BY message_order, id;',
+          'SELECT m.id, m.group_id, '
+          'COALESCE((SELECT SUM(octet_length(p.payload)) FROM $schema.message_part_rows p WHERE p.revision_id=m.id),0) + '
+          'COALESCE((SELECT SUM(octet_length(a.payload)) FROM $schema.provider_artifact_rows a WHERE a.revision_id=m.id),0) + '
+          'octet_length(m.extras_json) + COALESCE(octet_length(m.translation),0) + '
+          'COALESCE(octet_length(m.reasoning_segments_json),0) AS bytes '
+          'FROM $schema.message_rows m WHERE m.conversation_id = ? ORDER BY m.message_order,m.id',
           variables: [Variable<String>(id)],
         )
         .get();
-    // Text/reasoning/tool payloads and thought signatures are fingerprinted
-    // from materialized parts/artifacts; part_id, timestamps, and ordinals are
-    // excluded so equal payloads hash equally across snapshots. Both load once
-    // per conversation: merging a large backup calls this per candidate id, so
-    // per-message queries would cost four DB round trips per message. They join
-    // through message_rows instead of trusting the denormalized
-    // message_part_rows.conversation_id, matching the revision-keyed grouping
-    // the fingerprint has always used.
-    final partRows = await _db
-        .customSelect(
-          'SELECT p.revision_id, p.kind, p.payload '
-          'FROM $schema.message_part_rows p '
-          'INNER JOIN $schema.message_rows m ON m.id = p.revision_id '
-          'WHERE m.conversation_id = ? '
-          'ORDER BY p.revision_id, p.ordinal;',
-          variables: [Variable<String>(id)],
-        )
-        .get();
-    final partPayloads = <String, Map<String, List<String>>>{};
-    final messageOrdinals = {
-      for (final (index, row) in messageRows.indexed)
-        row.read<String>('id'): '$index',
-    };
-    final retainedImageOrigins = <String>{};
-    // Image/file identity payloads in ordinal order (unavailable stripped).
-    final attachmentPayloads = <String, List<String>>{};
-    for (final part in partRows) {
-      final revisionId = part.read<String>('revision_id');
-      final kind = part.read<String>('kind');
-      final payload = part.read<String>('payload');
-      if (kind == 'image' || kind == 'file') {
-        attachmentPayloads
-            .putIfAbsent(revisionId, () => [])
-            .add(_fingerprintAttachmentPayload(kind, payload));
-        continue;
-      }
-      partPayloads
-          .putIfAbsent(revisionId, () => {})
-          .putIfAbsent(kind, () => [])
-          .add(
-            kind == 'tool_call'
-                ? _fingerprintToolPayload(
-                    payload,
-                    messageOrdinals,
-                    retainedImageOrigins,
-                  )
-                : payload,
-          );
-    }
-    final signatureRows = await _db
-        .customSelect(
-          'SELECT a.revision_id, a.payload '
-          'FROM $schema.provider_artifact_rows a '
-          'INNER JOIN $schema.message_rows m ON m.id = a.revision_id '
-          "WHERE m.conversation_id = ? AND a.kind = 'gemini_thought_signature';",
-          variables: [Variable<String>(id)],
-        )
-        .get();
-    final signatures = {
-      for (final row in signatureRows)
-        row.read<String>('revision_id'): row.read<String>('payload'),
-    };
-    final uiTransfers = await UiStateTransfer(_db).read(
-      source: switch (schema) {
-        'main' => UiTransferDatabase.main,
-        'merge_source' => UiTransferDatabase.mergeSource,
-        _ => throw ArgumentError.value(schema, 'schema'),
-      },
-      conversationId: id,
-    );
-    final messages = <Object?>[];
+    final messageOrdinals = <String, String>{};
     final groupOrdinals = <String, int>{};
-    for (final row in messageRows) {
-      final messageId = row.read<String>('id');
-      final payloads = partPayloads[messageId];
-      final data = Map<String, Object?>.from(row.data)..remove('id');
-      final extras = _decodeExtrasJson(row.read<String>('extras_json'));
-      final quotes = QuoteRef.decodeList(extras['quotes']);
-      if (quotes.isNotEmpty) {
-        // QuoteRef.id identifies the frozen reference through copies/imports.
-        // Its destination messageId is remapped, including across conversations;
-        // every other snapshot field still participates in deduplication.
-        extras['quotes'] = [
-          for (final quote in quotes) quote.toJson()..remove('messageId'),
-        ];
-        data['extras_json'] = jsonEncode(extras);
-      }
-      data['is_streaming'] = 0;
-      for (final field in const [
-        'timestamp',
-        'reasoning_start_at',
-        'reasoning_finished_at',
-      ]) {
-        data[field] = _fingerprintTimestamp(data[field]);
-      }
-      final groupId = data.remove('group_id')?.toString() ?? messageId;
-      data['group_ordinal'] = groupOrdinals.putIfAbsent(
-        groupId,
+    for (final (index, row) in identities.indexed) {
+      final revision = row.read<String>('id');
+      messageOrdinals[revision] = '$index';
+      groupOrdinals.putIfAbsent(
+        row.data['group_id'] as String? ?? revision,
         () => groupOrdinals.length,
       );
-      messages.add([
-        data,
-        payloads?['text'],
-        payloads?['reasoning'],
-        payloads?['tool_call'],
-        attachmentPayloads[messageId],
-        signatures[messageId],
-        if (uiTransfers[messageId]?.fingerprint case final Object ui) ui,
-      ]);
     }
-    return sha256
-        .convert(
-          utf8.encode(
-            jsonEncode([
-              _normalizedConversationFingerprintData(
-                conversation.data,
-                groupOrdinals,
-              ),
-              mcpRows.map((row) => row.data).toList(),
-              messages,
-              await _compressionFingerprint(schema, id),
-              await _imageContextFingerprint(
-                schema,
-                id,
-                messageOrdinals,
-                retainedImageOrigins,
-              ),
-              await _contextFingerprintData(
-                schema,
-                id,
-                groupOrdinals,
-                legacyTruncateIndex: conversation.read<int>('truncate_index'),
-                legacyUpdatedAt: const MicrosecondDateTimeConverter().fromSql(
-                  conversation.read<int>('updated_at'),
-                ),
-              ),
-            ]),
-          ),
-        )
-        .toString();
+    final retainedImageOrigins = <String>{};
+    late Digest digest;
+    final hash = backupSha256.startChunkedConversion(
+      ChunkedConversionSink<Digest>.withCallback(
+        (values) => digest = values.single,
+      ),
+    );
+    final encoder = JsonUtf8Encoder(null, null, 16 * 1024);
+    final fragments = _FingerprintFragmentSink(hash);
+    void addJson(Object? value) {
+      encoder.startChunkedConversion(fragments)
+        ..add(value)
+        ..close();
+    }
+
+    hash.add(const [0x5b]); // [
+    addJson(
+      _normalizedConversationFingerprintData(conversation.data, groupOrdinals),
+    );
+    hash.add(const [0x2c]); // ,
+    addJson(mcpRows.map((row) => row.data).toList());
+    hash.add(const [0x2c, 0x5b]); // ,[
+    var firstMessage = true;
+    for (final page in _backupPages(
+      identities,
+      (row) => row.read<int>('bytes'),
+    )) {
+      final ids = page.map((r) => r.read<String>('id')).toList();
+      final placeholders = List.filled(ids.length, '?').join(',');
+      final variables = ids.map(Variable<String>.new).toList();
+      final messageRows = await _db
+          .customSelect(
+            'SELECT id, role, timestamp, model_id, provider_id, '
+            'total_tokens, is_streaming, reasoning_start_at, '
+            'reasoning_finished_at, translation, reasoning_segments_json, group_id, '
+            'version, prompt_tokens, completion_tokens, cached_tokens, duration_ms, '
+            'message_order, sender_id, extras_json '
+            'FROM $schema.message_rows WHERE id IN ($placeholders) '
+            'ORDER BY message_order, id;',
+            variables: variables,
+          )
+          .get();
+      final partRows = await _db
+          .customSelect(
+            'SELECT revision_id, kind, payload FROM $schema.message_part_rows '
+            'WHERE revision_id IN ($placeholders) ORDER BY revision_id, ordinal',
+            variables: variables,
+          )
+          .get();
+      final partPayloads = <String, Map<String, List<String>>>{};
+      // Image/file identity payloads in ordinal order (unavailable stripped).
+      final attachmentPayloads = <String, List<String>>{};
+      for (final part in partRows) {
+        final revisionId = part.read<String>('revision_id');
+        final kind = part.read<String>('kind');
+        final payload = part.read<String>('payload');
+        if (kind == 'image' || kind == 'file') {
+          attachmentPayloads
+              .putIfAbsent(revisionId, () => [])
+              .add(_fingerprintAttachmentPayload(kind, payload));
+          continue;
+        }
+        partPayloads
+            .putIfAbsent(revisionId, () => {})
+            .putIfAbsent(kind, () => [])
+            .add(
+              kind == 'tool_call'
+                  ? _fingerprintToolPayload(
+                      payload,
+                      messageOrdinals,
+                      retainedImageOrigins,
+                    )
+                  : payload,
+            );
+      }
+      final signatureRows = await _db
+          .customSelect(
+            'SELECT revision_id, payload FROM $schema.provider_artifact_rows '
+            "WHERE revision_id IN ($placeholders) AND kind = 'gemini_thought_signature'",
+            variables: variables,
+          )
+          .get();
+      final signatures = {
+        for (final row in signatureRows)
+          row.read<String>('revision_id'): row.read<String>('payload'),
+      };
+      // Only a native UI fence has fingerprint state. Include split text
+      // parts as the UI parser does; the parser still decides eligibility.
+      final uiCandidates = ids.where(
+        (id) =>
+            partPayloads[id]?['text']?.join().contains('kelivo-ui') ?? false,
+      );
+      final uiTransfers = await UiStateTransfer(_db).read(
+        source: switch (schema) {
+          'main' => UiTransferDatabase.main,
+          'merge_source' => UiTransferDatabase.mergeSource,
+          _ => throw ArgumentError.value(schema, 'schema'),
+        },
+        revisionIds: uiCandidates,
+      );
+      for (final row in messageRows) {
+        final messageId = row.read<String>('id');
+        final payloads = partPayloads[messageId];
+        final data = Map<String, Object?>.from(row.data)..remove('id');
+        final extras = _decodeExtrasJson(row.read<String>('extras_json'));
+        final quotes = QuoteRef.decodeList(extras['quotes']);
+        if (quotes.isNotEmpty) {
+          // QuoteRef.id identifies the frozen reference through copies/imports.
+          // Its destination messageId is remapped, including across conversations;
+          // every other snapshot field still participates in deduplication.
+          extras['quotes'] = [
+            for (final quote in quotes) quote.toJson()..remove('messageId'),
+          ];
+          data['extras_json'] = jsonEncode(extras);
+        }
+        data['is_streaming'] = 0;
+        for (final field in const [
+          'timestamp',
+          'reasoning_start_at',
+          'reasoning_finished_at',
+        ]) {
+          data[field] = _fingerprintTimestamp(data[field]);
+        }
+        final groupId = data.remove('group_id')?.toString() ?? messageId;
+        data['group_ordinal'] = groupOrdinals[groupId];
+        if (!firstMessage) hash.add(const [0x2c]);
+        firstMessage = false;
+        addJson([
+          data,
+          payloads?['text'],
+          payloads?['reasoning'],
+          payloads?['tool_call'],
+          attachmentPayloads[messageId],
+          signatures[messageId],
+          if (uiTransfers[messageId]?.fingerprint case final Object ui) ui,
+        ]);
+      }
+    }
+    hash.add(const [0x5d, 0x2c]); // ],
+    addJson(await _compressionFingerprint(schema, id));
+    hash.add(const [0x2c]);
+    addJson(
+      await _imageContextFingerprint(
+        schema,
+        id,
+        messageOrdinals,
+        retainedImageOrigins,
+      ),
+    );
+    hash.add(const [0x2c]);
+    addJson(
+      await _contextFingerprintData(
+        schema,
+        id,
+        groupOrdinals,
+        legacyTruncateIndex: conversation.read<int>('truncate_index'),
+        legacyUpdatedAt: const MicrosecondDateTimeConverter().fromSql(
+          conversation.read<int>('updated_at'),
+        ),
+      ),
+    );
+    hash.add(const [0x5d]); // ]
+    hash.close();
+    return digest.toString();
   }
 
   Map<String, Object?> _normalizedConversationFingerprintData(
@@ -7207,38 +7559,35 @@ ORDER BY m.message_order DESC LIMIT 20
   /// Message deletion intentionally preserves `message_order` gaps, so sparse
   /// orders are valid; only negative or duplicate values that bypassed the
   /// database constraints are rejected here.
-  Future<void> _requireValidMessageOrder(
-    String schema,
-    String conversationId,
-  ) async {
+  Future<List<String>?> _orderedMergeSourceIds(String conversationId) async {
     final rows = await _db
         .customSelect(
-          'SELECT message_order FROM $schema.message_rows '
-          'WHERE conversation_id = ? ORDER BY message_order, id;',
+          'SELECT id, message_order FROM merge_source.message_rows '
+          'WHERE conversation_id = ? ORDER BY message_order, id',
           variables: [Variable<String>(conversationId)],
         )
         .get();
-    int? previous;
+    final ids = <String>[];
+    var previous = -1;
     for (final row in rows) {
       final order = row.read<int>('message_order');
-      if (order < 0 || (previous != null && order <= previous)) {
-        throw StateError('conversation_message_order');
-      }
+      if (order <= previous) return null;
       previous = order;
+      ids.add(row.read<String>('id'));
     }
+    return ids;
   }
 
-  Future<bool> _anyMessageIdExists(List<String> ids) async {
-    for (final id in ids) {
-      final row = await _db
-          .customSelect(
-            'SELECT 1 AS found FROM main.message_rows WHERE id = ? LIMIT 1;',
-            variables: [Variable<String>(id)],
-          )
-          .getSingleOrNull();
-      if (row != null) return true;
-    }
-    return false;
+  Future<bool> _hasMergeIdConflict(String sourceId) async {
+    final result = await _db
+        .customSelect(
+          'SELECT 1 WHERE EXISTS (SELECT 1 FROM main.conversation_rows WHERE id = ?1) '
+          'OR EXISTS (SELECT 1 FROM merge_source.message_rows s '
+          'JOIN main.message_rows m ON m.id = s.id WHERE s.conversation_id = ?1)',
+          variables: [Variable<String>(sourceId)],
+        )
+        .getSingleOrNull();
+    return result != null;
   }
 
   String _deterministicMergeId(String kind, String id, String fingerprint) {
@@ -7252,18 +7601,16 @@ ORDER BY m.message_order DESC LIMIT 20
     required String sourceId,
     required String targetId,
     required Map<String, String> messageIdMap,
-    required Map<String, String> importedQuoteExtras,
+    required List<String> importedQuoteIds,
     required Map<String, String> compressionTemplateIds,
   }) async {
     await _invalidateEmptyAcknowledgement();
-    final transfer = UiStateTransfer(_db);
-    final sources = await transfer.read(
-      source: UiTransferDatabase.mergeSource,
-      revisionIds: messageIdMap.keys,
-    );
     final sourceMessages = await _db
         .customSelect(
-          'SELECT id, group_id, extras_json FROM merge_source.message_rows '
+          "SELECT id, group_id, CASE WHEN extras_json IN ('','{}') OR NOT json_valid(extras_json) THEN 0 "
+          "WHEN json_type(extras_json) = 'text' THEN 1 "
+          "ELSE COALESCE(json_array_length(extras_json, '\$.quotes'), 0) > 0 END AS has_quotes "
+          'FROM merge_source.message_rows '
           'WHERE conversation_id = ? ORDER BY message_order, id;',
           variables: [Variable<String>(sourceId)],
         )
@@ -7286,11 +7633,28 @@ ORDER BY m.message_order DESC LIMIT 20
     }
     final sourceConversation = await _db
         .customSelect(
-          'SELECT version_selections_json FROM merge_source.conversation_rows '
-          'WHERE id = ?;',
-          variables: [Variable<String>(sourceId)],
+          'SELECT c.version_selections_json, c.truncate_index, e.payload AS context_payload '
+          'FROM merge_source.conversation_rows c LEFT JOIN merge_source.extension_entity_rows e '
+          'ON e.kind = ? AND e.id = c.id WHERE c.id = ?',
+          variables: [
+            Variable<String>(ContextOperation.entityKind),
+            Variable<String>(sourceId),
+          ],
         )
         .getSingle();
+    final sourceContext = sourceConversation.readNullable<String>(
+      'context_payload',
+    );
+    final legacyBoundary = sourceConversation.read<int>('truncate_index');
+    if (legacyBoundary > 0) {
+      if (sourceContext != null &&
+          (jsonDecode(sourceContext) as List).isNotEmpty) {
+        throw StateError('context_boundary_conflict');
+      }
+      if (legacyBoundary > groupIdMap.length) {
+        throw StateError('context_boundary_missing');
+      }
+    }
     final sourceSelections = _decodeStringIntMap(
       sourceConversation.read<String>('version_selections_json'),
     );
@@ -7321,63 +7685,60 @@ ORDER BY m.message_order DESC LIMIT 20
       'WHERE conversation_id = ?;',
       [targetId, sourceId],
     );
-    for (final entry in messageIdMap.entries) {
-      final sourceMessage = sourceMessages.firstWhere(
-        (row) => row.read<String>('id') == entry.key,
-      );
-      final sourceGroupId = sourceMessage.data['group_id']?.toString();
-      // Anchor revisions keep their null group_id so the merged rows describe
-      // the same groups as the snapshot and stay fingerprint-identical.
-      final targetGroupId = sourceGroupId == null
-          ? null
-          : (groupIdMap[sourceGroupId] ?? sourceGroupId);
-      await _db.customStatement(
-        'INSERT INTO main.message_rows '
-        '(id, conversation_id, role, timestamp, model_id, provider_id, '
-        'total_tokens, is_streaming, reasoning_start_at, '
-        'reasoning_finished_at, translation, reasoning_segments_json, group_id, '
-        'version, prompt_tokens, completion_tokens, cached_tokens, duration_ms, '
-        'message_order, updated_at, sender_id, extras_json) '
-        'SELECT ?, ?, role, timestamp, model_id, provider_id, '
-        'total_tokens, 0, reasoning_start_at, '
-        'reasoning_finished_at, translation, reasoning_segments_json, '
-        '?, version, '
-        'prompt_tokens, completion_tokens, cached_tokens, duration_ms, '
-        // message_order is part of the conversation fingerprint. Preserve it
-        // verbatim so sparse snapshots remain idempotent across repeated
-        // merges; updated_at/sender_id/extras_json likewise travel verbatim.
-        'message_order, updated_at, sender_id, extras_json '
-        'FROM merge_source.message_rows WHERE id = ?;',
-        [entry.value, targetId, targetGroupId, entry.key],
-      );
-      final quoteExtras = sourceMessage.read<String>('extras_json');
-      if (QuoteRef.decodeList(
-        _decodeExtrasJson(quoteExtras)['quotes'],
-      ).isNotEmpty) {
-        importedQuoteExtras[entry.value] = quoteExtras;
+    final remappedRows = <List<String?>>[];
+    for (final row in sourceMessages) {
+      final id = row.read<String>('id');
+      final target = messageIdMap[id]!;
+      if (remapping) {
+        remappedRows.add([id, target, groupIdMap[row.data['group_id']]]);
       }
-      await _db.customStatement(
-        'INSERT INTO main.message_part_rows '
-        '(conversation_id, revision_id, ordinal, kind, payload, '
-        'created_at, updated_at) '
-        'SELECT ?, ?, ordinal, kind, payload, created_at, updated_at '
-        'FROM merge_source.message_part_rows WHERE revision_id = ?;',
-        [targetId, entry.value, entry.key],
-      );
-      await _db.customStatement(
-        'INSERT INTO main.provider_artifact_rows '
-        '(conversation_id, revision_id, kind, payload, created_at, updated_at) '
-        'SELECT ?, ?, kind, payload, created_at, updated_at '
-        'FROM merge_source.provider_artifact_rows WHERE revision_id = ?;',
-        [targetId, entry.value, entry.key],
-      );
+      if (row.read<bool>('has_quotes')) importedQuoteIds.add(target);
     }
-    await transfer.copy(
-      sources: sources,
-      messageIdMap: messageIdMap,
-      targetConversationId: targetId,
+    // All three copies use revision ownership, including for old snapshots
+    // whose denormalized part conversation_id is stale.
+    final mapping = remapping
+        ? r"SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]'), json_extract(value,'$[2]') FROM json_each(?)"
+        : 'SELECT id, id, group_id FROM merge_source.message_rows WHERE conversation_id = ?';
+    final mapped = 'WITH mapped(original, target, target_group) AS ($mapping)';
+    final copyArgs = [
+      remapping ? jsonEncode(remappedRows) : sourceId,
+      targetId,
+    ];
+    await _db.customStatement(
+      '$mapped INSERT INTO main.message_rows '
+      '(id, conversation_id, role, timestamp, model_id, provider_id, '
+      'total_tokens, is_streaming, reasoning_start_at, reasoning_finished_at, '
+      'translation, reasoning_segments_json, group_id, version, prompt_tokens, '
+      'completion_tokens, cached_tokens, duration_ms, message_order, updated_at, '
+      'sender_id, extras_json) '
+      'SELECT target, ?, role, timestamp, model_id, provider_id, total_tokens, '
+      '0, reasoning_start_at, reasoning_finished_at, translation, '
+      'reasoning_segments_json, target_group, version, prompt_tokens, '
+      'completion_tokens, cached_tokens, duration_ms, message_order, updated_at, '
+      'sender_id, extras_json FROM mapped JOIN merge_source.message_rows m '
+      'ON m.id = mapped.original',
+      copyArgs,
     );
-    await _sealGenUiSearch(messageIdMap.values);
+    await _db.customStatement(
+      '$mapped INSERT INTO main.message_part_rows '
+      '(conversation_id, revision_id, ordinal, kind, payload, created_at, updated_at) '
+      'SELECT ?, target, ordinal, kind, payload, created_at, updated_at '
+      'FROM mapped JOIN merge_source.message_part_rows p ON p.revision_id = mapped.original',
+      copyArgs,
+    );
+    await _db.customStatement(
+      '$mapped INSERT INTO main.provider_artifact_rows '
+      '(conversation_id, revision_id, kind, payload, created_at, updated_at) '
+      'SELECT ?, target, kind, payload, created_at, updated_at '
+      'FROM mapped JOIN merge_source.provider_artifact_rows a ON a.revision_id = mapped.original',
+      copyArgs,
+    );
+    await UiStateTransfer(_db).copyFromBackup(
+      sourceConversationId: sourceId,
+      targetConversationId: targetId,
+      messageIdMap: messageIdMap,
+    );
+    await _genUiSearch.sealImportedConversation(targetId);
     final importedCompression = await _compressionSettingsFrom(
       'merge_source',
       sourceId,
@@ -7408,22 +7769,13 @@ ORDER BY m.message_order DESC LIMIT 20
     } else {
       await _remapChatImageSources(targetId, messageIdMap);
     }
-    final sourceContext = await _db
-        .customSelect(
-          'SELECT payload FROM merge_source.extension_entity_rows WHERE kind=? AND id=?',
-          variables: [
-            Variable<String>(ContextOperation.entityKind),
-            Variable<String>(sourceId),
-          ],
-        )
-        .getSingleOrNull();
     if (sourceContext != null) {
       await _copyContextOperations(
         sourceId: sourceId,
         targetId: targetId,
         groups: groupIdMap,
         messages: messageIdMap,
-        sourcePayload: sourceContext.read<String>('payload'),
+        sourcePayload: sourceContext,
         completeHistory: true,
       );
     }
@@ -7440,11 +7792,146 @@ ORDER BY m.message_order DESC LIMIT 20
     );
   }
 
+  Future<Set<String>> existingBackupMessageIds(Iterable<String> ids) async {
+    final existing = <String>{};
+    for (final page in ids.slices(512)) {
+      final rows =
+          await (_db.selectOnly(_db.messageRows)
+                ..addColumns([_db.messageRows.id])
+                ..where(_db.messageRows.id.isIn(page)))
+              .get();
+      existing.addAll(rows.map((r) => r.read(_db.messageRows.id)!));
+    }
+    return existing;
+  }
+
+  /// Legacy merge appends missing revisions to the existing local order.
+  /// Preserve the conversation's settings, timestamp and version selections.
+  Future<int> appendBackupMessages(
+    String conversationId,
+    Iterable<ChatMessage> messages,
+  ) => _writeTransaction(() async {
+    final row = await (_db.select(
+      _db.conversationRows,
+    )..where((c) => c.id.equals(conversationId))).getSingle();
+    var order = await _nextMessageOrder(conversationId);
+    final firstOrder = order;
+    for (final page in _backupPages(messages, _backupMessageBytes)) {
+      final existing = await existingBackupMessageIds(page.map((m) => m.id));
+      final pending = <({ChatMessage message, int messageOrder})>[];
+      for (final message in page) {
+        if (message.conversationId != conversationId) {
+          throw StateError('message_conversation');
+        }
+        if (existing.add(message.id)) {
+          pending.add((message: message, messageOrder: order++));
+        }
+      }
+      if (pending.isEmpty) continue;
+      if (pending.first.messageOrder == firstOrder && row.truncateIndex >= 0) {
+        await readContextOperations(conversationId);
+        await (_db.update(_db.conversationRows)
+              ..where((c) => c.id.equals(conversationId)))
+            .write(const ConversationRowsCompanion(truncateIndex: Value(-1)));
+      }
+      await _writeBackupData(
+        conversations: const [],
+        messages: pending,
+        messageInsertMode: InsertMode.insert,
+      );
+    }
+    return order - firstOrder;
+  });
+
+  static Iterable<({ChatMessage message, int messageOrder})>
+  orderBackupMessages(Iterable<ChatMessage> messages) sync* {
+    final next = <String, int>{};
+    for (final message in messages) {
+      final order = next[message.conversationId] ?? 0;
+      next[message.conversationId] = order + 1;
+      yield (message: message, messageOrder: order);
+    }
+  }
+
+  /// Always admit a single oversized record so import can make progress.
+  /// Payloads for an entire long conversation never occupy one write batch.
+  static Iterable<List<T>> _backupPages<T>(
+    Iterable<T> items,
+    int Function(T) sizeOf,
+  ) sync* {
+    var page = <T>[];
+    var bytes = 0;
+    for (final item in items) {
+      final size = sizeOf(item);
+      if (page.isNotEmpty &&
+          (page.length >= 32 || bytes + size > 2 * 1024 * 1024)) {
+        yield page;
+        page = [];
+        bytes = 0;
+      }
+      page.add(item);
+      bytes += size;
+    }
+    if (page.isNotEmpty) yield page;
+  }
+
+  static int _backupMessageBytes(ChatMessage message) {
+    var units =
+        (message.reasoningText?.length ?? 0) +
+        (message.translation?.length ?? 0) +
+        (message.reasoningSegmentsJson?.length ?? 0);
+    for (final part in message.parts) {
+      units += switch (part) {
+        ImagePart(:final uri) || FilePart(:final uri) => uri.length,
+        _ => part.encodePayload().length,
+      };
+    }
+    return units * 2;
+  }
+
+  Future<void> _writeBackupDataBatched({
+    required List<Conversation> conversations,
+    required Iterable<({ChatMessage message, int messageOrder})> messages,
+    required Map<String, List<Map<String, dynamic>>> toolEventsByMessageId,
+    required Map<String, String> geminiSignaturesByMessageId,
+  }) async {
+    final remainingToolIds = toolEventsByMessageId.keys.toSet();
+    var pendingConversations = conversations;
+    for (final page in _backupPages(
+      messages,
+      (entry) => _backupMessageBytes(entry.message),
+    )) {
+      await _writeBackupData(
+        conversations: pendingConversations,
+        messages: page,
+        toolEventsByMessageId: toolEventsByMessageId,
+      );
+      for (final entry in page) {
+        remainingToolIds.remove(entry.message.id);
+      }
+      pendingConversations = const [];
+    }
+    if (pendingConversations.isNotEmpty) {
+      await _writeBackupData(
+        conversations: pendingConversations,
+        messages: const [],
+      );
+    }
+    // File-backed overlays can be much larger than the corresponding messages.
+    // Decode each only when its destination row is ready to write.
+    for (final id in remainingToolIds) {
+      await _writeToolEvents(id, toolEventsByMessageId[id]!);
+    }
+    for (final id in geminiSignaturesByMessageId.keys) {
+      await _upsertGeminiThoughtSignature(id, geminiSignaturesByMessageId[id]!);
+    }
+  }
+
   Future<void> _writeBackupData({
     required List<Conversation> conversations,
     required List<({ChatMessage message, int messageOrder})> messages,
-    required Map<String, List<Map<String, dynamic>>> toolEventsByMessageId,
-    required Map<String, String> geminiSignaturesByMessageId,
+    Map<String, List<Map<String, dynamic>>> toolEventsByMessageId = const {},
+    InsertMode messageInsertMode = InsertMode.insertOrReplace,
   }) async {
     genUiStates.invalidateAfterCommit(
       conversations: {
@@ -7454,6 +7941,30 @@ ORDER BY m.message_order DESC LIMIT 20
     );
     if (conversations.isNotEmpty || messages.isNotEmpty) {
       await _invalidateEmptyAcknowledgement();
+    }
+    // A fresh plain-text revision has no saved UI state, attachment references
+    // or previous parts to reconcile. Insert those parts with the message rows.
+    final plain = <String, ChatMessage>{};
+    final seen = <String>{};
+    for (final entry in messages) {
+      final m = entry.message;
+      if (!seen.add(m.id)) {
+        plain.remove(m.id);
+      } else if (m.parts.length == 1 &&
+          m.parts.first is TextPart &&
+          m.reasoningText == null &&
+          m.reasoningStartAt == null &&
+          !toolEventsByMessageId.containsKey(m.id) &&
+          !_checkpointParts.containsKey(m.id) &&
+          !_checkpointProjections.containsKey(m.id) &&
+          !UiMessageSource.of(m.parts).hasCandidate) {
+        plain[m.id] = m;
+      }
+    }
+    if (plain.isNotEmpty && messageInsertMode != InsertMode.insert) {
+      for (final id in await existingBackupMessageIds(plain.keys)) {
+        plain.remove(id);
+      }
     }
     await _db.batch((batch) {
       for (final conversation in conversations) {
@@ -7478,29 +7989,37 @@ ORDER BY m.message_order DESC LIMIT 20
         batch.insert(
           _db.messageRows,
           _messageCompanion(entry.message, entry.messageOrder),
-          mode: InsertMode.insertOrReplace,
+          mode: messageInsertMode,
+        );
+      }
+      final now = DateTime.now().toUtc();
+      for (final m in plain.values) {
+        batch.insert(
+          _db.messagePartRows,
+          MessagePartRowsCompanion.insert(
+            conversationId: m.conversationId,
+            revisionId: m.id,
+            ordinal: 0,
+            kind: 'text',
+            payload: (m.parts.first as TextPart).text,
+            createdAt: m.timestamp,
+            updatedAt: now.isBefore(m.timestamp) ? m.timestamp : now,
+          ),
         );
       }
     });
     // Parts/artifacts are the only persistence for tool events and thought
     // signatures; the legacy tables no longer receive writes.
-    final batchMessageIds = <String>{};
     for (final entry in messages) {
       final id = entry.message.id;
-      batchMessageIds.add(id);
+      if (plain.containsKey(id)) continue;
       await _replaceMessageParts(
         entry.message,
         toolEvents: toolEventsByMessageId[id],
+        // The import reads back from SQLite. Keeping a UI callback for every
+        // input snapshot would pin its entire body until the commit.
+        publishStorageParts: false,
       );
-    }
-    for (final entry in toolEventsByMessageId.entries) {
-      if (batchMessageIds.contains(entry.key)) continue;
-      final message = await getMessage(entry.key);
-      if (message == null) throw StateError('tool_event_message_missing');
-      await _replaceMessageParts(message, toolEvents: entry.value);
-    }
-    for (final entry in geminiSignaturesByMessageId.entries) {
-      await _upsertGeminiThoughtSignature(entry.key, entry.value);
     }
     // _replaceMessageParts already queues attachment-bearing revisions; the
     // bulk mark stays as cheap insurance for the asset backfill invariant.
@@ -7541,7 +8060,9 @@ ORDER BY m.message_order DESC LIMIT 20
             current.extrasJson,
             reasoningTokens: message.reasoningTokens,
             cacheWriteTokens: message.cacheWriteTokens,
-            finishUsage: message.finishUsage,
+            finishUsage: Value(message.finishUsage),
+            requestUsages: message.requestUsages,
+            requestCount: message.requestCount,
             firstResponseMs: message.firstResponseMs,
             firstTokenMs: message.firstTokenMs,
             quotes: message.quotes,
@@ -7793,45 +8314,74 @@ ORDER BY m.message_order DESC LIMIT 20
   /// replacing the whole local state is not a cross-device deletion intent.
   /// Draft conversations never reach this method (they are not persisted), so
   /// no tombstone is written for them.
-  Future<void> deleteConversation(String id) async {
-    await composerDrafts.delete(
-      id,
-      deleteConversation: () async {
-        genUiStates.invalidateAfterCommit(conversations: {id});
-        final deleted = await (_db.delete(
-          _db.conversationRows,
-        )..where((t) => t.id.equals(id))).go();
-        if (deleted == 0) return;
-        await (_db.delete(_db.extensionEntityRows)..where(
-              (row) =>
-                  row.kind.isIn([
-                    ContextOperation.entityKind,
-                    'contextCompressionTask',
-                    CompressionConfig.conversationKind,
-                    ImageContextSettings.entityKind,
-                  ]) &
-                  row.ownerId.equals(id),
-            ))
-            .go();
-        final now = DateTime.now().toUtc();
-        await _db
-            .into(_db.tombstoneRows)
-            .insertOnConflictUpdate(
-              TombstoneRowsCompanion.insert(
-                scope: tombstoneScopeConversation,
-                entityId: id,
-                deletedAt: now,
-              ),
-            );
-        await (_db.delete(_db.tombstoneRows)..where(
-              (t) => t.deletedAt.isSmallerThanValue(
-                now.subtract(tombstoneRetention).microsecondsSinceEpoch,
-              ),
-            ))
-            .go();
-        await _acknowledgeIntentionalEmptyState();
-      },
-    );
+  Future<void> deleteConversation(String id) => composerDrafts.delete(
+    id,
+    deleteConversation: () async {
+      if (!await _deleteConversationRows(id)) return;
+      await _deleteSubagents(id);
+      await _acknowledgeIntentionalEmptyState();
+    },
+  );
+
+  Future<void> _deleteSubagents(
+    String parentId, {
+    Iterable<String>? messageIds,
+    String? groupId,
+  }) async {
+    final children = await _db
+        .customSelect(
+          "SELECT id FROM conversation_rows WHERE (CASE WHEN json_valid(extras_json) THEN json_extract(extras_json, '\$.subagent.parent') END) = ?"
+          "${messageIds == null ? '' : " AND json_extract(extras_json, '\$.subagent.message') IN (SELECT value FROM json_each(?))"}"
+          "${groupId == null ? '' : " AND json_extract(extras_json, '\$.subagent.group') = ?"}",
+          variables: [
+            Variable<String>(parentId),
+            if (messageIds != null)
+              Variable<String>(jsonEncode(messageIds.toList())),
+            if (groupId != null) Variable<String>(groupId),
+          ],
+        )
+        .get();
+    for (final row in children) {
+      await _deleteConversationRows(row.read<String>('id'));
+    }
+  }
+
+  Future<bool> _deleteConversationRows(String id) async {
+    genUiStates.invalidateAfterCommit(conversations: {id});
+    final deleted = await (_db.delete(
+      _db.conversationRows,
+    )..where((t) => t.id.equals(id))).go();
+    if (deleted == 0) return false;
+    await (_db.delete(_db.extensionEntityRows)..where(
+          (row) =>
+              row.kind.isIn([
+                ContextOperation.entityKind,
+                'contextCompressionTask',
+                CompressionConfig.conversationKind,
+                ImageContextSettings.entityKind,
+                MessageFavoritesRepository.kind,
+                _mergeLinksReceipt,
+              ]) &
+              row.ownerId.equals(id),
+        ))
+        .go();
+    final now = DateTime.now().toUtc();
+    await _db
+        .into(_db.tombstoneRows)
+        .insertOnConflictUpdate(
+          TombstoneRowsCompanion.insert(
+            scope: tombstoneScopeConversation,
+            entityId: id,
+            deletedAt: now,
+          ),
+        );
+    await (_db.delete(_db.tombstoneRows)..where(
+          (t) => t.deletedAt.isSmallerThanValue(
+            now.subtract(tombstoneRetention).microsecondsSinceEpoch,
+          ),
+        ))
+        .go();
+    return true;
   }
 
   /// Reads deletion tombstones, newest first, optionally filtered by [scope].
@@ -7844,13 +8394,23 @@ ORDER BY m.message_order DESC LIMIT 20
     return query.get();
   }
 
+  Future<String?> getMessageConversationId(String messageId) async {
+    final row =
+        await (_db.selectOnly(_db.messageRows)
+              ..addColumns([_db.messageRows.conversationId])
+              ..where(_db.messageRows.id.equals(messageId)))
+            .getSingleOrNull();
+    return row?.read(_db.messageRows.conversationId);
+  }
+
   Future<void> deleteMessage(String messageId) async {
-    final row = await getMessage(messageId);
-    if (row == null) return;
+    final conversationId = await getMessageConversationId(messageId);
+    if (conversationId == null) return;
     await deleteMessages(
-      conversationId: row.conversationId,
+      conversationId: conversationId,
       messageIds: {messageId},
       versionSelectionChanges: const {},
+      includeMessageIds: false,
     );
   }
 
@@ -7862,25 +8422,40 @@ ORDER BY m.message_order DESC LIMIT 20
     if (messageIds.isEmpty || messageIds.contains(retainedMessageId)) {
       return false;
     }
-    final window = await loadLinearMessageWindow(
-      conversationId: conversationId,
-      aroundRevisionId: retainedMessageId,
-      limit: 1,
-    );
-    final slot = window.slots.singleOrNull;
-    if (slot == null ||
-        slot.revisionId != retainedMessageId ||
-        slot.versionCount != messageIds.length + 1) {
-      return false;
-    }
-    final ids = await getMessageIdsForGroups(conversationId, {slot.groupId});
-    return ids.containsAll(messageIds);
+    await _timelineIndex.ensureConversation(conversationId);
+    // Confirm exact group membership and its current selection, without
+    // counting earlier slots just to find the retained revision's index.
+    final row = await _db
+        .customSelect(
+          '''
+SELECT g.version_count, ${MessageTimelineIndex.selectedRevision('g')} AS selected_id,
+  (SELECT COUNT(*) FROM json_each(?3) ids
+   CROSS JOIN timeline_revision_rows r ON r.revision_id=ids.value
+   WHERE r.conversation_id=g.conversation_id AND r.group_id=g.group_id) AS matched
+FROM timeline_revision_rows kept
+JOIN timeline_group_rows g ON g.conversation_id=kept.conversation_id AND g.group_id=kept.group_id
+LEFT JOIN timeline_selection_rows s ON s.conversation_id=g.conversation_id AND s.group_id=g.group_id
+WHERE kept.conversation_id=?1 AND kept.revision_id=?2
+''',
+          variables: [
+            Variable<String>(conversationId),
+            Variable<String>(retainedMessageId),
+            Variable<String>(jsonEncode(messageIds.toList())),
+          ],
+        )
+        .getSingleOrNull();
+    return row != null &&
+        row.read<String>('selected_id') == retainedMessageId &&
+        row.read<int>('version_count') == messageIds.length + 1 &&
+        row.read<int>('matched') == messageIds.length;
   });
 
   Future<DeletedMessagesResult?> deleteMessages({
     required String conversationId,
     required Set<String> messageIds,
-    required Map<String, int?> versionSelectionChanges,
+    required Map<String, int?>? versionSelectionChanges,
+    Set<String>? expectedGroupRevisionIds,
+    bool includeMessageIds = true,
     String? retainedMessageId,
     String? expectedContextState,
   }) {
@@ -7888,10 +8463,16 @@ ORDER BY m.message_order DESC LIMIT 20
       ChatDatabaseOperation.commandDeleteMessages,
       () async {
         return _deleteMessages(
+          includeMessageIds: includeMessageIds,
+          expectedGroupRevisionIds: expectedGroupRevisionIds == null
+              ? null
+              : Set.unmodifiable(expectedGroupRevisionIds),
           expectedContextState: expectedContextState,
           conversationId: conversationId,
-          messageIds: messageIds,
-          versionSelectionChanges: versionSelectionChanges,
+          messageIds: Set.unmodifiable(messageIds),
+          versionSelectionChanges: versionSelectionChanges == null
+              ? null
+              : Map.unmodifiable(versionSelectionChanges),
           retainedMessageId: retainedMessageId,
         );
       },
@@ -7901,12 +8482,15 @@ ORDER BY m.message_order DESC LIMIT 20
   Future<DeletedMessagesResult?> _deleteMessages({
     required String conversationId,
     required Set<String> messageIds,
-    required Map<String, int?> versionSelectionChanges,
+    required Map<String, int?>? versionSelectionChanges,
+    Set<String>? expectedGroupRevisionIds,
+    bool includeMessageIds = false,
     String? retainedMessageId,
     String? expectedContextState,
   }) async {
     if (messageIds.isEmpty) return null;
-    for (final entry in versionSelectionChanges.entries) {
+    for (final entry
+        in (versionSelectionChanges ?? const <String, int?>{}).entries) {
       if (entry.key.isEmpty || (entry.value != null && entry.value! < 0)) {
         throw ArgumentError.value(
           versionSelectionChanges,
@@ -7916,19 +8500,31 @@ ORDER BY m.message_order DESC LIMIT 20
       }
     }
     return _writeTransaction(() async {
-      await _assertContextState(conversationId, expectedContextState);
+      final checkedState = await _assertContextState(
+        conversationId,
+        expectedContextState,
+      );
       final conversationRow = await (_db.select(
         _db.conversationRows,
       )..where((row) => row.id.equals(conversationId))).getSingleOrNull();
       if (conversationRow == null) return null;
-      final rows =
-          await (_db.select(_db.messageRows)
-                ..where((row) => row.conversationId.equals(conversationId))
-                ..orderBy([(row) => OrderingTerm.asc(row.messageOrder)]))
-              .get();
-      final deletedRows = rows
-          .where((row) => messageIds.contains(row.id))
-          .toList(growable: false);
+      final headers = await getVersionHeadersForRevisions(
+        conversationId,
+        messageIds,
+      );
+      // A concurrent edit may have committed before the service published its
+      // revision. Apply only the group membership the window will display.
+      if (expectedGroupRevisionIds != null &&
+          (headers.length != expectedGroupRevisionIds.length ||
+              headers.any(
+                (row) => !expectedGroupRevisionIds.contains(row.id),
+              ))) {
+        return null;
+      }
+      final deletedRows = [
+        for (final header in headers)
+          if (messageIds.contains(header.id)) header,
+      ];
       if (deletedRows.isEmpty) return null;
       // Only inactive siblings may be removed without invalidating context.
       // Recheck the confirmed set and selection inside the write transaction.
@@ -7944,88 +8540,7 @@ ORDER BY m.message_order DESC LIMIT 20
         throw StateError('delete_messages_not_found');
       }
 
-      // Version groups are anchored at MIN(message_order) in the timeline
-      // queries, while appended revisions get end-of-conversation orders.
-      // Deleting the anchor row would therefore make the surviving revisions
-      // drift to the appended position (e.g. edit mid-conversation, then
-      // delete the old version -> group jumps to the bottom). Keep the group
-      // in place by moving the earliest surviving revision back onto the
-      // freed anchor order. The anchor slot is guaranteed free: it belonged
-      // to a row of this same group that is deleted in this transaction, and
-      // distinct groups never share an anchor row.
-      final anchorRewrites = <String, int>{};
-      final rowsByGroup = <String, List<MessageRow>>{};
-      for (final row in rows) {
-        rowsByGroup
-            .putIfAbsent(row.groupId ?? row.id, () => <MessageRow>[])
-            .add(row);
-      }
-      for (final group in rowsByGroup.values) {
-        // `rows` is ordered by message_order, so group.first is the anchor.
-        final anchor = group.first;
-        if (!messageIds.contains(anchor.id)) continue;
-        MessageRow? survivor;
-        for (final row in group) {
-          if (!messageIds.contains(row.id)) {
-            survivor = row;
-            break;
-          }
-        }
-        if (survivor == null) continue;
-        anchorRewrites[survivor.id] = anchor.messageOrder;
-      }
-
-      final remainingRows = rows
-          .where((row) => !messageIds.contains(row.id))
-          .toList(growable: false);
-      final effectiveOrders = <String, int>{
-        for (final row in remainingRows)
-          row.id: anchorRewrites[row.id] ?? row.messageOrder,
-      };
-      final orderedIds = remainingRows.map((row) => row.id).toList()
-        ..sort((a, b) => effectiveOrders[a]!.compareTo(effectiveOrders[b]!));
-
-      await _revokeContextForGroups(
-        conversationId,
-        {
-          if (retainedMessageId == null)
-            for (final row in deletedRows) row.groupId ?? row.id,
-          ...versionSelectionChanges.keys,
-        },
-        removedGroups: {
-          if (retainedMessageId == null)
-            for (final row in deletedRows)
-              if (!remainingRows.any(
-                (remaining) =>
-                    (remaining.groupId ?? remaining.id) ==
-                    (row.groupId ?? row.id),
-              ))
-                row.groupId ?? row.id,
-        },
-      );
-      final deletedIds = deletedRows
-          .map((row) => row.id)
-          .toList(growable: false);
-      genUiStates.invalidateAfterCommit(revisions: deletedIds.toSet());
-      await (_db.delete(
-        _db.generationRunRows,
-      )..where((row) => row.targetRevisionId.isIn(deletedIds))).go();
-      await (_db.delete(
-        _db.providerArtifactRows,
-      )..where((row) => row.revisionId.isIn(deletedIds))).go();
-      await (_db.delete(
-        _db.messageRows,
-      )..where((row) => row.id.isIn(deletedIds))).go();
-      for (final rewrite in anchorRewrites.entries) {
-        await (_db.update(
-          _db.messageRows,
-        )..where((row) => row.id.equals(rewrite.key))).write(
-          MessageRowsCompanion(
-            messageOrder: Value(rewrite.value),
-            updatedAt: Value(DateTime.now().toUtc()),
-          ),
-        );
-      }
+      await _deleteSubagents(conversationId, messageIds: messageIds);
       final currentConversation = await _conversationFromRow(
         conversationRow,
         includeMessageIds: false,
@@ -8033,7 +8548,19 @@ ORDER BY m.message_order DESC LIMIT 20
       final selections = Map<String, int>.from(
         currentConversation.versionSelections,
       );
-      for (final entry in versionSelectionChanges.entries) {
+      final byGroup = headers.groupListsBy(ContextHistory.group);
+      // A version switch may have committed before the new body is visible.
+      final changes =
+          versionSelectionChanges ??
+          {
+            for (final group in byGroup.entries)
+              group.key: nextMessageVersionAfterDeletion(
+                versionsBefore: group.value,
+                deletedMessageIds: messageIds,
+                oldSelection: selections[group.key],
+              ),
+          };
+      for (final entry in changes.entries) {
         final version = entry.value;
         if (version == null) {
           selections.remove(entry.key);
@@ -8041,56 +8568,124 @@ ORDER BY m.message_order DESC LIMIT 20
           selections[entry.key] = version;
         }
       }
-      final remainingByGroup = <String, List<MessageRow>>{};
-      for (final row in rows) {
-        if (messageIds.contains(row.id)) continue;
-        remainingByGroup
-            .putIfAbsent(row.groupId ?? row.id, () => <MessageRow>[])
-            .add(row);
-      }
-      for (final groupId in selections.keys.toList(growable: false)) {
-        final remaining = remainingByGroup[groupId];
-        if (remaining == null || remaining.isEmpty) {
-          selections.remove(groupId);
-          continue;
-        }
-        final selectedVersion = selections[groupId];
-        if (!remaining.any((row) => row.version == selectedVersion)) {
-          selections[groupId] = remaining
-              .map((row) => row.version)
-              .reduce((left, right) => left > right ? left : right);
+      final changedGroups = deletedRows.map(ContextHistory.group).toSet();
+      final removedGroups = <String>{};
+      final anchors = <ChatMessage, ChatMessage>{};
+      for (final entry in byGroup.entries) {
+        final versions = entry.value;
+        final anchor = versions.first;
+        if (!messageIds.contains(anchor.id)) continue;
+        final survivor = versions.firstWhereOrNull(
+          (m) => !messageIds.contains(m.id),
+        );
+        if (survivor == null) {
+          removedGroups.add(entry.key);
+          selections.remove(entry.key);
+        } else {
+          anchors[anchor] = survivor;
         }
       }
+
+      await _revokeContextForGroups(
+        conversationId,
+        {if (retainedMessageId == null) ...changedGroups, ...changes.keys},
+        checkedState: checkedState,
+        removedGroups: retainedMessageId == null ? removedGroups : const {},
+      );
+      genUiStates.invalidateAfterCommit(revisions: messageIds);
+      // Child tables without a cascading foreign key must be cleaned first.
+      // SQL parameter counts stay bounded even for a select-all deletion.
+      await _db.batch((batch) {
+        for (final ids in messageIds.slices(500)) {
+          batch.deleteWhere(
+            _db.generationRunRows,
+            (row) => row.targetRevisionId.isIn(ids),
+          );
+          batch.deleteWhere(
+            _db.providerArtifactRows,
+            (row) => row.revisionId.isIn(ids),
+          );
+          batch.deleteWhere(
+            _db.extensionEntityRows,
+            (row) =>
+                row.kind.equals(MessageFavoritesRepository.kind) &
+                row.id.isIn(ids),
+          );
+          batch.deleteWhere(_db.messageRows, (row) => row.id.isIn(ids));
+        }
+        // The deleted anchor's order is now free. Reuse it even when the
+        // surviving sibling was appended at the end of the conversation.
+        for (final entry in anchors.entries) {
+          batch.update(
+            _db.messageRows,
+            MessageRowsCompanion(
+              messageOrder: Value(entry.key.storageOrder!),
+              updatedAt: Value(DateTime.now().toUtc()),
+            ),
+            where: (row) => row.id.equals(entry.value.id),
+          );
+        }
+      });
+      await _normalizeVersionSelections(conversationId, selections);
       final conversation = currentConversation.copyWith(
         truncateIndex: -1,
-        messageIds: orderedIds,
+        messageIds: includeMessageIds
+            ? await getMessageIds(conversationId)
+            : const [],
         versionSelections: selections,
         chatSuggestions: retainedMessageId == null
             ? const <String>[]
             : currentConversation.chatSuggestions,
         updatedAt: DateTime.now(),
       );
-      await (_db.update(_db.conversationRows)
-            ..where((row) => row.id.equals(conversationId)))
-          .write(_conversationCompanion(conversation));
-      // Callers (ChatService.deleteMessages) only need message.id for cache
-      // invalidation; body text is intentionally omitted.
+      await _writeConversationVersions(
+        conversation,
+        clearSuggestions: retainedMessageId == null,
+      );
       return (
         conversation: conversation,
-        messages: [
-          for (final row in deletedRows)
-            ChatMessage(
-              id: row.id,
-              role: row.role,
-              content: '',
-              timestamp: row.timestamp,
-              conversationId: row.conversationId,
-              groupId: row.groupId,
-              version: row.version,
-            ),
-        ],
+        messages: deletedRows,
+        anchorReplacements: {
+          for (final entry in anchors.entries) entry.key.id: entry.value.id,
+        },
       );
     });
+  }
+
+  /// A deletion also repairs stale selections from imports. Probe the saved
+  /// versions by index; only missing selections need a replacement.
+  Future<void> _normalizeVersionSelections(
+    String conversationId,
+    Map<String, int> selections,
+  ) async {
+    if (selections.isEmpty) return;
+    final rows = await _db
+        .customSelect(
+          '''
+SELECT s.key AS group_id, (SELECT MAX(version) FROM (
+  SELECT MAX(m.version) AS version FROM message_rows m WHERE m.conversation_id=?1 AND m.group_id=s.key
+  UNION ALL SELECT m.version FROM message_rows m WHERE m.conversation_id=?1 AND m.id=s.key AND m.group_id IS NULL
+)) AS latest
+FROM json_each(?2) s WHERE NOT EXISTS (
+  SELECT 1 FROM message_rows m WHERE m.conversation_id=?1 AND m.group_id=s.key AND m.version=s.value
+  UNION ALL SELECT 1 FROM message_rows m WHERE m.conversation_id=?1 AND m.id=s.key AND m.group_id IS NULL AND m.version=s.value
+)
+''',
+          variables: [
+            Variable<String>(conversationId),
+            Variable<String>(jsonEncode(selections)),
+          ],
+        )
+        .get();
+    for (final row in rows) {
+      final groupId = row.read<String>('group_id');
+      final latest = row.readNullable<int>('latest');
+      if (latest == null) {
+        selections.remove(groupId);
+      } else {
+        selections[groupId] = latest;
+      }
+    }
   }
 
   Future<void> clearAllData() async {
@@ -8102,8 +8697,10 @@ ORDER BY m.message_order DESC LIMIT 20
 
   Future<void> _clearChatRows() async {
     genUiStates.invalidateAfterCommit(all: true);
-    await _db.customStatement(
-      "DELETE FROM extension_entity_rows WHERE kind IN ('composerDraft','composerNewEntry','composerPrivateFile','composerPublishedFile','conversationContext','contextCompressionTask','conversationImageContext','conversationCompression')",
+    await _db.customUpdate(
+      "DELETE FROM extension_entity_rows WHERE kind IN ('$_mergeLinksReceipt','composerDraft','composerNewEntry','composerPrivateFile','composerPublishedFile','conversationContext','contextCompressionTask','conversationImageContext','conversationCompression','messageFavorite')",
+      updates: {_db.extensionEntityRows},
+      updateKind: UpdateKind.delete,
     );
     await _db.delete(_db.conversationMcpServerRows).go();
     await _db.delete(_db.messageRows).go();
@@ -8149,13 +8746,53 @@ ORDER BY m.message_order DESC LIMIT 20
   Future<void> setToolEvents(
     String messageId,
     List<Map<String, dynamic>> events,
+  ) => _writeTransaction(() => _writeToolEvents(messageId, events));
+
+  Future<void> _writeToolEvents(
+    String messageId,
+    List<Map<String, dynamic>> events,
   ) async {
-    await _writeTransaction(() async {
-      final message = await getMessage(messageId);
-      if (message == null) throw StateError('tool_event_message_missing');
-      await _replaceMessageParts(message, toolEvents: events);
-    });
+    final message = await getMessage(messageId);
+    if (message == null) throw StateError('tool_event_message_missing');
+    await _replaceMessageParts(
+      message,
+      toolEvents: events,
+      publishStorageParts: false,
+    );
   }
+
+  Future<void> mergeBackupArtifacts({
+    required Map<String, List<Map<String, dynamic>>> toolEvents,
+    required Map<String, String> signatures,
+    required Set<String> temporaryMessageIds,
+  }) => _writeTransaction(() async {
+    final ids = {...toolEvents.keys, ...signatures.keys}
+      ..removeAll(temporaryMessageIds);
+    for (final page in ids.slices(512)) {
+      // Ask SQLite for presence only. Existing tool results and signatures
+      // can each be several MiB, including ones embedded in restored parts.
+      final rows = await _db
+          .customSelect(
+            "SELECT value AS id, EXISTS (SELECT 1 FROM message_part_rows p "
+            "WHERE p.revision_id = ids.value AND p.kind = 'tool_call' "
+            "AND CASE WHEN json_valid(p.payload) THEN json_type(p.payload) = 'object' ELSE 0 END) AS has_tools, "
+            "EXISTS (SELECT 1 FROM provider_artifact_rows a WHERE a.revision_id = ids.value "
+            "AND a.kind = 'gemini_thought_signature' AND length(trim(a.payload)) > 0) AS has_signature "
+            "FROM json_each(?) AS ids",
+            variables: [Variable<String>(jsonEncode(page))],
+          )
+          .get();
+      for (final row in rows) {
+        final id = row.read<String>('id');
+        if (!row.read<bool>('has_tools') && toolEvents.containsKey(id)) {
+          await _writeToolEvents(id, toolEvents[id]!);
+        }
+        if (!row.read<bool>('has_signature') && signatures.containsKey(id)) {
+          await _upsertGeminiThoughtSignature(id, signatures[id]!);
+        }
+      }
+    }
+  });
 
   Future<void> deleteToolEvents(String messageId) async {
     await _writeTransaction(() async {
@@ -8195,6 +8832,40 @@ ORDER BY m.message_order DESC LIMIT 20
       for (final row in rows)
         if (row.payload.trim().isNotEmpty) row.revisionId: row.payload.trim(),
     };
+  }
+
+  /// The last measured reply is usually the newest assistant in the preview.
+  /// Look it up by primary key before consuming any older message ids.
+  Future<ProviderArtifactRow?> mostRecentSelectedArtifact(
+    Iterable<String> newestFirst,
+    String kind,
+  ) async {
+    final ids = newestFirst.iterator;
+    if (!ids.moveNext()) return null;
+    final newest =
+        await (_db.select(_db.providerArtifactRows)..where(
+              (row) =>
+                  row.revisionId.equals(ids.current) & row.kind.equals(kind),
+            ))
+            .getSingleOrNull();
+    if (newest != null) return newest;
+    final older = <String>[];
+    while (ids.moveNext()) {
+      older.add(ids.current);
+    }
+    if (older.isEmpty) return null;
+    // One bound array handles long histories and keeps unselected branches out.
+    final row = await _db
+        .customSelect(
+          'SELECT a.* FROM json_each(?) ids JOIN provider_artifact_rows a '
+          'ON a.revision_id = ids.value AND a.kind = ? ORDER BY ids.key LIMIT 1',
+          variables: [
+            Variable<String>(jsonEncode(older)),
+            Variable<String>(kind),
+          ],
+        )
+        .getSingleOrNull();
+    return row == null ? null : _db.providerArtifactRows.map(row.data);
   }
 
   Future<void> setProviderArtifact(
@@ -8407,25 +9078,27 @@ ORDER BY m.message_order DESC LIMIT 20
     String kind,
     String payload,
   ) async {
-    final message = await (_db.select(
-      _db.messageRows,
-    )..where((row) => row.id.equals(messageId))).getSingleOrNull();
-    if (message == null) {
+    final messages = _db.messageRows;
+    final owner =
+        await (_db.selectOnly(messages)
+              ..addColumns([messages.conversationId, messages.timestamp])
+              ..where(messages.id.equals(messageId)))
+            .getSingleOrNull();
+    if (owner == null) {
       throw StateError('provider_artifact_revision_missing');
     }
+    final createdAt = owner.readWithConverter(messages.timestamp)!;
     final now = DateTime.now().toUtc();
     await _db
         .into(_db.providerArtifactRows)
         .insertOnConflictUpdate(
           ProviderArtifactRowsCompanion.insert(
-            conversationId: message.conversationId,
+            conversationId: owner.read(messages.conversationId)!,
             revisionId: messageId,
             kind: kind,
             payload: payload,
-            createdAt: message.timestamp,
-            updatedAt: now.isBefore(message.timestamp)
-                ? message.timestamp
-                : now,
+            createdAt: createdAt,
+            updatedAt: now.isBefore(createdAt) ? createdAt : now,
           ),
         );
   }
@@ -8483,8 +9156,6 @@ ORDER BY m.message_order DESC LIMIT 20
           updates: {_db.generationRunRows},
         );
       }
-      // Clearing is_streaming fires message_search_fts_finalize, which indexes
-      // the checkpointed text parts left by the abandoned stream.
       final recovered = await _db.customWriteReturning(
         'UPDATE message_rows SET is_streaming = 0, updated_at = ? '
         'WHERE is_streaming = 1 RETURNING id',
@@ -8500,7 +9171,10 @@ ORDER BY m.message_order DESC LIMIT 20
   }
 
   Future<void> markMigrationComplete() async {
-    await _writeMigrationCompleteReceipt();
+    await _writeTransaction(() async {
+      await usageLedger.backfillFromMessages();
+      await _writeMigrationCompleteReceipt();
+    });
   }
 
   Future<void> _writeMigrationCompleteReceipt() async {
@@ -8537,21 +9211,7 @@ ORDER BY m.message_order DESC LIMIT 20
     String conversationId,
     String groupId,
   ) async {
-    final minOrder = _db.messageRows.messageOrder.min();
-    final anchorRow =
-        await (_db.selectOnly(_db.messageRows)
-              ..addColumns([minOrder])
-              ..where(
-                _db.messageRows.conversationId.equals(conversationId) &
-                    (_db.messageRows.id.equals(groupId) |
-                        _db.messageRows.groupId.equals(groupId)),
-              ))
-            .getSingle();
-    final anchorOrder = anchorRow.read(minOrder);
-    if (anchorOrder == null) {
-      throw StateError('linear_message_group_missing');
-    }
-
+    final anchorOrder = await _groupAnchorOrder(conversationId, groupId);
     final insertionOrder = anchorOrder + 1;
     final occupied =
         await (_db.selectOnly(_db.messageRows)
@@ -8685,18 +9345,21 @@ ORDER BY m.message_order DESC LIMIT 20
     List<String>? mcpServerIds,
   }) async {
     final resolvedMcpServerIds = mcpServerIds ?? await _getMcpServerIds(row.id);
-    final messageRows = includeMessageIds
-        ? await (_db.select(_db.messageRows)
-                ..where((t) => t.conversationId.equals(row.id))
-                ..orderBy([(t) => OrderingTerm.asc(t.messageOrder)]))
-              .get()
-        : const <MessageRow>[];
+    final messageIds = includeMessageIds
+        ? (await (_db.selectOnly(_db.messageRows)
+                    ..addColumns([_db.messageRows.id])
+                    ..where(_db.messageRows.conversationId.equals(row.id))
+                    ..orderBy([OrderingTerm.asc(_db.messageRows.messageOrder)]))
+                  .get())
+              .map((m) => m.read(_db.messageRows.id)!)
+              .toList(growable: false)
+        : const <String>[];
     return Conversation(
       id: row.id,
       title: row.title,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
-      messageIds: messageRows.map((m) => m.id).toList(growable: false),
+      messageIds: messageIds,
       isPinned: row.isPinned,
       mcpServerIds: resolvedMcpServerIds,
       assistantId: row.assistantId,
@@ -8747,7 +9410,7 @@ ORDER BY m.message_order DESC LIMIT 20
   Future<List<ChatMessage>> _messagesFromRowsWithParts(
     List<MessageRow> rows, {
     bool background = false,
-  }) => _db.transaction(() async {
+  }) => _readSnapshot(() async {
     if (rows.isEmpty) return const [];
     final ids = rows.map((row) => row.id).toSet();
     final parts = await _readMessageParts(ids);
@@ -8850,6 +9513,8 @@ ORDER BY m.message_order DESC LIMIT 20
       firstTokenMs: _tokenExtraInt(extras, _firstTokenMsExtraKey),
       reasoningTokens: _tokenExtraInt(extras, _reasoningTokensExtraKey),
       cacheWriteTokens: _tokenExtraInt(extras, _cacheWriteTokensExtraKey),
+      requestCount: _tokenExtraInt(extras, _requestCountExtraKey),
+      requestUsages: TokenUsage.decodeList(extras[_requestUsagesExtraKey]),
       finishUsage: extras[_finishUsageExtraKey] is Map
           ? TokenUsage.fromJson(
               Map<String, dynamic>.from(extras[_finishUsageExtraKey] as Map),
@@ -8878,10 +9543,13 @@ ORDER BY m.message_order DESC LIMIT 20
   /// that do not match a part are inserted after the last tool slot.
   List<MessagePart> _partsForPersistence(
     ChatMessage message,
-    List<Map<String, dynamic>>? toolEvents,
-  ) {
+    List<Map<String, dynamic>>? toolEvents, {
+    required bool streamingCheckpoint,
+  }) {
     final source = message.parts;
-    final cached = _checkpointProjections[message.id];
+    final cached = streamingCheckpoint
+        ? _checkpointProjections[message.id]
+        : null;
     if (source is MessagePartSnapshot &&
         (toolEvents == null || toolEvents is ToolEventSnapshot) &&
         cached != null &&
@@ -8927,7 +9595,9 @@ ORDER BY m.message_order DESC LIMIT 20
     if (parts.isEmpty) {
       return <MessagePart>[TextPart(message.content)];
     }
-    if (source is MessagePartSnapshot && parts.length == source.length) {
+    if (streamingCheckpoint &&
+        source is MessagePartSnapshot &&
+        parts.length == source.length) {
       _checkpointProjections.remove(message.id);
       _checkpointProjections[message.id] = (
         source: source,
@@ -9175,7 +9845,9 @@ ORDER BY m.message_order DESC LIMIT 20
           '{}',
           reasoningTokens: message.reasoningTokens,
           cacheWriteTokens: message.cacheWriteTokens,
-          finishUsage: message.finishUsage,
+          finishUsage: Value(message.finishUsage),
+          requestUsages: message.requestUsages,
+          requestCount: message.requestCount,
           firstResponseMs: message.firstResponseMs,
           firstTokenMs: message.firstTokenMs,
           quotes: message.quotes,
@@ -9234,6 +9906,8 @@ ORDER BY m.message_order DESC LIMIT 20
   static const _reasoningTokensExtraKey = 'tokens.reasoning';
   static const _cacheWriteTokensExtraKey = 'tokens.cacheWrite';
   static const _finishUsageExtraKey = 'tokens.finish';
+  static const _requestUsagesExtraKey = 'tokens.byRequest';
+  static const _requestCountExtraKey = 'tokens.requests';
   static const _firstTokenMsExtraKey = 'timing.firstTokenMs';
   static const _firstResponseMsExtraKey = 'timing.firstResponseMs';
 
@@ -9260,7 +9934,9 @@ ORDER BY m.message_order DESC LIMIT 20
     String existing, {
     int? reasoningTokens,
     int? cacheWriteTokens,
-    TokenUsage? finishUsage,
+    Value<TokenUsage?> finishUsage = const Value.absent(),
+    List<TokenUsage>? requestUsages,
+    int? requestCount,
     int? firstResponseMs,
     int? firstTokenMs,
     List<QuoteRef>? quotes,
@@ -9272,8 +9948,23 @@ ORDER BY m.message_order DESC LIMIT 20
     if (cacheWriteTokens != null) {
       extras[_cacheWriteTokensExtraKey] = cacheWriteTokens;
     }
-    if (finishUsage != null) {
-      extras[_finishUsageExtraKey] = finishUsage.toJson();
+    if (requestCount != null) extras[_requestCountExtraKey] = requestCount;
+    if (requestUsages != null) {
+      if (requestUsages.isEmpty) {
+        extras.remove(_requestUsagesExtraKey);
+      } else {
+        extras[_requestUsagesExtraKey] = [
+          for (final usage in requestUsages) usage.toJson(),
+        ];
+      }
+    }
+    if (finishUsage.present) {
+      final usage = finishUsage.value;
+      if (usage == null) {
+        extras.remove(_finishUsageExtraKey);
+      } else {
+        extras[_finishUsageExtraKey] = usage.toJson();
+      }
     }
     if (firstResponseMs != null) {
       extras[_firstResponseMsExtraKey] = firstResponseMs;
@@ -9296,9 +9987,14 @@ ORDER BY m.message_order DESC LIMIT 20
 
   /// Read one consistent set of inputs for prompt injection and usage caching.
   Future<({List<UserProfileField> profile, List<MemoryEntry> memories})>
-  readMemorySnapshotData({required String assistantId}) => _db.transaction(
+  readMemorySnapshotData({
+    required String assistantId,
+    required bool includeUserProfile,
+  }) => _db.transaction(
     () async => (
-      profile: await readProfileFields(),
+      profile: includeUserProfile
+          ? await readProfileFields()
+          : const <UserProfileField>[],
       memories: await queryVisibleMemories(assistantId: assistantId),
     ),
   );
@@ -9639,6 +10335,59 @@ ORDER BY m.message_order DESC LIMIT 20
     )..where((t) => t.revisionId.equals(revisionId))).getSingleOrNull();
   }
 
+  /// Recover provenance for user inputs retained by native compression.
+  /// On imported windows the original conversation may still be available.
+  Future<List<({String id, String text, String? frozen, bool injected})>>
+  profileReplaySources({
+    required Set<String> carriedIds,
+    required Set<String> nativeIds,
+    required Set<String> sourceConversations,
+  }) async {
+    if (carriedIds.isEmpty &&
+        nativeIds.isEmpty &&
+        sourceConversations.isEmpty) {
+      return [];
+    }
+    final rows = await _db
+        .customSelect(
+          '''
+WITH candidates(id) AS (
+  SELECT value FROM json_each(?1)
+  UNION SELECT value FROM json_each(?2)
+  UNION SELECT id FROM message_rows
+    WHERE conversation_id IN (SELECT value FROM json_each(?3)) AND role = 'user'
+)
+SELECT m.id, f.payload AS frozen, f.carries_memory_snapshot AS injected,
+  (SELECT group_concat(payload, '') FROM (SELECT payload FROM message_part_rows
+   WHERE revision_id = m.id AND kind = 'text' ORDER BY ordinal)) AS body
+FROM candidates c CROSS JOIN message_rows m ON m.id = c.id
+LEFT JOIN message_prompt_rows f ON f.revision_id = m.id
+WHERE m.role = 'user' AND (
+  m.id IN (SELECT value FROM json_each(?1)) OR
+    instr(substr(f.payload, 1, 160), '<user_profile') > 0 OR EXISTS (
+      SELECT 1 FROM message_part_rows p WHERE p.revision_id = m.id AND p.kind = 'text'
+      AND instr(substr(p.payload, 1, 160), '<user_profile') > 0
+    )
+)
+''',
+          variables: [
+            Variable<String>(jsonEncode(carriedIds.toList())),
+            Variable<String>(jsonEncode(nativeIds.toList())),
+            Variable<String>(jsonEncode(sourceConversations.toList())),
+          ],
+        )
+        .get();
+    return [
+      for (final r in rows)
+        (
+          id: r.read<String>('id'),
+          text: r.readNullable<String>('body') ?? '',
+          frozen: r.readNullable<String>('frozen'),
+          injected: r.readNullable<bool>('injected') ?? false,
+        ),
+    ];
+  }
+
   Future<Map<String, MessagePromptRow>> getMessagePrompts(
     Iterable<String> revisionIds,
   ) async {
@@ -9762,6 +10511,18 @@ ORDER BY m.message_order DESC LIMIT 20
     )..where((t) => t.id.equals(conversationId))).write(
       ConversationRowsCompanion(lastMemoryExtractedOrder: Value(order)),
     );
+  }
+
+  Future<Set<String>> conversationIdsUsingModel({
+    required String providerKey,
+    String? modelId,
+  }) async {
+    final rows = _db.conversationRows;
+    final query = _db.selectOnly(rows)
+      ..addColumns([rows.id])
+      ..where(rows.chatModelProvider.equals(providerKey));
+    if (modelId != null) query.where(rows.chatModelId.equals(modelId));
+    return (await query.get()).map((row) => row.read(rows.id)!).toSet();
   }
 
   /// Clears the per-conversation model override on every conversation pointing
@@ -9922,88 +10683,6 @@ class ConversationSearchMatch {
   final int? maxVersion;
 }
 
-final class ChatStatsTotals {
-  const ChatStatsTotals({
-    required this.messages,
-    required this.inputTokens,
-    required this.outputTokens,
-    required this.cachedTokens,
-  });
-
-  final int messages;
-  final int inputTokens;
-  final int outputTokens;
-  final int cachedTokens;
-}
-
-final class ChatStatsDayCount {
-  const ChatStatsDayCount({required this.day, required this.count});
-  final DateTime day;
-  final int count;
-}
-
-final class ChatStatsTrendBucket {
-  const ChatStatsTrendBucket({
-    required this.day,
-    required this.providerId,
-    required this.activityCount,
-    required this.inputTokens,
-    required this.outputTokens,
-    required this.cachedTokens,
-    required this.uncategorizedTokens,
-  });
-  final DateTime day;
-  final String providerId;
-  final int activityCount;
-  final int inputTokens;
-  final int outputTokens;
-  final int cachedTokens;
-  final int uncategorizedTokens;
-}
-
-final class ChatStatsRank {
-  const ChatStatsRank({
-    required this.id,
-    required this.label,
-    required this.count,
-    this.providerId,
-    this.originalProviderId,
-    this.inputTokens = 0,
-    this.outputTokens = 0,
-    this.cachedTokens = 0,
-    this.cacheWriteTokens = 0,
-  });
-  final String id;
-  final String label;
-  final int count;
-  final String? providerId;
-  // The original key is known only if the model group has one provider ID.
-  final String? originalProviderId;
-  final int inputTokens;
-  final int outputTokens;
-  final int cachedTokens;
-  final int cacheWriteTokens;
-}
-
-final class ChatStatsAggregate {
-  const ChatStatsAggregate({
-    required this.conversations,
-    required this.totals,
-    required this.heatmap,
-    required this.trend,
-    required this.models,
-    required this.assistants,
-    required this.topics,
-  });
-  final int conversations;
-  final ChatStatsTotals totals;
-  final List<ChatStatsDayCount> heatmap;
-  final List<ChatStatsTrendBucket> trend;
-  final List<ChatStatsRank> models;
-  final List<ChatStatsRank> assistants;
-  final List<ChatStatsRank> topics;
-}
-
 List<String> assetLocalPaths(String extrasJson) {
   final value = jsonDecode(extrasJson) as Map;
   return (value['localPaths'] as List? ?? const []).cast<String>();
@@ -10069,6 +10748,8 @@ class ChatStorageMetaKeys {
   static const hiveMigrationComplete = 'hive_migration_complete_v1';
   static const databaseIdentity = 'database_identity_v1';
   static const sandboxPathVersion = 'sandbox_path_migration_version';
+  static const pendingImageCopies = 'pending_chat_image_copies_v1';
+  static const pendingImageRemoval = 'pending_chat_image_removal_v1';
   static const assetReferenceBackfillVersion =
       'asset_reference_backfill_version';
 }

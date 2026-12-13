@@ -34,10 +34,13 @@ final _source = Assistant(
   temperature: 0.4,
   enableMemory: true,
   memoryFullInjectionTypes: {MemoryType.voice, MemoryType.instruction},
+  useUserProfile: false,
   searchEnabled: true,
   mcpServerIds: ['mcp'],
   allowConversationMcp: true,
   localToolIds: ['fetch'],
+  delegationEnabled: true,
+  delegateAssistantIds: ['helper'],
   defaultWorkspaceId: 'workspace',
   defaultWorkspaceSetup: DefaultWorkspaceSetup.completed,
   skillIds: ['skill'],
@@ -356,6 +359,8 @@ void main() {
       expect(copy.mcpServerIds, isEmpty);
       expect(copy.allowConversationMcp, isFalse);
       expect(copy.localToolIds, isEmpty);
+      expect(copy.delegationEnabled, isFalse);
+      expect(copy.delegateAssistantIds, isEmpty);
       expect(copy.searchEnabled, isFalse);
       expect(copy.healthDataTypeIds, isEmpty);
       expect(copy.defaultWorkspaceId, isNull);

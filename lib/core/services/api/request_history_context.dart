@@ -21,7 +21,10 @@ class RequestHistoryContext {
     required this.isCancelled,
     this.nativeCompression = false,
     this.onUsage,
+    this.onWindowReported,
   });
+  final Future<void> Function(int limit, Map<String, dynamic> body)?
+  onWindowReported;
   final String currentUserId;
   final String targetMessageId;
   final bool Function() isCancelled;
@@ -341,6 +344,12 @@ class RequestHistoryContext {
     return projected;
   }
 
+  /// A receipt for projected summaries or abbreviated tool output cannot
+  /// calibrate a preview of the original transcript.
+  bool get changedHistory =>
+      _replacement != null ||
+      _toolReferences.keys.any(_pendingToolCalls.contains);
+
   void roundCompleted() {
     if (!isCancelled()) consumedToolCalls.addAll(_pendingToolCalls);
   }
@@ -353,6 +362,13 @@ class RequestHistoryContext {
         yield item;
       }
     } catch (error, stack) {
+      final limit = reportedContextLimit(error);
+      if (limit != null && _lastBody != null && !isCancelled()) {
+        final body = _replacement == null
+            ? _lastBody!
+            : projectCandidate(_lastBody!, _replacement!);
+        await onWindowReported?.call(limit, body);
+      }
       if (!isCompressionCapacityError(error) ||
           _recoveryAttempted ||
           isCancelled() ||
@@ -413,8 +429,9 @@ class RequestHistoryContext {
 
   static Map<String, dynamic> projectToolResults(
     Map<String, dynamic> body,
-    Map<String, String> replacements,
-  ) {
+    Map<String, String> replacements, {
+    bool pruneRecallTool = true,
+  }) {
     var referenced = false;
     dynamic replaceContent(dynamic value, String replacement) => value is List
         ? [
@@ -480,7 +497,7 @@ class RequestHistoryContext {
             raw,
       ];
     }
-    if (!referenced && result['tools'] is List) {
+    if (pruneRecallTool && !referenced && result['tools'] is List) {
       result['tools'] = [
         for (final raw in result['tools'] as List)
           if (raw is Map)

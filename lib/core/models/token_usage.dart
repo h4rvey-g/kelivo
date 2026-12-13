@@ -9,6 +9,32 @@ class TokenUsage {
   int get cacheWriteTokens => _cacheWriteTokens ?? 0;
   int get totalTokens => _totalTokens ?? promptTokens + completionTokens;
 
+  bool get hasOnlyTotal =>
+      promptTokens == 0 && completionTokens == 0 && totalTokens > 0;
+
+  /// A two-request reply can be split exactly using its final request. Older
+  /// messages may not have saved any other request boundaries.
+  List<TokenUsage>? splitPair(TokenUsage? last) {
+    if (last == null || last.hasOnlyTotal || hasOnlyTotal) return null;
+    final first = TokenUsage(
+      promptTokens: promptTokens - last.promptTokens,
+      completionTokens: completionTokens - last.completionTokens,
+      cachedTokens: cachedTokens - last.cachedTokens,
+      cacheWriteTokens: cacheWriteTokens - last.cacheWriteTokens,
+      reasoningTokens: reasoningTokens - last.reasoningTokens,
+    );
+    if (first.promptTokens < 0 ||
+        first.completionTokens < 0 ||
+        first.cachedTokens < 0 ||
+        first.cacheWriteTokens < 0 ||
+        first.totalTokens <= 0 ||
+        last.totalTokens <= 0 ||
+        totalTokens > first.totalTokens + last.totalTokens) {
+      return null;
+    }
+    return [first, last];
+  }
+
   // Null means absent from a partial update; zero is a reported value.
   final int? _promptTokens;
   final int? _completionTokens;
@@ -54,6 +80,23 @@ class TokenUsage {
     );
   }
 
+  /// A reported total and one side of the split determine the other side.
+  /// A total alone does not tell us how much was input or output.
+  TokenUsage withInferredSplit() {
+    final input = promptTokens;
+    final output = completionTokens;
+    final total = totalTokens;
+    if (total > input + output) {
+      if (_promptTokens != null && _completionTokens == null) {
+        return copyWith(completionTokens: total - input, totalTokens: total);
+      }
+      if (_completionTokens != null && _promptTokens == null) {
+        return copyWith(promptTokens: total - output, totalTokens: total);
+      }
+    }
+    return this;
+  }
+
   /// Merges a partial update within one request, including explicitly reported
   /// zeros. A new tool round replaces the old round with [asSnapshot] instead.
   TokenUsage merge(TokenUsage other) {
@@ -73,14 +116,17 @@ class TokenUsage {
 
   /// Completes this round's snapshot so omitted counters cannot leak in from
   /// an earlier tool round when consumers receive the next Usage chunk.
-  TokenUsage asSnapshot() => TokenUsage(
-    promptTokens: promptTokens,
-    completionTokens: completionTokens,
-    cachedTokens: cachedTokens,
-    reasoningTokens: reasoningTokens,
-    cacheWriteTokens: cacheWriteTokens,
-    totalTokens: totalTokens,
-  );
+  TokenUsage asSnapshot() {
+    final split = withInferredSplit();
+    return TokenUsage(
+      promptTokens: split.promptTokens,
+      completionTokens: split.completionTokens,
+      cachedTokens: cachedTokens,
+      reasoningTokens: reasoningTokens,
+      cacheWriteTokens: cacheWriteTokens,
+      totalTokens: totalTokens,
+    );
+  }
 
   /// Adds separate API requests. Within one request, use [merge] instead.
   TokenUsage operator +(TokenUsage other) => TokenUsage(
@@ -121,4 +167,11 @@ class TokenUsage {
       totalTokens: read('totalTokens'),
     );
   }
+
+  static List<TokenUsage> decodeList(Object? raw) => raw is List
+      ? [
+          for (final item in raw)
+            if (item is Map<String, dynamic>) TokenUsage.fromJson(item),
+        ]
+      : const [];
 }

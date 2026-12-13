@@ -21,6 +21,8 @@ import 'package:super_drag_and_drop/super_drag_and_drop.dart' as drag;
 
 import '../../../core/database/app_database.dart';
 import '../../../core/services/native_file_save.dart';
+import '../../../shared/utils/save_file_picker.dart';
+import '../../../utils/svg_image_provider.dart';
 import '../../../core/models/media_creation.dart';
 import '../../../core/services/media/media_models.dart';
 import '../../../core/services/media/media_request.dart';
@@ -37,6 +39,7 @@ import '../../../shared/widgets/snackbar.dart';
 import '../../../theme/app_font_weights.dart';
 import '../../../utils/sandbox_path_resolver.dart';
 import '../../../utils/safe_resize_image.dart';
+import '../../../utils/thumbnail_file_image.dart';
 import '../providers/media_creation_controller.dart';
 import '../../home/widgets/model_icon.dart';
 import 'creation_video_player.dart';
@@ -550,8 +553,12 @@ class _CreationLightboxState extends State<_CreationLightbox> {
         widget.canOpenTopic && conversation != null && messageId != null;
     void openChat() {
       Navigator.of(context).pop();
-      ChatActionBus.instance.fireCreation(
-        OpenCreationConversation(conversationId!, messageId!),
+      ChatActionBus.instance.fireNavigation(
+        OpenConversationMessage(
+          conversationId!,
+          messageId!,
+          selectVersion: true,
+        ),
       );
     }
 
@@ -591,6 +598,9 @@ class _CreationLightboxState extends State<_CreationLightbox> {
               draftTopicId: widget.draftTopicId,
               includePrimary: compactTools,
               onEdit: _toggleEdit,
+              canReuseSettings:
+                  widget.draftTopicId != null || widget.canOpenTopic,
+              onSettingsReused: () => Navigator.of(context).pop(),
               onUseAsReference: () {
                 if (widget.fromChat) {
                   Navigator.of(context).pop();
@@ -670,7 +680,7 @@ class _CreationLightboxState extends State<_CreationLightbox> {
     final captions = [
       if (topic != null) topic.title,
       if (conversation != null) l10n.creationChatSource(conversation.title),
-      if (batch != null) batch.modelId,
+      if (batch != null) _media.batchModelName(batch),
       ratio != 'auto' ? ratio : _artworkRatio(item, l10n),
       if (batch != null) material.formatCompactDate(batch.createdAt),
       if (batch != null)
@@ -1422,6 +1432,7 @@ Future<void> _showArtworkMenu(
     return showCreationActions(
       context,
       title: title,
+      scrollTitle: true,
       items: items,
       darkSheet: ModalRoute.of(context)?.opaque == false,
     );
@@ -1450,12 +1461,26 @@ List<ActionSheetItem> _artworkActions(
   required String? draftTopicId,
   required VoidCallback onEdit,
   required VoidCallback onDelete,
+  bool canReuseSettings = true,
+  VoidCallback? onSettingsReused,
   VoidCallback? onSendToChat,
   VoidCallback? onUseAsReference,
 }) {
   final l10n = AppLocalizations.of(context)!;
   final image = item.mode == MediaMode.image;
+  final batch = media.batch(item.batchId);
   return [
+    if (image &&
+        canReuseSettings &&
+        batch != null &&
+        batch.mode == MediaMode.image)
+      creationReuseSettingsAction(
+        context,
+        media,
+        batch,
+        draftTopicId,
+        onApplied: onSettingsReused,
+      ),
     if (includePrimary) ...[
       if (media.editingModel(item) != null)
         ActionSheetItem(
@@ -1485,7 +1510,7 @@ List<ActionSheetItem> _artworkActions(
         label: l10n.creationCopyImage,
         onTap: () => _copyArtwork(context, item),
       ),
-    if (media.batch(item.batchId) case final batch?)
+    if (batch != null)
       ActionSheetItem(
         icon: Lucide.Copy,
         label: l10n.creationCopyPrompt,
@@ -1523,6 +1548,51 @@ List<ActionSheetItem> _artworkActions(
       onTap: onDelete,
     ),
   ];
+}
+
+ActionSheetItem creationReuseSettingsAction(
+  BuildContext context,
+  MediaCreationController media,
+  GenerationBatchRow batch,
+  String? topicId, {
+  VoidCallback? onApplied,
+}) {
+  final l10n = AppLocalizations.of(context)!;
+  return ActionSheetItem(
+    icon: Lucide.SlidersHorizontal,
+    label: l10n.creationReuseSettings,
+    onTap: () => _runArtworkAction(context, () async {
+      final (:skippedReferences, :undo) = media.reuseImageSettings(
+        topicId,
+        batch.id,
+      );
+      if (undo != null || skippedReferences > 0) {
+        final navigator = Navigator.of(context, rootNavigator: true);
+        showAppSnackBar(
+          context,
+          type: skippedReferences > 0
+              ? NotificationType.warning
+              : NotificationType.info,
+          message: skippedReferences > 0
+              ? l10n.creationReuseSkippedReferences(skippedReferences)
+              : l10n.creationReuseDraftReplaced,
+          duration: Duration(seconds: undo == null ? 3 : 6),
+          actionLabel: undo == null ? null : l10n.creationReuseUndo,
+          onAction: undo == null
+              ? null
+              : () {
+                  if (!undo() && navigator.mounted) {
+                    showAppSnackBar(
+                      navigator.context,
+                      message: l10n.creationReuseUndoUnavailable,
+                    );
+                  }
+                },
+        );
+      }
+      onApplied?.call();
+    }),
+  );
 }
 
 Future<void> _runArtworkAction(
@@ -1569,7 +1639,9 @@ Future<void> saveCreationArtwork(
   required bool desktop,
 }) => _runArtworkAction(context, () async {
   final path = _filePath(item);
-  if (desktop) {
+  if (item.mime == 'image/svg+xml') {
+    if (await saveHostFileWithPicker(file: File(path)) == null) return;
+  } else if (desktop) {
     final target = await FilePicker.platform.saveFile(
       fileName: p.basename(path),
     );
@@ -1604,6 +1676,7 @@ Future<void> _copyArtwork(BuildContext context, GenerationItemRow item) =>
         'image/jpeg' => Formats.jpeg,
         'image/webp' => Formats.webp,
         'image/gif' => Formats.gif,
+        'image/svg+xml' => Formats.svg,
         _ => Formats.png,
       };
       await clipboard.write([DataWriterItem()..add(format(bytes))]);
@@ -1686,7 +1759,7 @@ Future<bool> _deleteArtwork(
 void _sendArtworkToChat(BuildContext context, GenerationItemRow item) {
   final file = SandboxPathResolver.resolveForIo(item.path);
   if (file != null) {
-    ChatActionBus.instance.fireCreation(PrefillChatImage(file));
+    ChatActionBus.instance.fireNavigation(PrefillChatImage(file));
   } else {
     showAppSnackBar(
       context,
@@ -1706,6 +1779,7 @@ class CreationFileImage extends StatelessWidget {
     this.fadeOnCacheHit = false,
     this.viewer = false,
     this.zoomed = false,
+    this.tileThumbnail,
   });
 
   final String path;
@@ -1715,11 +1789,18 @@ class CreationFileImage extends StatelessWidget {
   final bool viewer, zoomed;
   final int? cacheWidth;
 
+  /// A tile reading the original needs just one frame. Keep its saved
+  /// thumbnail available if the file is missing or exceeds the decode limits.
+  final String? tileThumbnail;
+
   @override
   Widget build(BuildContext context) {
     final file = SandboxPathResolver.resolveForIo(path);
-    const placeholder = Center(child: Icon(Lucide.Image, size: 22));
-    if (file == null) return placeholder;
+    final thumbnail = tileThumbnail;
+    Widget fallback() => thumbnail == null
+        ? const Center(child: Icon(Lucide.Image, size: 22))
+        : CreationFileImage(thumbnail);
+    if (file == null) return fallback();
     return LayoutBuilder(
       builder: (context, box) {
         final viewport = MediaQuery.sizeOf(context);
@@ -1739,17 +1820,26 @@ class CreationFileImage extends StatelessWidget {
         return Image(
           key: ValueKey(('creation-raster', file)),
           gaplessPlayback: true,
-          image: SafeResizeImage.wrap(
-            FileImage(File(file)),
-            width: width,
-            height: height,
-            fit: fit == BoxFit.cover
-                ? SafeResizeFit.cover
-                : SafeResizeFit.contain,
-            maxSourcePixels: maxCreationSourcePixels,
-            maxEdge: 4096,
-            maxPixels: viewer ? 12 * 1024 * 1024 : 2 * 1024 * 1024,
-          ),
+          image: isSvgImageSource(file)
+              ? SvgImageProvider(
+                  file,
+                  resolveLocalPath: SandboxPathResolver.resolveForIo,
+                )
+              : SafeResizeImage.wrap(
+                  thumbnail == null
+                      ? FileImage(File(file))
+                      : ThumbnailFileImage(File(file)),
+                  width: width,
+                  height: height,
+                  fit: fit == BoxFit.cover
+                      ? SafeResizeFit.cover
+                      : SafeResizeFit.contain,
+                  maxSourcePixels: maxCreationSourcePixels,
+                  maxEdge: 4096,
+                  maxPixels: viewer
+                      ? kMaxViewerDecodePixels
+                      : (thumbnail == null ? 2 : 1) * 1024 * 1024,
+                ),
           frameBuilder: MediaQuery.disableAnimationsOf(context)
               ? null
               : (context, child, frame, synchronous) {
@@ -1764,7 +1854,7 @@ class CreationFileImage extends StatelessWidget {
           fit: fit,
           width: fill ? double.infinity : null,
           height: fill ? double.infinity : null,
-          errorBuilder: (_, _, _) => placeholder,
+          errorBuilder: (_, _, _) => fallback(),
         );
       },
     );
@@ -1789,19 +1879,32 @@ class CreationMediaCover extends StatelessWidget {
   Widget build(BuildContext context) {
     if (item.mode == MediaMode.image) {
       final preview = item.thumbnailPath;
-      if (thumbnail || preview == null) {
-        return CreationFileImage(preview ?? item.path, cacheWidth: cacheWidth);
-      }
       final width = item.width, height = item.height;
-      if (width == null || height == null) {
+      if (preview == null) {
         return CreationFileImage(item.path, cacheWidth: cacheWidth);
+      }
+      if (width == null || height == null || width <= 0 || height <= 0) {
+        return CreationFileImage(
+          thumbnail ? preview : item.path,
+          cacheWidth: cacheWidth,
+        );
+      }
+      final longestEdge = math.max(width, height);
+      // Fixed-size strips and static previews of animations and vectors
+      // should not open the original while scrolling through the grid.
+      if (thumbnail &&
+          (cacheWidth != null ||
+              longestEdge <= creationThumbnailEdge ||
+              item.mime == 'image/gif' ||
+              item.mime == 'image/svg+xml' ||
+              item.byteSize > ThumbnailFileImage.maxSourceBytes ||
+              width > ThumbnailFileImage.maxSourcePixels ~/ height)) {
+        return CreationFileImage(preview, cacheWidth: cacheWidth);
       }
       return LayoutBuilder(
         builder: (context, box) {
           final dpr = MediaQuery.devicePixelRatioOf(context);
-          final longestEdge = math.max(width, height);
           final canUsePreview =
-              longestEdge > 0 &&
               box.hasBoundedWidth &&
               box.hasBoundedHeight &&
               (cacheWidth ?? (box.maxWidth * dpr).ceil()) <=
@@ -1811,6 +1914,7 @@ class CreationMediaCover extends StatelessWidget {
           return CreationFileImage(
             canUsePreview ? preview : item.path,
             cacheWidth: cacheWidth,
+            tileThumbnail: thumbnail && !canUsePreview ? preview : null,
           );
         },
       );

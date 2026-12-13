@@ -1,4 +1,4 @@
-import 'dart:async';
+import '../../update/widgets/update_settings_section.dart';
 import 'dart:io';
 import 'package:Kelivo/theme/app_font_weights.dart';
 
@@ -11,7 +11,6 @@ import 'package:flutter_svg/flutter_svg.dart';
 import '../../../icons/lucide_adapter.dart';
 import 'package:provider/provider.dart';
 import '../../../core/providers/settings_provider.dart';
-import '../../../core/providers/update_provider.dart';
 import '../../../l10n/app_localizations.dart';
 import '../../../shared/widgets/ios_switch.dart';
 import '../../../shared/widgets/qq_group_join_sheet.dart';
@@ -61,6 +60,7 @@ class _AboutPageState extends State<AboutPage> {
     } else {
       sys = Platform.operatingSystem;
     }
+    if (!mounted) return;
     setState(() {
       _version = pkg.version;
       _buildNumber = pkg.buildNumber;
@@ -73,88 +73,6 @@ class _AboutPageState extends State<AboutPage> {
     if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
       // Fallback: try in-app web view
       await launchUrl(uri, mode: LaunchMode.platformDefault);
-    }
-  }
-
-  Future<void> _checkForUpdates() async {
-    final updates = context.read<UpdateProvider>();
-    if (updates.checking || updates.installing) return;
-
-    await updates.checkForUpdates();
-    if (!mounted) return;
-
-    final l10n = AppLocalizations.of(context)!;
-    final error = updates.error;
-    if (error != null) {
-      showAppSnackBar(
-        context,
-        message: l10n.aboutPageUpdateCheckFailed(error),
-        type: NotificationType.error,
-      );
-      return;
-    }
-
-    final info = updates.available;
-    if (info == null) {
-      showAppSnackBar(
-        context,
-        message: l10n.aboutPageUpToDate,
-        type: NotificationType.success,
-      );
-      return;
-    }
-
-    showAppSnackBar(
-      context,
-      message: l10n.aboutPageUpdateAvailable(info.version),
-      type: NotificationType.info,
-      duration: const Duration(seconds: 8),
-      actionLabel: info.bestInstallableArtifact() == null
-          ? l10n.sideDrawerUpdateOpenPageAction
-          : l10n.sideDrawerUpdateDownloadAction,
-      onAction: () => unawaited(_installUpdate(info)),
-    );
-  }
-
-  Future<void> _installUpdate(UpdateInfo info) async {
-    if (!mounted) return;
-    final updates = context.read<UpdateProvider>();
-    if (updates.installing) return;
-
-    final fallbackUrl = info.bestDownloadUrl();
-    final result = await updates.downloadAndInstall();
-    if (!mounted) return;
-
-    final l10n = AppLocalizations.of(context)!;
-    switch (result) {
-      case UpdateInstallResult.opened:
-        showAppSnackBar(
-          context,
-          message: l10n.sideDrawerUpdateInstallerOpened,
-          type: NotificationType.success,
-        );
-      case UpdateInstallResult.unavailable:
-        if (fallbackUrl != null && fallbackUrl.isNotEmpty) {
-          await _openUrl(fallbackUrl);
-        } else {
-          showAppSnackBar(
-            context,
-            message: l10n.sideDrawerUpdateInstallFailed(
-              l10n.sideDrawerUpdateUnknownError,
-            ),
-            type: NotificationType.error,
-          );
-        }
-      case UpdateInstallResult.failed:
-        showAppSnackBar(
-          context,
-          message: l10n.sideDrawerUpdateInstallFailed(
-            updates.installError ?? l10n.sideDrawerUpdateUnknownError,
-          ),
-          type: NotificationType.error,
-        );
-      case UpdateInstallResult.busy:
-        break;
     }
   }
 
@@ -481,8 +399,6 @@ class _AboutPageState extends State<AboutPage> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
-    final updates = context.watch<UpdateProvider>();
-    final updateBusy = updates.checking || updates.installing;
 
     return Scaffold(
       appBar: AppBar(
@@ -546,15 +462,24 @@ class _AboutPageState extends State<AboutPage> {
                             ),
                           ),
                           const SizedBox(height: 4),
-                          Text(
-                            l10n.aboutPageAppDescription,
-                            style: TextStyle(
-                              fontSize: 13,
-                              color: cs.onSurface.withValues(alpha: 0.65),
-                              height: 1.2,
+                          GestureDetector(
+                            onTap: _onVersionTap,
+                            child: Text(
+                              _version.isEmpty
+                                  ? l10n.aboutPageLoadingPlaceholder
+                                  : l10n.appUpdateAboutVersion(
+                                      _version,
+                                      _buildNumber,
+                                      _systemInfo,
+                                    ),
+                              style: TextStyle(
+                                fontSize: 13,
+                                color: cs.onSurface.withValues(alpha: 0.65),
+                                height: 1.2,
+                              ),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
                             ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
                           ),
                         ],
                       ),
@@ -567,6 +492,15 @@ class _AboutPageState extends State<AboutPage> {
 
           const SizedBox(height: 12),
 
+          const UpdateSettingsSection(),
+          const SizedBox(height: 16),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+            child: Text(
+              l10n.appUpdateOther,
+              style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+            ),
+          ),
           // iOS-style list card
           SectionCard(
             children: [
@@ -583,47 +517,6 @@ class _AboutPageState extends State<AboutPage> {
                 ),
                 _iosDivider(context),
               ],
-              // Version (tap 7x to unlock easter egg) — logic unchanged
-              _iosNavRow(
-                context,
-                icon: Lucide.Code,
-                label: l10n.aboutPageVersion,
-                detailBuilder: (_) => Text(
-                  _version.isEmpty ? '...' : '$_version / $_buildNumber',
-                ),
-                onTap: _onVersionTap,
-              ),
-              _iosDivider(context),
-              _iosNavRow(
-                context,
-                icon: Lucide.Phone,
-                label: l10n.aboutPageSystem,
-                detailBuilder: (_) =>
-                    Text(_systemInfo.isEmpty ? '...' : _systemInfo),
-                onTap: null, // informational only
-              ),
-              _iosDivider(context),
-              _iosNavRow(
-                context,
-                icon: Lucide.RefreshCw,
-                label: updates.checking
-                    ? l10n.aboutPageCheckingForUpdates
-                    : updates.installing
-                    ? l10n.sideDrawerUpdateDownloading
-                    : l10n.aboutPageCheckForUpdates,
-                detailBuilder: updateBusy
-                    ? (_) => SizedBox(
-                        width: 16,
-                        height: 16,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: cs.primary,
-                        ),
-                      )
-                    : null,
-                onTap: updateBusy ? null : _checkForUpdates,
-              ),
-              _iosDivider(context),
               _iosNavRow(
                 context,
                 icon: Lucide.Earth,

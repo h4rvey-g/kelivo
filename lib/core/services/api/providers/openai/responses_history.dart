@@ -1,3 +1,4 @@
+import '../../../app_control/transcript.dart';
 import 'dart:convert';
 
 import '../../../../models/model_spec.dart';
@@ -9,6 +10,7 @@ import '../../request_image_context.dart';
 import '../../stream/stream_chunk.dart';
 import '../../stream/stream_chunk_emit.dart';
 import 'openai_tool_transcript.dart';
+import 'responses_image_payload.dart';
 
 const responsesTurnArtifactKind = 'responses_turn';
 
@@ -25,6 +27,11 @@ String appendResponsesTurn(String? prefix, String current) {
     }
     return jsonEncode({
       ...next,
+      if (previous['imageFiles'] is List || next['imageFiles'] is List)
+        'imageFiles': {
+          ...?previous['imageFiles'] as List?,
+          ...?next['imageFiles'] as List?,
+        }.toList(),
       'rounds': [...previous['rounds'] as List, ...next['rounds'] as List],
     });
   } catch (_) {
@@ -55,13 +62,31 @@ class ResponsesTurnRecorder {
 
   final ResponsesReplayScope scope;
   final _rounds = <Map<String, dynamic>>[];
+  final _imageFiles = <String>{};
+
+  Future<ProviderArtifact> recordNativeOutput(
+    List<Map<String, dynamic>> output,
+    List<EmitToolCall> calls,
+  ) async => record(await storeResponsesOutput(output), calls);
 
   ProviderArtifact record(
     List<Map<String, dynamic>> output,
     List<EmitToolCall> calls,
   ) {
+    _imageFiles.addAll(output.expand(storedResponsesImageUris));
     _rounds.add({
-      'output': output,
+      // Later turns rebuild the video reference from the attachment:
+      // never persist a server's sampled frames, raw PCM, or calls tied to expiring file IDs.
+      'output': [
+        for (final item in output)
+          if (!const {
+            'video_metadata_call',
+            'video_metadata_call_output',
+            'video_read_call',
+            'video_read_call_output',
+          }.contains(item['type']))
+            AppControlTranscript.block(item),
+      ],
       'callIds': {
         for (final call in calls) openaiTranscriptCallId(call): call.id,
       },
@@ -69,6 +94,7 @@ class ResponsesTurnRecorder {
     return ProviderArtifact(
       kind: responsesTurnArtifactKind,
       payload: jsonEncode({
+        if (_imageFiles.isNotEmpty) 'imageFiles': _imageFiles.toList(),
         'providerId': scope.providerId,
         'baseUrl': scope.baseUrl,
         'modelId': scope.modelId,

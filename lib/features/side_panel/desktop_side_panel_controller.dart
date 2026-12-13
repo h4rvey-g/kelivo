@@ -1,4 +1,6 @@
 import 'dart:async';
+import '../../core/services/chat/chat_service.dart';
+import '../../core/services/subagent/delegation.dart';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -6,6 +8,7 @@ import 'package:flutter/widgets.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../core/database/business_preferences.dart';
+import '../../core/models/workspace_file_owner.dart';
 import '../../core/services/browser/browser_service.dart';
 import '../browser/models/browser_agent_activity.dart';
 import 'models/side_panel_tab.dart';
@@ -32,6 +35,8 @@ class DesktopSidePanelController extends ChangeNotifier {
   final Map<String, List<SidePanelTab>> _resources = {};
   final Map<String, String> _active = {};
   final Map<String, List<Map<String, Object?>>> _closed = {};
+  ChatService? _chat;
+  int? _subtaskRevision;
   String _conversationId = '';
   bool _open = false;
   int _openEpoch = 0;
@@ -44,6 +49,8 @@ class DesktopSidePanelController extends ChangeNotifier {
   FocusScopeNode? _focusScope;
   String? persistenceError;
   Future<void> _writes = Future<void>.value();
+  Future<void> _closingPreviews = Future<void>.value();
+  final _pendingClose = <PreviewTab>{};
   String? _lastSavedTabs;
   bool? _lastSavedOpen;
   double? _lastSavedWidth;
@@ -67,6 +74,47 @@ class DesktopSidePanelController extends ChangeNotifier {
 
   void attachFocusScope(FocusScopeNode? scope) => _focusScope = scope;
 
+  void bindChat(ChatService chat) {
+    if (!identical(chat, _chat)) {
+      _chat?.removeListener(_syncSubagents);
+      _chat = chat;
+      _subtaskRevision = null;
+      chat.addListener(_syncSubagents);
+    }
+    _syncSubagents();
+  }
+
+  void _syncSubagents() {
+    final chat = _chat;
+    if (chat == null ||
+        !chat.initialized ||
+        _subtaskRevision == chat.subtaskRevision) {
+      return;
+    }
+    _subtaskRevision = chat.subtaskRevision;
+    bool missing(String parent, String id) =>
+        chat.getConversation(id)?.subagent?['parent'] != parent;
+    var changed = false;
+    for (final entry in _resources.entries) {
+      final before = entry.value.length;
+      entry.value.removeWhere(
+        (tab) => tab is SubagentTab && missing(entry.key, tab.childId),
+      );
+      if (before == entry.value.length) continue;
+      _active[entry.key] = activeTabId(entry.key);
+      changed = true;
+    }
+    for (final entry in _closed.entries) {
+      entry.value.removeWhere(
+        (row) =>
+            row['kind'] == 'subagent' &&
+            row['child'] is String &&
+            missing(entry.key, row['child'] as String),
+      );
+    }
+    if (changed) _changed();
+  }
+
   /// Called with the already loaded settings snapshot, before browser startup.
   /// Legacy keys are intentionally read-only for the requested rollback window.
   void bindPreferences(BusinessPreferences preferences) {
@@ -77,6 +125,7 @@ class DesktopSidePanelController extends ChangeNotifier {
     _resources.clear();
     _active.clear();
     _closed.clear();
+    _subtaskRevision = null;
     _lastSavedTabs = null;
     _lastSavedOpen = preferences.getBool('${_prefix}open_v1');
     _lastSavedWidth = (preferences.get('${_prefix}width_v1') as num?)
@@ -148,6 +197,13 @@ class DesktopSidePanelController extends ChangeNotifier {
 
   SidePanelTab? _decode(Object? row) {
     if (row is! Map) return null;
+    if (row case {
+      'kind': 'subagent',
+      'child': String id,
+      'title': String title,
+    }) {
+      return SubagentTab(id, title);
+    }
     if (row['kind'] == 'web' && row['browserTabId'] is String) {
       return WebTab(
         browserTabId: row['browserTabId'] as String,
@@ -157,9 +213,21 @@ class DesktopSidePanelController extends ChangeNotifier {
     if (row['kind'] == 'preview' &&
         row['id'] is String &&
         row['path'] is String) {
+      WorkspaceFileOwner? owner;
+      if (row['owner'] case {
+        'id': final String id,
+        'kind': final String name,
+      }) {
+        final kind = WorkspaceFileOwnerKind.values
+            .where((k) => k.name == name)
+            .firstOrNull;
+        if (kind != null) owner = (kind: kind, id: id);
+      }
       return PreviewTab(
         id: row['id'] as String,
         path: row['path'] as String,
+        owner: owner,
+        onPathChanged: _previewPathChanged,
         source: row['source'] is String ? row['source'] as String : 'workspace',
       );
     }
@@ -281,6 +349,13 @@ class DesktopSidePanelController extends ChangeNotifier {
     }
   }
 
+  void openSubagent(String childId, String title, {bool temporary = false}) {
+    final tab = SubagentTab(childId, title, temporary: temporary);
+    final list = _resources.putIfAbsent(_conversationId, () => []);
+    if (!list.any((item) => item.id == tab.id)) list.add(tab);
+    open(tabId: tab.id);
+  }
+
   void openWebTab(String browserTabId) {
     final tab = WebTab(browserTabId: browserTabId, browser: browser);
     if (tab.page == null) return;
@@ -289,27 +364,49 @@ class DesktopSidePanelController extends ChangeNotifier {
     open(tabId: tab.id);
   }
 
-  void openPreview(String path, {String source = 'workspace'}) {
+  void openPreview(
+    String path, {
+    String source = 'workspace',
+    WorkspaceFileOwner? owner,
+    bool startEditing = false,
+  }) {
     final list = _resources.putIfAbsent(_conversationId, () => []);
     final existing = list
         .whereType<PreviewTab>()
-        .where((tab) => tab.path == path)
+        .where((tab) => tab.path == path && tab.owner == owner)
         .firstOrNull;
-    final tab =
-        existing ??
-        PreviewTab(
-          id: 'preview:${const Uuid().v4()}',
-          path: path,
-          source: source,
-        );
-    if (existing == null) list.add(tab);
+    if (existing != null &&
+        (!startEditing ||
+            existing.editing?.editing == true ||
+            existing.editing?.needsCloseGuard == true)) {
+      open(tabId: existing.id);
+      return;
+    }
+    final tab = PreviewTab(
+      id: existing?.id ?? 'preview:${const Uuid().v4()}',
+      path: path,
+      source: source,
+      owner: owner,
+      startEditing: startEditing,
+      onPathChanged: _previewPathChanged,
+    );
+    if (existing == null) {
+      list.add(tab);
+    } else {
+      list[list.indexOf(existing)] = tab;
+    }
     open(tabId: tab.id);
+  }
+
+  void _previewPathChanged() {
+    if (!_disposed) _changed();
   }
 
   void relocatePreview(String id, String path) {
     final list = _resources[_conversationId];
     final index = list?.indexWhere((tab) => tab.id == id) ?? -1;
     if (index < 0 || list![index] is! PreviewTab) return;
+    if ((list[index] as PreviewTab).editing?.needsCloseGuard == true) return;
     list[index] = PreviewTab(
       id: id,
       path: path,
@@ -323,8 +420,37 @@ class DesktopSidePanelController extends ChangeNotifier {
     final index = list?.indexWhere((tab) => tab.id == id) ?? -1;
     if (index < 0 || !list![index].closable) return false;
     final tab = list[index];
+    if (tab is PreviewTab && tab.editing?.needsCloseGuard == true) {
+      final owner = _conversationId;
+      if (_pendingClose.add(tab)) {
+        _closingPreviews = _closingPreviews.then((_) async {
+          try {
+            final context = _focusScope?.context;
+            if (_disposed ||
+                owner != _conversationId ||
+                context == null ||
+                !context.mounted) {
+              return;
+            }
+            if (await tab.editing!.leave(context) &&
+                !_disposed &&
+                owner == _conversationId &&
+                list.contains(tab)) {
+              closeTab(id);
+            }
+          } catch (error, stack) {
+            FlutterError.reportError(
+              FlutterErrorDetails(exception: error, stack: stack),
+            );
+          } finally {
+            _pendingClose.remove(tab);
+          }
+        });
+      }
+      return false;
+    }
     final history = _closed.putIfAbsent(_conversationId, () => []);
-    history.add(tab.toJson());
+    if (tab is! SubagentTab || !tab.temporary) history.add(tab.toJson());
     if (history.length > 10) history.removeAt(0);
     final selected = activeTabId(_conversationId) == id;
     list.removeAt(index);
@@ -492,6 +618,16 @@ class DesktopSidePanelController extends ChangeNotifier {
 
   Future<void> flush() => _writes;
 
+  String _savedActiveTab(String parent) {
+    final active = activeTabId(parent);
+    for (final tab in _resources[parent] ?? const <SidePanelTab>[]) {
+      if (tab.id == active && tab is SubagentTab && tab.temporary) {
+        return 'files';
+      }
+    }
+    return active;
+  }
+
   void retryPersistence() {
     persistenceError = null;
     _lastSavedTabs = null;
@@ -507,12 +643,14 @@ class DesktopSidePanelController extends ChangeNotifier {
     final open = _open, width = _width, kind = _lastKind.name;
     final tabs = jsonEncode({
       for (final id in {..._resources.keys, ..._active.keys})
-        id: {
-          'tabs': [
-            for (final tab in _resources[id] ?? <SidePanelTab>[]) tab.toJson(),
-          ],
-          'active': activeTabId(id),
-        },
+        if (_chat?.isTemporaryConversation(id) != true)
+          id: {
+            'tabs': [
+              for (final tab in _resources[id] ?? <SidePanelTab>[])
+                if (tab is! SubagentTab || !tab.temporary) tab.toJson(),
+            ],
+            'active': _savedActiveTab(id),
+          },
     });
     if (_lastSavedOpen != open) {
       _lastSavedOpen = open;
@@ -534,6 +672,7 @@ class DesktopSidePanelController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _chat?.removeListener(_syncSubagents);
     _disposed = true;
     browser.removeListener(_browserChanged);
     super.dispose();

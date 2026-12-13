@@ -156,7 +156,9 @@ class _IosIconButtonState extends State<IosIconButton> {
               child: Center(
                 widthFactor: 1,
                 heightFactor: 1,
-                child: AnimatedContainer(
+                // Only the fill animates. A button can switch between an
+                // exact glyph target and a minimum hit target in one frame.
+                child: Container(
                   constraints:
                       widget.visualSize == null && widget.minSize != null
                       ? BoxConstraints(
@@ -166,23 +168,25 @@ class _IosIconButtonState extends State<IosIconButton> {
                       : null,
                   width: widget.visualSize,
                   height: widget.visualSize,
-                  duration: MediaQuery.disableAnimationsOf(context)
-                      ? Duration.zero
-                      : const Duration(milliseconds: 160),
-                  curve: Curves.easeOutCubic,
-                  decoration: BoxDecoration(
-                    color: bgTarget,
-                    shape: widget.shape,
-                    borderRadius: widget.shape == BoxShape.rectangle
-                        ? BorderRadius.circular(widget.borderRadius)
-                        : null,
-                  ),
-                  child: Padding(
-                    padding: widget.padding,
-                    child: Center(
-                      widthFactor: 1,
-                      heightFactor: 1,
-                      child: child,
+                  child: AnimatedContainer(
+                    duration: MediaQuery.disableAnimationsOf(context)
+                        ? Duration.zero
+                        : const Duration(milliseconds: 160),
+                    curve: Curves.easeOutCubic,
+                    decoration: BoxDecoration(
+                      color: bgTarget,
+                      shape: widget.shape,
+                      borderRadius: widget.shape == BoxShape.rectangle
+                          ? BorderRadius.circular(widget.borderRadius)
+                          : null,
+                    ),
+                    child: Padding(
+                      padding: widget.padding,
+                      child: Center(
+                        widthFactor: 1,
+                        heightFactor: 1,
+                        child: child,
+                      ),
                     ),
                   ),
                 ),
@@ -247,6 +251,8 @@ class IosCardPress extends StatefulWidget {
     this.duration,
     this.haptics = true,
     this.focusable = false,
+    this.focusNode,
+    this.shortcuts,
     this.mouseCursor = SystemMouseCursors.click,
   });
 
@@ -267,6 +273,8 @@ class IosCardPress extends StatefulWidget {
   // Whether to perform a soft haptic on tap (also gated by settings/global toggles)
   final bool haptics;
   final bool focusable;
+  final FocusNode? focusNode;
+  final Map<ShortcutActivator, Intent>? shortcuts;
   final MouseCursor mouseCursor;
 
   @override
@@ -362,7 +370,8 @@ class _IosCardPressState extends State<IosCardPress> {
 
   void _handleTap() {
     if (widget.onTap == null) return;
-    if (widget.haptics && context.read<SettingsProvider>().hapticsOnCardTap) {
+    if (widget.haptics &&
+        context.read<SettingsProvider?>()?.hapticsOnCardTap == true) {
       Haptics.soft();
     }
     widget.onTap!.call();
@@ -449,12 +458,15 @@ class _IosCardPressState extends State<IosCardPress> {
     );
     if (!widget.focusable) return interactiveContent;
     return FocusableActionDetector(
+      focusNode: widget.focusNode,
       enabled: widget.onTap != null,
       onShowFocusHighlight: (value) => setState(() => _focused = value),
-      shortcuts: const {
-        SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
-        SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
-      },
+      shortcuts:
+          widget.shortcuts ??
+          const {
+            SingleActivator(LogicalKeyboardKey.enter): ActivateIntent(),
+            SingleActivator(LogicalKeyboardKey.space): ActivateIntent(),
+          },
       actions: {
         ActivateIntent: CallbackAction<ActivateIntent>(
           onInvoke: (_) {

@@ -1,4 +1,5 @@
-import 'dart:async';
+import '../../features/update/widgets/update_settings_section.dart';
+import '../../shared/widgets/section_card.dart';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -8,7 +9,6 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../core/providers/update_provider.dart';
 import '../../icons/lucide_adapter.dart' as lucide;
 import '../../l10n/app_localizations.dart';
 import '../../core/providers/settings_provider.dart';
@@ -85,88 +85,6 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
     }
   }
 
-  Future<void> _checkForUpdates() async {
-    final updates = context.read<UpdateProvider>();
-    if (updates.checking || updates.installing) return;
-
-    await updates.checkForUpdates();
-    if (!mounted) return;
-
-    final l10n = AppLocalizations.of(context)!;
-    final error = updates.error;
-    if (error != null) {
-      showAppSnackBar(
-        context,
-        message: l10n.aboutPageUpdateCheckFailed(error),
-        type: NotificationType.error,
-      );
-      return;
-    }
-
-    final info = updates.available;
-    if (info == null) {
-      showAppSnackBar(
-        context,
-        message: l10n.aboutPageUpToDate,
-        type: NotificationType.success,
-      );
-      return;
-    }
-
-    showAppSnackBar(
-      context,
-      message: l10n.aboutPageUpdateAvailable(info.version),
-      type: NotificationType.info,
-      duration: const Duration(seconds: 8),
-      actionLabel: info.bestInstallableArtifact() == null
-          ? l10n.sideDrawerUpdateOpenPageAction
-          : l10n.sideDrawerUpdateDownloadAction,
-      onAction: () => unawaited(_installUpdate(info)),
-    );
-  }
-
-  Future<void> _installUpdate(UpdateInfo info) async {
-    if (!mounted) return;
-    final updates = context.read<UpdateProvider>();
-    if (updates.installing) return;
-
-    final fallbackUrl = info.bestDownloadUrl();
-    final result = await updates.downloadAndInstall();
-    if (!mounted) return;
-
-    final l10n = AppLocalizations.of(context)!;
-    switch (result) {
-      case UpdateInstallResult.opened:
-        showAppSnackBar(
-          context,
-          message: l10n.sideDrawerUpdateInstallerOpened,
-          type: NotificationType.success,
-        );
-      case UpdateInstallResult.unavailable:
-        if (fallbackUrl != null && fallbackUrl.isNotEmpty) {
-          await _openUrl(fallbackUrl);
-        } else {
-          showAppSnackBar(
-            context,
-            message: l10n.sideDrawerUpdateInstallFailed(
-              l10n.sideDrawerUpdateUnknownError,
-            ),
-            type: NotificationType.error,
-          );
-        }
-      case UpdateInstallResult.failed:
-        showAppSnackBar(
-          context,
-          message: l10n.sideDrawerUpdateInstallFailed(
-            updates.installError ?? l10n.sideDrawerUpdateUnknownError,
-          ),
-          type: NotificationType.error,
-        );
-      case UpdateInstallResult.busy:
-        break;
-    }
-  }
-
   Future<void> _onAppNameTap() async {
     final now = DateTime.now();
     if (_lastAppNameTap == null ||
@@ -195,8 +113,6 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
-    final updates = context.watch<UpdateProvider>();
-    final updateBusy = updates.checking || updates.installing;
 
     String localizeSystem(String systemId) {
       switch (systemId) {
@@ -214,15 +130,6 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
       return l10n.aboutPagePlatformOther(systemId);
     }
 
-    final versionDetail = switch (_infoLoadState) {
-      _InfoLoadState.loading => l10n.aboutPageLoadingPlaceholder,
-      _InfoLoadState.failed => l10n.aboutPageUnknownPlaceholder,
-      _InfoLoadState.loaded => l10n.aboutPageVersionDetail(
-        _version,
-        _buildNumber,
-      ),
-    };
-
     final systemDetail = _systemInfo.isEmpty
         ? (_infoLoadState == _InfoLoadState.loading
               ? l10n.aboutPageLoadingPlaceholder
@@ -230,11 +137,16 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
         : localizeSystem(_systemInfo);
 
     return Container(
-      alignment: Alignment.topCenter,
+      alignment: AlignmentDirectional.topStart,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+        padding: EdgeInsets.fromLTRB(
+          MediaQuery.sizeOf(context).width >= 1000 ? 48 : 16,
+          32,
+          16,
+          24,
+        ),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 960),
+          constraints: const BoxConstraints(maxWidth: 640),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -245,8 +157,8 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
                   child: Text(
                     l10n.settingsPageAbout,
                     style: TextStyle(
-                      fontSize: 14,
-                      fontWeight: AppFontWeights.regular,
+                      fontSize: 20,
+                      fontWeight: AppFontWeights.semibold,
                       color: cs.onSurface.withValues(alpha: 0.9),
                     ),
                   ),
@@ -256,7 +168,13 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
 
               // App header
               _AppHeaderCard(
-                description: l10n.aboutPageAppDescription,
+                description: _infoLoadState == _InfoLoadState.loaded
+                    ? l10n.appUpdateAboutVersion(
+                        _version,
+                        _buildNumber,
+                        systemDetail,
+                      )
+                    : systemDetail,
                 onNameTap: _onAppNameTap,
                 onIconLongPress: () {
                   Navigator.of(context).push(
@@ -267,9 +185,11 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
 
               const SizedBox(height: 16),
 
+              const UpdateSettingsSection(),
+              const SizedBox(height: 16),
               // Info and links
               _DeskCard(
-                title: l10n.settingsPageAbout,
+                title: l10n.appUpdateOther,
                 children: [
                   if (kDebugMode || kProfileMode) ...[
                     _DeskNavRow(
@@ -283,38 +203,6 @@ class _DesktopAboutPaneState extends State<DesktopAboutPane> {
                     ),
                     const _DeskRowDivider(),
                   ],
-                  _DeskInfoRow(
-                    icon: lucide.Lucide.Code,
-                    label: l10n.aboutPageVersion,
-                    detail: versionDetail,
-                  ),
-                  const _DeskRowDivider(),
-                  _DeskInfoRow(
-                    icon: lucide.Lucide.Phone,
-                    label: l10n.aboutPageSystem,
-                    detail: systemDetail,
-                  ),
-                  const _DeskRowDivider(),
-                  _DeskNavRow(
-                    icon: lucide.Lucide.RefreshCw,
-                    label: updates.checking
-                        ? l10n.aboutPageCheckingForUpdates
-                        : updates.installing
-                        ? l10n.sideDrawerUpdateDownloading
-                        : l10n.aboutPageCheckForUpdates,
-                    trailing: updateBusy
-                        ? SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: cs.primary,
-                            ),
-                          )
-                        : null,
-                    onTap: updateBusy ? null : _checkForUpdates,
-                  ),
-                  const _DeskRowDivider(),
                   _DeskNavRow(
                     icon: lucide.Lucide.Earth,
                     label: l10n.aboutPageWebsite,
@@ -418,7 +306,7 @@ class _AppHeaderCardState extends State<_AppHeaderCard> {
               ),
             ),
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+              padding: const EdgeInsets.all(16),
               child: Row(
                 children: [
                   GestureDetector(
@@ -427,8 +315,8 @@ class _AppHeaderCardState extends State<_AppHeaderCard> {
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(12),
                       child: SizedBox(
-                        width: 54,
-                        height: 54,
+                        width: 56,
+                        height: 56,
                         child: Image.asset(
                           'assets/app_icon.png',
                           fit: BoxFit.cover,
@@ -484,39 +372,26 @@ class _DeskCard extends StatelessWidget {
   final List<Widget> children;
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    return Material(
-      color: Theme.of(context).colorScheme.surfaceContainerHigh,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(14),
-        side: BorderSide(
-          width: 0.5,
-          color: isDark
-              ? cs.onSurface.withValues(alpha: 0.06)
-              : cs.outlineVariant.withValues(alpha: 0.12),
-        ),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 2, 4, 8),
-              child: Text(
-                title,
-                style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: AppFontWeights.emphasis,
-                  color: cs.onSurface,
-                ),
-              ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+          child: Text(
+            title,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
             ),
-            ...children,
-          ],
+          ),
         ),
-      ),
+        SectionCard(
+          radius: 16,
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+          child: Column(children: children),
+        ),
+      ],
     );
   }
 }
@@ -539,65 +414,15 @@ class _DeskRowDivider extends StatelessWidget {
   }
 }
 
-class _DeskInfoRow extends StatelessWidget {
-  const _DeskInfoRow({
-    required this.icon,
-    required this.label,
-    required this.detail,
-  });
-  final IconData icon;
-  final String label;
-  final String detail;
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
-      child: Row(
-        children: [
-          SizedBox(
-            width: 26,
-            child: Icon(
-              icon,
-              size: 18,
-              color: cs.onSurface.withValues(alpha: 0.9),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Text(
-              label,
-              style: TextStyle(
-                fontSize: 14.5,
-                color: cs.onSurface.withValues(alpha: 0.92),
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Text(
-            detail,
-            style: TextStyle(
-              fontSize: 13,
-              color: cs.onSurface.withValues(alpha: 0.6),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
 class _DeskNavRow extends StatefulWidget {
   const _DeskNavRow({
     required this.icon,
     required this.label,
-    this.onTap,
-    this.trailing,
+    required this.onTap,
   });
   final IconData icon;
   final String label;
-  final VoidCallback? onTap;
-  final Widget? trailing;
+  final VoidCallback onTap;
   @override
   State<_DeskNavRow> createState() => _DeskNavRowState();
 }
@@ -613,9 +438,7 @@ class _DeskNavRowState extends State<_DeskNavRow> {
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
-      cursor: widget.onTap == null
-          ? SystemMouseCursors.basic
-          : SystemMouseCursors.click,
+      cursor: SystemMouseCursors.click,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
@@ -647,12 +470,11 @@ class _DeskNavRowState extends State<_DeskNavRow> {
                   ),
                 ),
               ),
-              widget.trailing ??
-                  Icon(
-                    lucide.Lucide.ChevronRight,
-                    size: 16,
-                    color: cs.onSurface.withValues(alpha: 0.6),
-                  ),
+              Icon(
+                lucide.Lucide.ChevronRight,
+                size: 16,
+                color: cs.onSurface.withValues(alpha: 0.6),
+              ),
             ],
           ),
         ),

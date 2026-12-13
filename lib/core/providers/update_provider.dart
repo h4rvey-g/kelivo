@@ -1,401 +1,524 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
+import '../services/app_exit_flush.dart';
+import '../services/update/update_downloader.dart';
 import '../services/update/update_installer.dart';
+import '../services/update/update_manifest.dart';
+import '../services/update/update_source.dart';
 
-const String _updateRepository = 'h4rvey-g/kelivo';
-const String _releasesApiUrl =
-    'https://api.github.com/repos/$_updateRepository/releases?per_page=20';
-const String _latestReleasePageUrl =
-    'https://github.com/$_updateRepository/releases/latest';
-
-class UpdateInfo {
-  final String app;
-  final String version;
-  final int? build;
-  final DateTime? releasedAt;
-  final String? notes;
-  final bool mandatory;
-  final Map<String, String> downloads;
-  final Map<String, UpdateArtifact> artifacts;
-
-  const UpdateInfo({
-    required this.app,
-    required this.version,
-    this.build,
-    this.releasedAt,
-    this.notes,
-    this.mandatory = false,
-    this.downloads = const {},
-    this.artifacts = const {},
-  });
-
-  String? bestDownloadUrl() {
-    final target = detectUpdateTarget();
-    if (target == UpdateTarget.ios) {
-      return downloads['ios'] ??
-          downloads['iosAppStore'] ??
-          downloads['universal'];
-    }
-    if (target.isAndroid) {
-      if (target == UpdateTarget.androidArm64) {
-        return downloads['androidArm64'] ??
-            downloads['android'] ??
-            downloads['universal'];
-      }
-      if (target == UpdateTarget.androidArm) {
-        return downloads['androidArm'] ??
-            downloads['android'] ??
-            downloads['universal'];
-      }
-      return downloads['androidX64'] ??
-          downloads['android'] ??
-          downloads['universal'];
-    }
-    if (target == UpdateTarget.macos) {
-      return downloads['macos'] ??
-          downloads['mac'] ??
-          downloads['darwin'] ??
-          downloads['universal'];
-    }
-    if (target == UpdateTarget.windows) {
-      return downloads['windows'] ?? downloads['win'] ?? downloads['universal'];
-    }
-    if (target.isLinux) {
-      if (target == UpdateTarget.linuxArm64) {
-        return downloads['linuxArm64'] ??
-            downloads['linuxX64'] ??
-            downloads['universal'];
-      }
-      return downloads['linuxX64'] ??
-          downloads['linuxArm64'] ??
-          downloads['universal'];
-    }
-    return downloads['universal'] ?? downloads['android'] ?? downloads['ios'];
-  }
-
-  UpdateArtifact? bestInstallableArtifact() =>
-      bestInstallableArtifactFor(detectUpdateTarget());
-
-  UpdateArtifact? bestInstallableArtifactFor(UpdateTarget target) {
-    UpdateArtifact? firstAvailable(List<String> keys) {
-      for (final key in keys) {
-        final artifact = artifacts[key];
-        if (artifact != null && isInstallableUpdateArtifact(artifact, target)) {
-          return artifact;
-        }
-      }
-      return null;
-    }
-
-    return switch (target) {
-      UpdateTarget.androidArm64 => firstAvailable(['androidArm64', 'android']),
-      UpdateTarget.androidArm => firstAvailable(['androidArm', 'android']),
-      UpdateTarget.androidX64 => firstAvailable(['androidX64', 'android']),
-      UpdateTarget.macos => firstAvailable(['macos', 'mac', 'darwin']),
-      UpdateTarget.windows => firstAvailable(['windows', 'win']),
-      UpdateTarget.linuxArm64 => firstAvailable(['linuxArm64']),
-      UpdateTarget.linuxX64 => firstAvailable(['linuxX64']),
-      UpdateTarget.ios || UpdateTarget.unsupported => null,
-    };
-  }
-
-  factory UpdateInfo.fromJson(Map<String, dynamic> json) {
-    final latest = (json['latest'] as Map?) ?? const {};
-    final downloads =
-        (latest['downloads'] as Map?)?.map(
-          (k, v) => MapEntry(k.toString(), v.toString()),
-        ) ??
-        const {};
-    DateTime? released;
-    final releasedRaw = latest['releasedAt']?.toString();
-    if (releasedRaw != null && releasedRaw.isNotEmpty) {
-      try {
-        released = DateTime.parse(releasedRaw);
-      } catch (_) {}
-    }
-    return UpdateInfo(
-      app: (json['app'] ?? '').toString(),
-      version: (latest['version'] ?? '').toString(),
-      build: int.tryParse((latest['build'] ?? '').toString()),
-      releasedAt: released,
-      notes: (latest['notes'] ?? '').toString(),
-      mandatory: (latest['mandatory'] as bool?) ?? false,
-      downloads: downloads,
-    );
-  }
-
-  factory UpdateInfo.fromGitHubRelease(Map<String, dynamic> json) {
-    final assets = <UpdateArtifact>[];
-    for (final rawAsset in (json['assets'] as List?) ?? const []) {
-      if (rawAsset is! Map) continue;
-      final name = rawAsset['name']?.toString() ?? '';
-      final url = rawAsset['browser_download_url']?.toString() ?? '';
-      final uri = Uri.tryParse(url);
-      if (name.isNotEmpty && uri != null && uri.hasScheme) {
-        final parsedSize = int.tryParse(rawAsset['size']?.toString() ?? '');
-        assets.add(
-          UpdateArtifact(
-            name: name,
-            uri: uri,
-            sizeBytes: parsedSize != null && parsedSize > 0 ? parsedSize : null,
-          ),
-        );
-      }
-    }
-
-    final releasePage = json['html_url']?.toString();
-    final downloads = <String, String>{
-      'universal': releasePage?.isNotEmpty == true
-          ? releasePage!
-          : _latestReleasePageUrl,
-    };
-    final artifactsByPlatform = <String, UpdateArtifact>{};
-
-    void addAsset(String key, List<bool Function(String)> matchers) {
-      final artifact = _findAsset(assets, matchers);
-      if (artifact == null) return;
-      downloads[key] = artifact.uri.toString();
-      artifactsByPlatform[key] = artifact;
-    }
-
-    addAsset('androidArm64', [(name) => name.endsWith('_arm64-v8a.apk')]);
-    addAsset('androidArm', [(name) => name.endsWith('_armeabi-v7a.apk')]);
-    addAsset('androidX64', [(name) => name.endsWith('_x86_64.apk')]);
-    addAsset('android', [
-      (name) => name.endsWith('.apk') && !_isAndroidAbiAsset(name),
-    ]);
-    addAsset('ios', [(name) => name.endsWith('.ipa')]);
-    addAsset('macos', [
-      (name) => name.endsWith('.dmg'),
-      (name) => name.endsWith('.pkg'),
-    ]);
-    addAsset('windows', [
-      (name) => name.contains('windows') && name.endsWith('_setup.exe'),
-      (name) => name.contains('windows') && name.endsWith('.exe'),
-      (name) => name.contains('windows') && name.endsWith('.msix'),
-      (name) => name.contains('windows') && name.endsWith('.zip'),
-    ]);
-    addAsset('linuxArm64', [
-      (name) => _isArm64LinuxAsset(name) && name.endsWith('.appimage'),
-      (name) => _isArm64LinuxAsset(name) && name.endsWith('.deb'),
-      (name) => _isArm64LinuxAsset(name) && name.endsWith('.rpm'),
-      (name) => _isArm64LinuxAsset(name) && name.endsWith('.tar.gz'),
-    ]);
-    addAsset('linuxX64', [
-      (name) => _isX64LinuxAsset(name) && name.endsWith('.appimage'),
-      (name) => _isX64LinuxAsset(name) && name.endsWith('.deb'),
-      (name) => _isX64LinuxAsset(name) && name.endsWith('.rpm'),
-      (name) => _isX64LinuxAsset(name) && name.endsWith('.tar.gz'),
-    ]);
-
-    final publishedAt =
-        json['published_at']?.toString() ?? json['created_at']?.toString();
-
-    return UpdateInfo(
-      app: 'Kelivo',
-      version: _versionFromReleaseTag(json['tag_name']?.toString() ?? ''),
-      releasedAt: publishedAt == null ? null : DateTime.tryParse(publishedAt),
-      notes: json['body']?.toString(),
-      downloads: downloads,
-      artifacts: artifactsByPlatform,
-    );
-  }
-
-  factory UpdateInfo.fromGitHubReleases(List<dynamic> releases) {
-    for (final release in releases) {
-      if (release is! Map ||
-          release['draft'] == true ||
-          release['prerelease'] == true) {
-        continue;
-      }
-      return UpdateInfo.fromGitHubRelease(
-        release.map((key, value) => MapEntry(key.toString(), value)),
-      );
-    }
-    throw const FormatException('No published GitHub release found');
-  }
+enum UpdatePhase {
+  idle,
+  available,
+  downloading,
+  failed,
+  ready,
+  manual,
+  installing,
 }
 
-UpdateArtifact? _findAsset(
-  List<UpdateArtifact> assets,
-  List<bool Function(String)> matchers,
-) {
-  for (final matches in matchers) {
-    for (final asset in assets) {
-      if (matches(asset.name.toLowerCase())) return asset;
-    }
-  }
-  return null;
-}
-
-bool _isArm64LinuxAsset(String name) {
-  return name.contains('linux') &&
-      (name.contains('arm64') || name.contains('aarch64'));
-}
-
-bool _isAndroidAbiAsset(String name) {
-  return name.contains('_arm64-v8a') ||
-      name.contains('_armeabi-v7a') ||
-      name.contains('_x86_64') ||
-      name.contains('_x86.');
-}
-
-bool _isX64LinuxAsset(String name) {
-  return name.contains('linux') &&
-      !name.contains('arm64') &&
-      !name.contains('aarch64');
-}
-
-String _versionFromReleaseTag(String tag) {
-  final match = RegExp(r'(\d+\.\d+(?:\.\d+)?)').firstMatch(tag);
-  return match?.group(1) ?? tag.replaceFirst(RegExp(r'^[vV]'), '');
-}
-
-enum UpdateInstallResult { opened, unavailable, busy, failed }
+enum UpdateCheck { idle, checking, current, found, failed }
 
 class UpdateProvider extends ChangeNotifier {
   UpdateProvider({
-    UpdateInstallationService? installationService,
-    @visibleForTesting UpdateInfo? initialAvailable,
-    @visibleForTesting UpdateTarget Function()? targetResolver,
-  }) : _installationService =
-           installationService ?? createDefaultUpdateInstallationService(),
-       _ownsInstallationService = installationService == null,
-       _available = initialAvailable,
-       _targetResolver = targetResolver ?? detectUpdateTarget;
+    UpdateSource? source,
+    UpdateDownloader? downloader,
+    UpdateInstaller? installer,
+    this.detectPlatform = UpdatePlatform.detect,
+    this.quit = _quit,
+  }) : source = source ?? UpdateSource(UpdateHttp()),
+       downloader = downloader ?? UpdateDownloader(UpdateHttp()),
+       installer = installer ?? UpdateInstaller();
 
-  final UpdateInstallationService _installationService;
-  final bool _ownsInstallationService;
-  final UpdateTarget Function() _targetResolver;
-
-  UpdateInfo? _available;
-  UpdateInfo? get available => _available;
-  bool _checking = false;
-  bool get checking => _checking;
-  String? _error;
-  String? get error => _error;
-  UpdateInstallProgress? _installProgress;
-  UpdateInstallProgress? get installProgress => _installProgress;
-  bool get installing => _installProgress != null;
-  String? _installError;
-  String? get installError => _installError;
-
-  Future<UpdateInstallResult> downloadAndInstall() async {
-    if (installing) return UpdateInstallResult.busy;
-    final info = _available;
-    final target = _targetResolver();
-    final artifact = info?.bestInstallableArtifactFor(target);
-    if (artifact == null) return UpdateInstallResult.unavailable;
-
-    _installError = null;
-    _installProgress = const UpdateInstallProgress(
-      phase: UpdateInstallPhase.downloading,
-      receivedBytes: 0,
-      totalBytes: null,
-    );
-    notifyListeners();
-    var result = UpdateInstallResult.failed;
-    try {
-      await _installationService.downloadAndInstall(
-        artifact,
-        target: target,
-        expectedVersion: info!.version,
-        onProgress: _setInstallProgress,
-      );
-      result = UpdateInstallResult.opened;
-    } catch (error) {
-      _installError = error.toString();
-    } finally {
-      _installProgress = null;
-      notifyListeners();
-    }
-    return result;
+  final UpdateSource source;
+  final UpdateDownloader downloader;
+  final UpdateInstaller installer;
+  final Future<UpdatePlatform> Function() detectPlatform;
+  final Future<void> Function() quit;
+  static Future<void> _quit() async {
+    await AppExitFlush.shutdown();
+    exit(0);
   }
 
-  void _setInstallProgress(UpdateInstallProgress progress) {
-    final previous = _installProgress;
-    if (previous?.phase == progress.phase &&
-        previous?.percent == progress.percent) {
+  static const _snapshotKey = 'kelivo_update_release';
+  static const _skippedKey = 'kelivo_update_skipped';
+  static const _invalidKey = 'kelivo_update_invalid_asset';
+  static const _lastCheckKey = 'kelivo_update_last_check';
+  late SharedPreferences _prefs;
+  UpdatePlatform platform = const UpdatePlatform(UpdateTarget.releasePage);
+  String currentVersion = '';
+  UpdateManifest? release;
+  UpdateManifest? installed;
+  String? previousVersion;
+  int total = 0, received = 0;
+  int? secondsLeft;
+  UpdatePhase phase = UpdatePhase.idle;
+  UpdateCheck check = UpdateCheck.idle;
+  DateTime? lastCheck;
+  bool openFailed = false;
+  bool _confirmingInstall = false;
+  bool restarting = false;
+  bool _packageMissing = false;
+  String? _invalidName;
+  bool get invalidPackage =>
+      _invalidName != null && _invalidName == release?.filename(platform);
+  bool get external => platform.target.external || _packageMissing;
+  bool get _sparkle => platform.target == UpdateTarget.macos;
+  bool get visible => phase != UpdatePhase.idle && release != null;
+  double get progress => total > 0 ? (received / total).clamp(0.0, 1.0) : 0;
+  int Function()? activeReplyCount;
+  int get replies => activeReplyCount?.call() ?? 0;
+  Timer? _restartTimer;
+  bool get waitingForReplies => _restartTimer != null;
+  Future<void>? _initializing;
+  // An explicit action owns the cached package while the server is being queried.
+  int _actionRevision = 0;
+  bool _applyingCheck = false;
+  CancelToken? _transfer;
+  File? _file;
+  bool _disposed = false;
+
+  Future<void> initialize() =>
+      _initializing ??= _restore().onError((Object e, StackTrace s) {
+        _initializing = null;
+        Error.throwWithStackTrace(e, s);
+      });
+
+  Future<void> _restore() async {
+    _prefs = await SharedPreferences.getInstance();
+    platform = await detectPlatform();
+    currentVersion = (await PackageInfo.fromPlatform()).version;
+    _invalidName = _prefs.getString(_invalidKey);
+    final last = _prefs.getInt(_lastCheckKey);
+    if (last != null) lastCheck = DateTime.fromMillisecondsSinceEpoch(last);
+    final saved = _prefs.getString(_snapshotKey);
+    if (saved == null) {
+      if (lastCheck != null && !platform.target.external && !_sparkle) {
+        await downloader.cleanObsolete(
+          null,
+          runningImage: platform.appImagePath,
+        );
+      }
+      _notify();
       return;
     }
-    _installProgress = progress;
-    notifyListeners();
-  }
-
-  Future<void> checkForUpdates() async {
-    if (_checking) return;
-    _checking = true;
-    _error = null;
-    notifyListeners();
     try {
-      final url = Uri.parse(_releasesApiUrl);
-      final resp = await http.get(
-        url,
-        headers: const {
-          'Accept': 'application/vnd.github+json',
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'Kelivo-update-checker',
-          'Cache-Control': 'no-cache',
-        },
+      final snapshot = jsonDecode(saved) as Map<String, dynamic>;
+      final info = UpdateManifest.fromJson(
+        snapshot['release'] as Map<String, dynamic>,
       );
-      if (resp.statusCode != 200) {
-        throw Exception('HTTP ${resp.statusCode}');
-      }
-      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
-      if (decoded is! List) {
-        throw const FormatException('GitHub releases response is not a list');
-      }
-      final info = UpdateInfo.fromGitHubReleases(decoded);
-      if (info.version.isEmpty) {
-        throw const FormatException('GitHub release is missing a version tag');
-      }
-
-      final pkg = await PackageInfo.fromPlatform();
-      final currentVer = pkg.version; // e.g., 1.0.0
-
-      // Compare by version only; ignore build numbers
-      final hasNew = _isRemoteNewer(
-        remoteVersion: info.version,
-        currentVersion: currentVer,
+      final comparison = UpdateManifest.compareVersions(
+        info.version,
+        currentVersion,
       );
-      _available = hasNew ? info : null;
+      final name = info.filename(platform);
+      if (comparison <= 0) {
+        if (comparison == 0 && snapshot['from'] != currentVersion) {
+          installed = info;
+          previousVersion = snapshot['from'] as String?;
+        }
+        await _prefs.remove(_snapshotKey);
+      } else if (!_sparkle &&
+          name != null &&
+          snapshot['name'] == name &&
+          _prefs.getString(_skippedKey) != info.version) {
+        final file = await downloader.package(name);
+        release = info;
+        total = snapshot['total'] as int;
+        _file = file;
+        await _inspectDownload();
+        // An available-only release is announced again after an authorized check.
+        if (phase == UpdatePhase.available) phase = UpdatePhase.idle;
+        if (visible) check = UpdateCheck.found;
+      }
+    } on FormatException {
+      await _prefs.remove(_snapshotKey);
+    } on TypeError {
+      await _prefs.remove(_snapshotKey);
+    }
+    if (!platform.target.external && !_sparkle) {
+      await downloader.cleanObsolete(
+        _file?.path,
+        runningImage: platform.appImagePath,
+      );
+    }
+    _notify();
+  }
+
+  Future<void> _inspectDownload() async {
+    final file = _file;
+    if (file != null && total > 0) {
+      if (invalidPackage) {
+        received = 0;
+        phase = UpdatePhase.failed;
+        return;
+      }
+      if (await file.exists() && await file.length() == total) {
+        received = total;
+        final failed = await File('${file.path}.failed').exists();
+        phase = !failed && await installer.canInstall(platform)
+            ? UpdatePhase.ready
+            : UpdatePhase.manual;
+        return;
+      }
+      received = await downloader.partialLength(file);
+      if (received > 0 && received < total) {
+        phase = UpdatePhase.failed;
+        return;
+      }
+    }
+    received = 0;
+    phase = UpdatePhase.available;
+  }
+
+  Future<void> checkForUpdates({bool manual = false}) async {
+    try {
+      await initialize();
     } catch (e) {
-      _error = e.toString();
+      debugPrint('Update initialization: $e');
+      check = UpdateCheck.failed;
+      _notify();
+      return;
+    }
+    if (_disposed ||
+        check == UpdateCheck.checking ||
+        _transfer != null ||
+        (_sparkle && phase == UpdatePhase.ready) ||
+        _confirmingInstall ||
+        phase == UpdatePhase.installing ||
+        waitingForReplies) {
+      return;
+    }
+    final revision = _actionRevision;
+    check = UpdateCheck.checking;
+    _notify();
+    try {
+      final info = await source.check(currentVersion);
+      if (_disposed || revision != _actionRevision) return;
+      if (info == null ||
+          !manual && _prefs.getString(_skippedKey) == info.version) {
+        _applyingCheck = true;
+        if (_file != null) await downloader.removePackage(_file!);
+        await _prefs.remove(_snapshotKey);
+        release = null;
+        _file = null;
+        received = 0;
+        total = 0;
+        phase = UpdatePhase.idle;
+        check = info == null ? UpdateCheck.current : UpdateCheck.idle;
+      } else {
+        final name = info.filename(platform);
+        var file = name == null || _sparkle
+            ? null
+            : await downloader.package(name);
+        var size = 0;
+        var missing = false;
+        if (name != null) {
+          try {
+            size = await source.packageSize(info.packageUrls(platform));
+          } on UpdatePackageUnavailable {
+            // A release may omit an optional architecture or renderer.
+            missing = true;
+            file = null;
+          }
+        }
+        if (_disposed || revision != _actionRevision) return;
+        _applyingCheck = true;
+        final changedSize =
+            _file != null && _file!.path == file?.path && total != size;
+        if (changedSize) {
+          // Revoke the obsolete bytes before any file operation that can fail.
+          phase = UpdatePhase.failed;
+          received = 0;
+          await _rememberRejected(name!);
+        } else if (_file != null && _file!.path != file?.path) {
+          await downloader.removePackage(_file!);
+        }
+        if (manual) await _prefs.remove(_skippedKey);
+        await _prefs.setString(
+          _snapshotKey,
+          jsonEncode({
+            'release': info.toJson(),
+            'from': currentVersion,
+            'total': size,
+            'name': file == null ? null : name,
+          }),
+        );
+        _packageMissing = missing;
+        release = info;
+        total = size;
+        _file = file;
+        openFailed = false;
+        if (changedSize) {
+          await downloader.removePackage(file!, mustRemove: true);
+          await _clearRejected();
+        }
+        await _inspectDownload();
+        check = UpdateCheck.found;
+      }
+      lastCheck = DateTime.now();
+      await _prefs.setInt(_lastCheckKey, lastCheck!.millisecondsSinceEpoch);
+    } catch (e) {
+      if (revision == _actionRevision) {
+        debugPrint('Update check: $e');
+        check = UpdateCheck.failed;
+      }
     } finally {
-      _checking = false;
-      notifyListeners();
+      _applyingCheck = false;
+      if (check == UpdateCheck.checking) {
+        check = visible ? UpdateCheck.found : UpdateCheck.idle;
+      }
+      _notify();
     }
   }
 
-  bool _isRemoteNewer({
-    required String remoteVersion,
-    required String currentVersion,
-  }) {
-    // Compare semantic versions only (ignore internal build numbers)
-    List<int> parseVer(String v) {
-      final parts = v.split('.');
-      final nums = <int>[];
-      for (int i = 0; i < 3; i++) {
-        nums.add(i < parts.length ? int.tryParse(parts[i]) ?? 0 : 0);
+  Future<void> skip() async {
+    if (phase != UpdatePhase.available || _applyingCheck) return;
+    _actionRevision++;
+    final version = release!.version;
+    phase = UpdatePhase.idle;
+    if (check != UpdateCheck.checking) check = UpdateCheck.idle;
+    _notify();
+    await Future.wait([
+      _prefs.setString(_skippedKey, version),
+      _prefs.remove(_snapshotKey),
+    ]);
+  }
+
+  Future<void> download() async {
+    final info = release;
+    final file = _file;
+    if (info == null ||
+        external ||
+        (!_sparkle && file == null) ||
+        _transfer != null ||
+        _applyingCheck ||
+        !(phase == UpdatePhase.available || phase == UpdatePhase.failed)) {
+      return;
+    }
+    _actionRevision++;
+    final token = _transfer = CancelToken();
+    openFailed = false;
+    secondsLeft = null;
+    phase = UpdatePhase.downloading;
+    _notify();
+    final watch = Stopwatch()..start();
+    int? initial;
+    void progress(int bytes) {
+      initial ??= bytes;
+      received = bytes;
+      final transferred = bytes - initial!;
+      if (transferred > 0 && watch.elapsedMilliseconds >= 500) {
+        secondsLeft =
+            ((total - bytes) * watch.elapsedMilliseconds / transferred / 1000)
+                .ceil();
       }
-      return nums;
+      _notify();
     }
 
-    final a = parseVer(remoteVersion);
-    final b = parseVer(currentVersion);
-    if (a[0] != b[0]) return a[0] > b[0];
-    if (a[1] != b[1]) return a[1] > b[1];
-    if (a[2] != b[2]) return a[2] > b[2];
-    return false;
+    try {
+      if (_sparkle) {
+        await installer.downloadMac(info.version, progress);
+        phase = token.isCancelled ? UpdatePhase.available : UpdatePhase.ready;
+        return;
+      }
+      if (invalidPackage) {
+        await downloader.removePackage(file!, mustRemove: true);
+        await _clearRejected();
+      }
+      await downloader.download(
+        urls: info.packageUrls(platform),
+        file: file!,
+        total: total,
+        cancel: token,
+        onProgress: progress,
+      );
+      await _inspectDownload();
+    } catch (e) {
+      phase = UpdatePhase.failed;
+      received = 0;
+      if (token.isCancelled && !_disposed) {
+        try {
+          if (file != null) await downloader.discardPartial(file);
+          phase = UpdatePhase.available;
+        } on FileSystemException catch (cleanupError) {
+          debugPrint('Update cancel: $cleanupError');
+        }
+      } else {
+        debugPrint('Update download: $e');
+      }
+      if (phase == UpdatePhase.failed && file != null) {
+        received = await downloader.partialLength(file);
+      }
+    } finally {
+      _transfer = null;
+      _notify();
+    }
+  }
+
+  Future<void> cancelDownload() async {
+    final transfer = _transfer;
+    if (transfer == null || transfer.isCancelled) return;
+    transfer.cancel();
+    if (_sparkle) {
+      try {
+        await installer.cancelMac();
+      } catch (e) {
+        debugPrint('Update cancel: $e');
+      }
+    }
+  }
+
+  bool get _canRestart => phase == UpdatePhase.ready;
+
+  void waitForReplies() {
+    if (!_canRestart || waitingForReplies || _applyingCheck) return;
+    _actionRevision++;
+    _restartTimer = Timer.periodic(const Duration(milliseconds: 400), (_) {
+      if (replies != 0) return;
+      cancelWaiting();
+      unawaited(install(afterReplies: true));
+    });
+    _notify();
+  }
+
+  void cancelWaiting() {
+    _restartTimer?.cancel();
+    _restartTimer = null;
+    _notify();
+  }
+
+  Future<void> openRelease({UpdateManifest? info}) async {
+    final url = (info ?? release)?.releasePage;
+    if (url == null) return;
+    try {
+      openFailed = !await installer.openLink(url);
+    } catch (_) {
+      openFailed = true;
+    }
+    _notify();
+  }
+
+  Future<void> confirmInstall(Future<void> Function() confirm) async {
+    if (_confirmingInstall ||
+        _applyingCheck ||
+        !(_canRestart || phase == UpdatePhase.manual)) {
+      return;
+    }
+    _actionRevision++;
+    _confirmingInstall = true;
+    try {
+      await confirm();
+    } catch (e) {
+      debugPrint('Update permission or confirmation: $e');
+      openFailed = true;
+      _notify();
+    } finally {
+      _confirmingInstall = false;
+    }
+  }
+
+  Future<void> install({
+    bool interruptReplies = false,
+    bool afterReplies = false,
+  }) async {
+    final file = _file;
+    final info = release;
+    if (info == null ||
+        (!_sparkle && file == null) ||
+        _applyingCheck ||
+        !(_canRestart || phase == UpdatePhase.manual)) {
+      return;
+    }
+    final manual = phase == UpdatePhase.manual;
+    final android = platform.target == UpdateTarget.android;
+    if (!manual && !android && replies > 0 && !interruptReplies) return;
+    _actionRevision++;
+    cancelWaiting();
+    phase = UpdatePhase.installing;
+    restarting = !manual && !android;
+    openFailed = false;
+    _notify();
+    try {
+      if (UpdateManifest.compareVersions(info.version, currentVersion) <= 0) {
+        phase = UpdatePhase.idle;
+        return;
+      }
+      if (_sparkle) {
+        await installer.installMac();
+        phase = UpdatePhase.idle;
+        return;
+      }
+      if (!await file!.exists() || await file.length() != total) {
+        received = 0;
+        phase = UpdatePhase.failed;
+        return;
+      }
+      if (manual || android) {
+        final opened = platform.target.isLinuxManualPackage
+            ? await installer.openPackageOrFolder(file)
+            : await installer.openPackage(file);
+        openFailed = !opened;
+        phase = manual ? UpdatePhase.manual : UpdatePhase.ready;
+      } else if (await installer.handoff(
+        platform,
+        file,
+        info.version,
+        mayRestart: () => interruptReplies || replies == 0,
+      )) {
+        await quit();
+      } else {
+        phase = UpdatePhase.ready;
+        if (afterReplies) waitForReplies();
+      }
+    } on InvalidUpdatePackage catch (e) {
+      debugPrint('Update rejected: $e');
+      phase = UpdatePhase.failed;
+      received = 0;
+      try {
+        await _rememberRejected(info.filename(platform)!);
+      } finally {
+        await downloader.removePackage(file!);
+      }
+    } catch (e) {
+      debugPrint('Update install: $e');
+      openFailed = manual || android;
+      phase = _sparkle
+          ? UpdatePhase.failed
+          : android
+          ? UpdatePhase.ready
+          : UpdatePhase.manual;
+    } finally {
+      restarting = false;
+      _notify();
+    }
+  }
+
+  Future<void> _rememberRejected(String name) async {
+    _invalidName = name;
+    await _prefs.setString(_invalidKey, name);
+  }
+
+  Future<void> _clearRejected() async {
+    await _prefs.remove(_invalidKey);
+    _invalidName = null;
+  }
+
+  void _notify() {
+    if (!_disposed) notifyListeners();
   }
 
   @override
   void dispose() {
-    if (_ownsInstallationService) _installationService.dispose();
+    _disposed = true;
+    _restartTimer?.cancel();
+    unawaited(cancelDownload());
     super.dispose();
   }
 }
