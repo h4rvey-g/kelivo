@@ -176,6 +176,10 @@ jobs:
           java-version: '17'
           cache: 'gradle'
 
+      # Parallel Cargokit plugins otherwise race to install the same targets.
+      - name: 预装 Android Rust 目标
+        run: rustup target add --toolchain stable armv7-linux-androideabi aarch64-linux-android x86_64-linux-android
+
       - name: 🐦 安装 Flutter
         uses: subosito/flutter-action@v2
         with:
