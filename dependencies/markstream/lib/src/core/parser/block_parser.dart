@@ -57,6 +57,7 @@ final class _Block {
   SourceLine? lastLine;
   int level = 0;
   int indent = 0;
+  int markerIndent = 0;
   int number = 1;
   String marker = '-';
   String delimiter = '.';
@@ -668,8 +669,10 @@ final class _BlockSession {
           if (width >= block.indent) {
             cursor.indent(block.indent);
           } else if (options.relaxedListIndentation &&
-              width >= 2 &&
+              width >= block.markerIndent + 2 &&
               _listStart.hasMatch(_trimmed(cursor))) {
+            // Keep this child list's actual indent when matching deeper lines.
+            block.indent = width;
             cursor.indent(width);
           } else {
             break;
@@ -838,6 +841,7 @@ final class _BlockSession {
           stack.add(list);
         }
         final item = _add(_Kind.item, cursor.sourceOffset)
+          ..markerIndent = marker.indent
           ..indent = marker.indent + marker.width + marker.padding
           ..end = line.end;
         stack.add(item);

@@ -83,6 +83,24 @@ void main() {
     ]);
     expect(strict.parse(source).children, hasLength(2));
   });
+  test('four-space nested bullets at the same indent stay siblings', () {
+    const source = '- parent\n    - first\n    - second\n    - third';
+    final outer = parser.parse(source).children.single as ListNode;
+    final nested = outer.children.single.children.last as ListNode;
+    expect(nested.children.map(text), ['first', 'second', 'third']);
+  });
+  test('two-space nesting keeps each level under ordered items', () {
+    const source = '1. A\n  1. B\n    - C\n    - D\n  2. E\n2. F';
+    final outer = parser.parse(source).children.single as ListNode;
+    expect(outer.children.map((item) => text(item.children.first)), ['A', 'F']);
+    final middle = outer.children.first.children.last as ListNode;
+    expect(middle.children.map((item) => text(item.children.first)), [
+      'B',
+      'E',
+    ]);
+    final inner = middle.children.first.children.last as ListNode;
+    expect(inner.children.map(text), ['C', 'D']);
+  });
   test('blank lines make continuing lists loose, not trailing blanks', () {
     expect(
       (parser.parse('- a\n\n- b').children.single as ListNode).tight,
