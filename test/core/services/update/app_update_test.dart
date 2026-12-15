@@ -167,6 +167,10 @@ void main() {
         () => UpdateManifest.fromJson({'latest': manifestJson}),
         throwsFormatException,
       );
+      expect(
+        () => UpdateManifest.fromJson({...manifestJson, 'tag': 'v1.3.8'}),
+        throwsFormatException,
+      );
     },
   );
   test(
@@ -243,6 +247,38 @@ void main() {
       expect(adapter.requests.length, count + 1);
     },
   );
+  test('manual check uses the exact tag of a bare GitHub release', () async {
+    SharedPreferences.setMockInitialValues({});
+    version('0.3.4');
+    final package = Uri.parse(
+      'https://github.com/h4rvey-g/kelivo/releases/download/0.3.5/Kelivo_macos_0.3.5.dmg',
+    );
+    final http = _network(
+      _Adapter((o) {
+        if (o.uri.path == releasePath) {
+          return body(jsonEncode({...githubRelease, 'tag_name': '0.3.5'}));
+        }
+        expect(o.method, 'HEAD');
+        expect(o.uri, package);
+        return body('', 200, {
+          'content-length': ['12'],
+        });
+      }),
+    );
+    final update = UpdateProvider(
+      source: UpdateSource(http),
+      detectPlatform: () async => const UpdatePlatform(UpdateTarget.macos),
+    );
+    addTearDown(update.dispose);
+    await update.checkForUpdates(manual: true);
+
+    expect(update.check, UpdateCheck.found);
+    expect(update.total, 12);
+    final saved = UpdateManifest.fromJson(update.release!.toJson());
+    expect(saved.version, '0.3.5');
+    expect(saved.releasePage.path, '/h4rvey-g/kelivo/releases/tag/0.3.5');
+    expect(saved.packageUrls(update.platform), [package]);
+  });
   test(
     'HEAD follows secure redirects, falls back for missing mirrored assets, rejects missing size',
     () async {

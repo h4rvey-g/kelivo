@@ -148,9 +148,11 @@ class UpdateManifest {
     required this.version,
     required this.date,
     required this.notes,
-  });
+    String? tag,
+  }) : _tag = tag ?? 'v$version';
 
   final String version;
+  final String _tag;
   final DateTime date;
   final Map<String, List<UpdateNoteSection>> notes;
 
@@ -172,13 +174,16 @@ class UpdateManifest {
   }
 
   static const repository = 'h4rvey-g/kelivo';
+  static final _tagPattern = RegExp(r'^v?(\d{1,8}\.\d{1,8}\.\d{1,8})$');
 
   factory UpdateManifest.fromGitHub(Map<String, dynamic> release) {
     final tag = release['tag_name'];
+    final version = tag is String
+        ? _tagPattern.firstMatch(tag)?.group(1)
+        : null;
     if (release['draft'] != false ||
         release['prerelease'] != false ||
-        tag is! String ||
-        !RegExp(r'^v\d{1,8}\.\d{1,8}\.\d{1,8}$').hasMatch(tag)) {
+        version == null) {
       throw const FormatException('Invalid stable release');
     }
     final notes = (release['body'] as String? ?? '').trim();
@@ -186,7 +191,8 @@ class UpdateManifest {
       if (notes.isNotEmpty) UpdateNoteSection(null, [notes]),
     ];
     return UpdateManifest(
-      version: tag.substring(1),
+      version: version,
+      tag: tag as String,
       date: DateTime.parse(release['published_at'] as String),
       notes: {'zh': sections, 'en': sections},
     );
@@ -197,9 +203,14 @@ class UpdateManifest {
     if (version is! String || !_versionPattern.hasMatch(version)) {
       throw const FormatException('Invalid release identity');
     }
+    final tag = json['tag'];
+    if (tag != null && tag != version && tag != 'v$version') {
+      throw const FormatException('Invalid release tag');
+    }
     final notes = json['notes'] as Map<String, dynamic>;
     return UpdateManifest(
       version: version,
+      tag: tag as String?,
       date: DateTime.parse(json['date'] as String),
       notes: {
         for (final lang in ['zh', 'en'])
@@ -211,6 +222,7 @@ class UpdateManifest {
   }
   Map<String, Object?> toJson() => {
     'version': version,
+    'tag': _tag,
     'date': date.toIso8601String(),
     'notes': {
       for (final entry in notes.entries)
@@ -236,12 +248,12 @@ class UpdateManifest {
   }
 
   Uri get releasePage =>
-      Uri.https('github.com', '/$repository/releases/tag/v$version');
+      Uri.https('github.com', '/$repository/releases/tag/$_tag');
   List<Uri> packageUrls(UpdatePlatform platform) {
     final name = filename(platform);
     if (name == null) return const [];
     return [
-      Uri.https('github.com', '/$repository/releases/download/v$version/$name'),
+      Uri.https('github.com', '/$repository/releases/download/$_tag/$name'),
     ];
   }
 }
