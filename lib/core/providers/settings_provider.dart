@@ -46,6 +46,7 @@ import '../models/provider_balance_refresh_interval.dart';
 import '../services/haptics.dart';
 import '../services/api/retry_policy.dart';
 import '../services/screen_wakelock.dart';
+import '../services/fonts/stix_math_text.dart';
 import '../../utils/app_directories.dart';
 import '../../utils/sandbox_path_resolver.dart';
 import '../../utils/avatar_cache.dart';
@@ -132,6 +133,7 @@ class SettingsProvider extends ChangeNotifier {
     'DeepSeek',
     'SiliconFlow',
     'AIhubmix',
+    'LAYSO AI',
     'x6.ai',
     '随想AI中转站',
     'Mumu API',
@@ -139,7 +141,6 @@ class SettingsProvider extends ChangeNotifier {
     'MaruCode',
     '砂糖酒馆',
     'Vercel',
-    'Tensdaq',
     'Aliyun',
     'Zhipu AI',
     'Claude',
@@ -263,6 +264,8 @@ class SettingsProvider extends ChangeNotifier {
   static const String _displayShowTokenStatsKey = 'display_show_token_stats_v1';
   static const String _displayShowTotalTokensKey =
       'display_show_total_tokens_v1';
+  static const _showConversationTokensKey =
+      'display_show_conversation_tokens_v1';
   static const _showConversationCostKey = 'display_show_conversation_cost_v1';
   static const _tokenFooterPlacementKey = 'display_token_footer_placement_v1';
   static const _tokenFooterItemsKey = 'display_token_footer_items_v1';
@@ -472,6 +475,7 @@ class SettingsProvider extends ChangeNotifier {
       'display_app_font_local_path_v1';
   static const String _displayCodeFontLocalPathKey =
       'display_code_font_local_path_v1';
+  static const _terminalFontPathKey = 'display_terminal_font_local_path_v1';
   static const String _displayAppFontLocalAliasKey =
       'display_app_font_local_alias_v1';
   static const String _displayCodeFontLocalAliasKey =
@@ -754,6 +758,11 @@ class SettingsProvider extends ChangeNotifier {
   // Search service settings
   List<SearchServiceOptions> _searchServices = [
     SearchServiceOptions.defaultOption,
+    ExaMcpOptions(id: 'default-exa-mcp'),
+    DuckDuckGoOptions(id: 'default-duckduckgo'),
+    FirecrawlOptions(id: 'default-firecrawl', apiKey: ''),
+    AnySearchOptions(id: 'default-anysearch', apiKey: ''),
+    KeenableOptions(id: 'default-keenable'),
   ];
   List<SearchServiceOptions> get searchServices =>
       List.unmodifiable(_searchServices);
@@ -945,6 +954,9 @@ class SettingsProvider extends ChangeNotifier {
     _pinnedModels
       ..clear()
       ..addAll(pinned);
+    _subagentModels = _readSubagentModels(
+      prefs.get(BusinessKeyRegistry.subagentModelsKey),
+    );
     // load selected model
     final sel = prefs.getString(_selectedModelKey);
     if (sel != null && sel.contains('::')) {
@@ -1250,6 +1262,8 @@ class SettingsProvider extends ChangeNotifier {
         prefs.getBool(_displayShowModelNameTimestampKey) ?? true;
     _showTokenStats = prefs.getBool(_displayShowTokenStatsKey) ?? true;
     _showTotalTokens = prefs.getBool(_displayShowTotalTokensKey) ?? false;
+    _showConversationTokens =
+        prefs.getBool(_showConversationTokensKey) ?? false;
     _showConversationCost = prefs.getBool(_showConversationCostKey) ?? false;
     _useEnglishTokenFooter = prefs.getBool(_useEnglishTokenFooterKey) ?? false;
     _tokenFooterPlacement =
@@ -1436,7 +1450,13 @@ class SettingsProvider extends ChangeNotifier {
         _desktopSendShortcut = DesktopSendShortcut.enter;
     }
     _chatFontScale =
-        localPreferences.getDouble(_displayChatFontScaleKey) ?? 1.0;
+        (localPreferences.getDouble(_displayChatFontScaleKey) ?? 1.0).clamp(
+          0.5,
+          1.5,
+        );
+    _codeFontSize = localPreferences
+        .getDouble(BusinessKeyRegistry.codeFontSizeKey)
+        ?.clamp(minCodeFontSize, maxCodeFontSize);
     _autoScrollEnabled = prefs.getBool(_displayAutoScrollEnabledKey) ?? true;
     _chatBackgroundMaskStrength =
         prefs.getDouble(_displayChatBackgroundMaskStrengthKey) ?? 1.0;
@@ -1470,9 +1490,9 @@ class SettingsProvider extends ChangeNotifier {
     _enableDollarLatex = prefs.getBool(_displayEnableDollarLatexKey) ?? true;
     _enableMathRendering =
         prefs.getBool(_displayEnableMathRenderingKey) ?? true;
-    _chatMathFont = prefs.get(_chatMathFontKey) == ChatMathFont.stixTwo.name
-        ? ChatMathFont.stixTwo
-        : ChatMathFont.standard;
+    if (prefs.get(_chatMathFontKey) == ChatMathFont.stixTwo.name) {
+      await _setChatMathFont(ChatMathFont.stixTwo, persist: false);
+    }
     _useLegacyInlineCodeStyle =
         prefs.getBool(_displayUseLegacyInlineCodeStyleKey) ?? false;
     _useLegacyCodeBlockStyle =
@@ -1822,7 +1842,6 @@ class SettingsProvider extends ChangeNotifier {
       // Seed a couple of sensible defaults on first launch, but do not recreate
       // providers implicitly during later reads (e.g., when switching chats).
       ensureProviderConfig('KelivoIN', defaultName: 'KelivoIN');
-      ensureProviderConfig('Tensdaq', defaultName: 'Tensdaq');
       ensureProviderConfig('SiliconFlow', defaultName: 'SiliconFlow');
       ensureProviderConfig('AIhubmix', defaultName: 'AIhubmix');
     }
@@ -1856,28 +1875,32 @@ class SettingsProvider extends ChangeNotifier {
       _initSearchConnectivityTests();
     }
 
-    // Attempt to reload any user-installed local fonts (mobile platforms)
     await _reloadLocalFontsIfAny();
 
     // Final cleanup pass for provider order + grouping state (best-effort).
-    // Reordering providers in the preview also persisted unused presets.
-    // Keep entries with settings, models, or a group chosen by the user.
+    // Startup and reordering persisted some unused presets. Keep customized
+    // providers and any that the user assigned to a group.
     var removedUnusedPreset = false;
-    for (final key in const ['Replicate', 'ModelScope', 'BytePlus']) {
+    for (final key in const [
+      'Replicate',
+      'ModelScope',
+      'BytePlus',
+      'Tensdaq',
+    ]) {
       final saved = _providerConfigs[key];
-      if (saved == null ||
-          saved.enabled ||
-          saved.apiKey.isNotEmpty ||
-          saved.modelOverrides.isNotEmpty ||
-          _providerGroupMap.containsKey(key)) {
-        continue;
+      if (saved == null || _providerGroupMap.containsKey(key)) continue;
+      var preset = ProviderConfig.defaultsFor(key);
+      if (key == 'Tensdaq') {
+        // The old preset was enabled even with no key or models.
+        preset = preset.copyWith(
+          enabled: saved.enabled,
+          baseUrl: 'https://tensdaq-api.x-aio.com/v1',
+        );
       }
-      final preset = ProviderConfig.defaultsFor(key);
-      if (listEquals(saved.models, preset.models) &&
-          const DeepCollectionEquality().equals(
-            saved.toJson(),
-            preset.toJson(),
-          )) {
+      if (const DeepCollectionEquality().equals(
+        saved.toJson(),
+        preset.toJson(),
+      )) {
         _providerConfigs.remove(key);
         removedUnusedPreset = true;
       }
@@ -2166,12 +2189,15 @@ class SettingsProvider extends ChangeNotifier {
   // Local font file selections (mobile): persisted for reload
   String? _appFontLocalPath;
   String? _codeFontLocalPath;
+  String? _terminalFontLocalPath;
   // The alias family name registered via FontLoader for local fonts
   String? _appFontLocalAlias;
   String? _codeFontLocalAlias;
+  String? _terminalFontFamily;
 
   String? get appFontFamily => _effectiveAppFontAlias ?? _appFontFamily;
   String? get codeFontFamily => _effectiveCodeFontAlias ?? _codeFontFamily;
+  String? get terminalFontFamily => _terminalFontFamily;
   String? get appFontLocalAlias => _appFontLocalAlias;
   String? get codeFontLocalAlias => _codeFontLocalAlias;
 
@@ -2217,23 +2243,16 @@ class SettingsProvider extends ChangeNotifier {
     String? alias,
     String? licenseText,
   }) async {
-    final previousPath = _appFontLocalPath;
-    final localPath = await _importLocalFontFile(
+    final font = await _importAndRegisterFont(
       path,
+      aliasPrefix: alias ?? 'kelivo_local_app',
       licenseText: licenseText,
     );
-    if (localPath == null) return false;
-    final fam = await _registerLocalFont(
-      path: localPath,
-      aliasPrefix: alias ?? 'kelivo_local_app',
-    );
-    if (fam == null) {
-      await _deleteManagedFontFileIfUnused(localPath);
-      return false;
-    }
-    _appFontFamily = fam;
-    _appFontLocalAlias = fam;
-    _appFontLocalPath = localPath;
+    if (font == null) return false;
+    final previousPath = _appFontLocalPath;
+    _appFontFamily = font.family;
+    _appFontLocalAlias = font.family;
+    _appFontLocalPath = font.path;
     notifyListeners();
     final prefs = _preferences;
     await prefs.setString(_displayAppFontFamilyKey, _appFontFamily!);
@@ -2248,23 +2267,16 @@ class SettingsProvider extends ChangeNotifier {
     String? alias,
     String? licenseText,
   }) async {
-    final previousPath = _codeFontLocalPath;
-    final localPath = await _importLocalFontFile(
+    final font = await _importAndRegisterFont(
       path,
+      aliasPrefix: alias ?? 'kelivo_local_code',
       licenseText: licenseText,
     );
-    if (localPath == null) return false;
-    final fam = await _registerLocalFont(
-      path: localPath,
-      aliasPrefix: alias ?? 'kelivo_local_code',
-    );
-    if (fam == null) {
-      await _deleteManagedFontFileIfUnused(localPath);
-      return false;
-    }
-    _codeFontFamily = fam;
-    _codeFontLocalAlias = fam;
-    _codeFontLocalPath = localPath;
+    if (font == null) return false;
+    final previousPath = _codeFontLocalPath;
+    _codeFontFamily = font.family;
+    _codeFontLocalAlias = font.family;
+    _codeFontLocalPath = font.path;
     notifyListeners();
     final prefs = _preferences;
     await prefs.setString(_displayCodeFontFamilyKey, _codeFontFamily!);
@@ -2272,6 +2284,42 @@ class SettingsProvider extends ChangeNotifier {
     await prefs.setString(_displayCodeFontLocalPathKey, _codeFontLocalPath!);
     await _deleteManagedFontFileIfUnused(previousPath);
     return true;
+  }
+
+  // The built-in terminal only accepts imported fonts. Its engine alias is
+  // registered afresh on launch, so only the managed path needs persisting.
+  Future<bool> setTerminalFontFromLocal({
+    required String path,
+    String? licenseText,
+  }) async {
+    final font = await _importAndRegisterFont(
+      path,
+      aliasPrefix: 'kelivo_local_terminal',
+      licenseText: licenseText,
+    );
+    if (font == null) return false;
+    try {
+      await _preferences.setString(_terminalFontPathKey, font.path);
+    } catch (_) {
+      await _deleteManagedFontFileIfUnused(font.path);
+      rethrow;
+    }
+    final previousPath = _terminalFontLocalPath;
+    _terminalFontLocalPath = font.path;
+    _terminalFontFamily = font.family;
+    notifyListeners();
+    await _deleteManagedFontFileIfUnused(previousPath);
+    return true;
+  }
+
+  Future<void> clearTerminalFont() async {
+    if (_terminalFontLocalPath == null) return;
+    await _preferences.remove(_terminalFontPathKey);
+    final previousPath = _terminalFontLocalPath;
+    _terminalFontLocalPath = null;
+    _terminalFontFamily = null;
+    notifyListeners();
+    await _deleteManagedFontFileIfUnused(previousPath);
   }
 
   Future<void> clearAppFont() async {
@@ -2315,6 +2363,25 @@ class SettingsProvider extends ChangeNotifier {
     _codeFontLocalAlias = _nonEmpty(
       prefs.getString(_displayCodeFontLocalAliasKey),
     );
+
+    final terminalPath = _nonEmpty(prefs.getString(_terminalFontPathKey));
+    if (terminalPath != null) {
+      final resolved = SandboxPathResolver.fix(terminalPath);
+      _terminalFontLocalPath = resolved;
+      if (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS) {
+        _terminalFontFamily = await _registerLocalFont(
+          path: resolved,
+          aliasPrefix: 'kelivo_local_terminal',
+        );
+        if (_terminalFontFamily == null) {
+          _terminalFontLocalPath = null;
+          await prefs.remove(_terminalFontPathKey);
+        } else if (terminalPath != resolved) {
+          await prefs.setString(_terminalFontPathKey, resolved);
+        }
+      }
+    }
 
     var changed = false;
 
@@ -2427,6 +2494,27 @@ class SettingsProvider extends ChangeNotifier {
     }
   }
 
+  Future<({String path, String family})?> _importAndRegisterFont(
+    String path, {
+    required String aliasPrefix,
+    String? licenseText,
+  }) async {
+    final localPath = await _importLocalFontFile(
+      path,
+      licenseText: licenseText,
+    );
+    if (localPath == null) return null;
+    final family = await _registerLocalFont(
+      path: localPath,
+      aliasPrefix: aliasPrefix,
+    );
+    if (family == null) {
+      await _deleteManagedFontFileIfUnused(localPath);
+      return null;
+    }
+    return (path: localPath, family: family);
+  }
+
   Future<String?> _importLocalFontFile(
     String sourcePath, {
     String? licenseText,
@@ -2468,7 +2556,11 @@ class SettingsProvider extends ChangeNotifier {
 
   Future<void> _deleteManagedFontFileIfUnused(String? path) async {
     if (path == null || path.isEmpty) return;
-    if (path == _appFontLocalPath || path == _codeFontLocalPath) return;
+    if (path == _appFontLocalPath ||
+        path == _codeFontLocalPath ||
+        path == _terminalFontLocalPath) {
+      return;
+    }
     try {
       final fontsDir = await AppDirectories.getFontsDirectory();
       final root = p.normalize(Directory(fontsDir.path).absolute.path);
@@ -2488,8 +2580,7 @@ class SettingsProvider extends ChangeNotifier {
     required String aliasPrefix,
   }) async {
     try {
-      // Use a stable alias derived from file name to reduce duplicates
-      final ts = DateTime.now().millisecondsSinceEpoch;
+      final ts = DateTime.now().microsecondsSinceEpoch;
       final alias = '${aliasPrefix}_$ts';
       final file = File(path);
       if (!await file.exists()) return null;
@@ -3017,16 +3108,23 @@ class SettingsProvider extends ChangeNotifier {
       ..._builtInProviderKeysInOrder,
       ..._providerConfigs.keys.where((k) => !_builtInProviderKeys.contains(k)),
     ];
+    int after(String key) {
+      final index = nextOrder.indexOf(key);
+      return index < 0 ? nextOrder.length : index + 1;
+    }
+
     for (final k in mergedDefault) {
       if (knownKeys.contains(k) && seen.add(k)) {
-        final previous = switch (k) {
-          'Sean AI' => nextOrder.indexOf('10dian-API'),
-          'x6.ai' => nextOrder.indexOf('AIhubmix'),
-          'Mumu API' => nextOrder.indexOf('随想AI中转站'),
-          '芯云' => nextOrder.indexOf('Mumu API'),
-          _ => -1,
+        final index = switch (k) {
+          'Sean AI' => after('10dian-API'),
+          'LAYSO AI' when seen.contains('x6.ai') => nextOrder.indexOf('x6.ai'),
+          'LAYSO AI' => after('AIhubmix'),
+          'x6.ai' => after('LAYSO AI'),
+          'Mumu API' => after('随想AI中转站'),
+          '芯云' => after('Mumu API'),
+          _ => nextOrder.length,
         };
-        nextOrder.insert(previous == -1 ? nextOrder.length : previous + 1, k);
+        nextOrder.insert(index, k);
         changed = true;
       }
     }
@@ -3772,6 +3870,7 @@ class SettingsProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    _pendingStixLoad = null;
     unawaited(_mediaBalanceSubscription?.cancel());
     _balanceRefresh?.dispose();
     _backupEncryptionPassword = null;
@@ -4167,6 +4266,7 @@ class SettingsProvider extends ChangeNotifier {
   /// Used when a provider is disabled or deleted.
   Future<void> clearSelectionsForProvider(String providerKey) async {
     final prefs = _preferences;
+    await _clearSubagentModels(providerKey);
     bool changed = await _clearCreationSelections(providerKey);
     if (_currentModelProvider == providerKey) {
       _currentModelProvider = null;
@@ -4236,6 +4336,7 @@ class SettingsProvider extends ChangeNotifier {
     bool preserveModelPreferences = false,
   }) async {
     final prefs = _preferences;
+    await _clearSubagentModels(providerKey, modelId);
     bool changed = await _clearCreationSelections(providerKey, modelId);
     if (_currentModelProvider == providerKey && _currentModelId == modelId) {
       _currentModelProvider = null;
@@ -4328,6 +4429,7 @@ class SettingsProvider extends ChangeNotifier {
 
     // Clear selections referencing this provider to avoid re-creating defaults
     final prefs = _preferences;
+    await _clearSubagentModels(key);
     await _clearCreationSelections(key);
     if (_currentModelProvider == key) {
       _currentModelProvider = null;
@@ -6079,6 +6181,15 @@ Requirements:
     await _preferences.setBool(_displayShowTotalTokensKey, v);
   }
 
+  bool _showConversationTokens = false;
+  bool get showConversationTokens => _showConversationTokens;
+  Future<void> setShowConversationTokens(bool value) async {
+    if (_showConversationTokens == value) return;
+    _showConversationTokens = value;
+    notifyListeners();
+    await _preferences.setBool(_showConversationTokensKey, value);
+  }
+
   bool _showConversationCost = false;
   bool get showConversationCost => _showConversationCost;
   Future<void> setShowConversationCost(bool value) async {
@@ -6622,6 +6733,24 @@ Requirements:
     await prefs.setDouble(_displayChatFontScaleKey, _chatFontScale);
   }
 
+  // A null override keeps each Markdown style's own size and chat scaling.
+  static const double minCodeFontSize = 6;
+  static const double maxCodeFontSize = 24;
+  double? _codeFontSize;
+  double? get codeFontSize => _codeFontSize;
+  Future<void> setCodeFontSize(double? size) async {
+    final next = size?.clamp(minCodeFontSize, maxCodeFontSize);
+    if (_codeFontSize == next) return;
+    _codeFontSize = next;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    if (next == null) {
+      await prefs.remove(BusinessKeyRegistry.codeFontSizeKey);
+    } else {
+      await prefs.setDouble(BusinessKeyRegistry.codeFontSizeKey, next);
+    }
+  }
+
   // Display: follow the bottom during streaming until the user scrolls up
   bool _autoScrollEnabled = true;
   bool get autoScrollEnabled => _autoScrollEnabled;
@@ -6710,10 +6839,26 @@ Requirements:
   }
 
   ChatMathFont _chatMathFont = ChatMathFont.standard;
+  Object? _pendingStixLoad;
   ChatMathFont get chatMathFont => _chatMathFont;
-  Future<void> setChatMathFont(ChatMathFont font) async {
-    if (_chatMathFont == font) return;
+  Future<void> setChatMathFont(ChatMathFont font) =>
+      _setChatMathFont(font, persist: true);
+
+  Future<void> _setChatMathFont(
+    ChatMathFont font, {
+    required bool persist,
+  }) async {
+    if (_chatMathFont == font && _pendingStixLoad == null) return;
+    if (font == ChatMathFont.stixTwo) {
+      // Startup and a later user choice can await the same font registration.
+      // Only the latest request should publish or persist its selection.
+      final request = _pendingStixLoad = Object();
+      await StixMathText.ensureLoaded();
+      if (_pendingStixLoad != request) return;
+    }
+    _pendingStixLoad = null;
     _chatMathFont = font;
+    if (!persist) return;
     notifyListeners();
     await _preferences.setString(_chatMathFontKey, font.name);
   }
@@ -7389,6 +7534,63 @@ Requirements:
   int get subagentMaxRequests =>
       max(1, _preferences.getInt('subagent_max_requests') ?? 40);
 
+  // Bound the model enum sent with every request that advertises delegation.
+  static const maxSubagentModels = 12;
+  List<ModelRoute> _subagentModels = const [];
+  List<ModelRoute> get subagentModels => _subagentModels;
+
+  // Either half of a model route can contain "::". Store the pair intact.
+  static List<ModelRoute> _readSubagentModels(Object? raw) {
+    if (raw is! String) return const [];
+    try {
+      final pairs = jsonDecode(raw);
+      if (pairs is! List) return const [];
+      final routes = <ModelRoute>{};
+      for (final pair in pairs) {
+        if (pair case [
+          String provider,
+          String id,
+        ] when provider.isNotEmpty && id.isNotEmpty) {
+          routes.add((providerKey: provider, modelId: id));
+          if (routes.length == maxSubagentModels) break;
+        }
+      }
+      return List.unmodifiable(routes);
+    } on FormatException {
+      return const [];
+    }
+  }
+
+  Future<void> setSubagentModels(Iterable<ModelRoute> models) =>
+      _preferences.runExclusiveMutation(() => _saveSubagentModels(models));
+
+  Future<void> _saveSubagentModels(Iterable<ModelRoute> models) async {
+    final next = List<ModelRoute>.unmodifiable(
+      models.toSet().take(maxSubagentModels),
+    );
+    if (listEquals(_subagentModels, next)) return;
+    await _preferences.setString(
+      BusinessKeyRegistry.subagentModelsKey,
+      jsonEncode([
+        for (final m in next) [m.providerKey, m.modelId],
+      ]),
+    );
+    _subagentModels = next;
+    notifyListeners();
+  }
+
+  Future<void> _clearSubagentModels(String provider, [String? model]) =>
+      _preferences.runExclusiveMutation(() async {
+        if (_subagentModels.isEmpty) return;
+        await _saveSubagentModels(
+          _subagentModels.where(
+            (route) =>
+                route.providerKey != provider ||
+                (model != null && route.modelId != model),
+          ),
+        );
+      });
+
   Future<void> setSubagentConcurrency(int value) async {
     await _preferences.setInt('subagent_concurrency', value.clamp(1, 8));
     notifyListeners();
@@ -7488,6 +7690,17 @@ Requirements:
             _searchServices.isEmpty ? 0 : _searchServices.length - 1,
           );
     notifyListeners();
+    await _persistSearchServices(saveFetchMode: resetFetchMode);
+  }
+
+  // A backup merge only sees stored rows. Save the presets with the first
+  // choice that refers to their order (search) or IDs (page reader).
+  bool get _hasUnsavedSearchPresets {
+    final saved = _preferences.getString(_searchServicesKey);
+    return saved == null || saved == '[]';
+  }
+
+  Future<void> _persistSearchServices({bool saveFetchMode = false}) async {
     await _preferences.setMany({
       _searchServicesKey: jsonEncode([
         for (final service in _searchServices)
@@ -7498,7 +7711,7 @@ Requirements:
           },
       ]),
       _searchSelectedKey: _searchServiceSelected,
-      if (resetFetchMode) _webFetchModeKey: _webFetchMode,
+      if (saveFetchMode) _webFetchModeKey: _webFetchMode,
     });
   }
 
@@ -7515,8 +7728,11 @@ Requirements:
       _searchServices.isNotEmpty ? _searchServices.length - 1 : 0,
     );
     notifyListeners();
-    final prefs = _preferences;
-    await prefs.setInt(_searchSelectedKey, _searchServiceSelected);
+    if (_hasUnsavedSearchPresets) {
+      await _persistSearchServices();
+    } else {
+      await _preferences.setInt(_searchSelectedKey, _searchServiceSelected);
+    }
   }
 
   Future<void> setSearchEnabled(bool enabled) async {
@@ -7536,8 +7752,12 @@ Requirements:
   Future<void> setWebFetchMode(String mode) async {
     _webFetchMode = WebFetchService.effectiveMode(mode, _searchServices);
     notifyListeners();
-    final prefs = _preferences;
-    await prefs.setString(_webFetchModeKey, _webFetchMode);
+    if (_hasUnsavedSearchPresets &&
+        _searchServices.any((service) => service.id == _webFetchMode)) {
+      await _persistSearchServices(saveFetchMode: true);
+    } else {
+      await _preferences.setString(_webFetchModeKey, _webFetchMode);
+    }
   }
 
   // Combined update for settings
@@ -7571,6 +7791,8 @@ Requirements:
     String? webFetchMode,
   }) {
     final copy = SettingsProvider._withoutLoad(_preferences);
+    copy._terminalFontFamily = _terminalFontFamily;
+    copy._terminalFontLocalPath = _terminalFontLocalPath;
     copy._searchServices = searchServices ?? _searchServices;
     copy._searchCommonOptions = searchCommonOptions ?? _searchCommonOptions;
     copy._searchServiceSelected =
@@ -7598,6 +7820,7 @@ Requirements:
     copy._balanceRefreshInterval = _balanceRefreshInterval;
     copy._balanceRefreshOnReply = _balanceRefreshOnReply;
     copy._pinnedModels.addAll(_pinnedModels);
+    copy._subagentModels = _subagentModels;
     copy._collapsedModelSelectorGroups = _collapsedModelSelectorGroups;
     copy._currentModelProvider = _currentModelProvider;
     copy._currentModelId = _currentModelId;
@@ -7685,6 +7908,7 @@ Requirements:
     copy._showModelNameTimestamp = _showModelNameTimestamp;
     copy._showTokenStats = _showTokenStats;
     copy._showTotalTokens = _showTotalTokens;
+    copy._showConversationTokens = _showConversationTokens;
     copy._showConversationCost = _showConversationCost;
     copy._tokenFooterPlacement = _tokenFooterPlacement;
     copy._tokenFooterItems = _tokenFooterItems;
@@ -7760,6 +7984,7 @@ Requirements:
     copy._desktopSendShortcut = _desktopSendShortcut;
     copy._desktopMessageNavButtonsMode = _desktopMessageNavButtonsMode;
     copy._chatFontScale = _chatFontScale;
+    copy._codeFontSize = _codeFontSize;
     copy._autoScrollEnabled = _autoScrollEnabled;
     copy._enableDollarLatex = _enableDollarLatex;
     copy._enableMathRendering = _enableMathRendering;
@@ -8605,7 +8830,6 @@ class ProviderConfig {
       return 'https://ark.ap-southeast.bytepluses.com/api/v3';
     }
     if (k == 'replicate') return 'https://api.replicate.com/v1';
-    if (k.contains('tensdaq')) return 'https://tensdaq-api.x-aio.com/v1';
     if (k.contains('kelivoin')) return 'https://api.psycheas.top/v1';
     if (k.contains('openrouter')) return 'https://openrouter.ai/api/v1';
     if (k.contains('vercel')) return 'https://ai-gateway.vercel.sh/v1';
@@ -8613,6 +8837,7 @@ class ProviderConfig {
     if (k.contains('sta1n')) return 'https://sta1n.ai/v1';
     if (k.contains('10dian')) return 'https://api.10dianai.com/v1';
     if (k == 'sean ai') return 'https://speed.toter.me/v1';
+    if (k == 'layso ai') return 'https://api.layso.ai/v1';
     if (k == 'x6.ai') return 'https://api.x6.ai/v1';
     if (k == 'mumu api') return 'https://api.mutoken.top/v1';
     if (k == '芯云') return 'https://xinyuntoken.com/v1';
@@ -8650,7 +8875,6 @@ class ProviderConfig {
   static ProviderConfig defaultsFor(String key, {String? displayName}) {
     bool defaultEnabled(String k) {
       final s = k.toLowerCase();
-      if (s.contains('tensdaq')) return true;
       if (s.contains('openai')) return true;
       if (s.contains('gemini') || s.contains('google')) return true;
       if (s.contains('silicon')) return true;

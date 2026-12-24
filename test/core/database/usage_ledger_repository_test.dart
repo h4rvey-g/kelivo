@@ -88,6 +88,15 @@ void main() {
     currency: currency,
   );
 
+  Future<({int? micros, bool partial})> costOnly(
+    String id,
+    UsageCurrency currency,
+  ) async => (await ledger.conversationUsage(
+    id,
+    includeTokens: false,
+    currency: currency,
+  )).cost;
+
   test(
     'day totals equal the requests, including ones without a chat',
     () async {
@@ -163,6 +172,48 @@ void main() {
   });
 
   test(
+    'conversation tokens cover all purposes and dates, independent of prices',
+    () async {
+      await ledger.insertAll([
+        event(at: day.subtract(const Duration(days: 365)), cached: 400),
+        event(
+          purpose: UsagePurpose.toolRound,
+          input: 100,
+          output: 10,
+          written: 30,
+        ),
+        event(input: 200, output: 20, cached: 100, cost: null),
+        event(conversationId: 'other'),
+        event(conversationId: null),
+        event(conversationId: 'zero', input: 0, output: 0, cost: null),
+      ]);
+      final tokensOnly = await ledger.conversationUsage('c1');
+      expect(tokensOnly.cost.micros, isNull);
+      final both = await ledger.conversationUsage(
+        'c1',
+        currency: const UsageCurrency(),
+      );
+      expect(both.cost, (micros: 1000, partial: true));
+      for (final usage in [tokensOnly, both]) {
+        final tokens = usage.tokens!;
+        expect(tokens.promptTokens, 1300);
+        expect(tokens.completionTokens, 130);
+        expect(tokens.totalTokens, 1430);
+        expect(tokens.cachedTokens, 500);
+      }
+      expect((await ledger.conversationUsage('zero')).tokens!.totalTokens, 0);
+      expect((await ledger.conversationUsage('empty')).tokens, isNull);
+      expect(
+        (await ledger.conversationUsage(
+          'empty',
+          currency: const UsageCurrency(),
+        )).tokens,
+        isNull,
+      );
+    },
+  );
+
+  test(
     'conversation cost uses all dates and purposes and distinguishes missing prices',
     () async {
       await ledger.insertAll([
@@ -173,25 +224,13 @@ void main() {
         event(conversationId: 'free', cost: 0),
       ]);
       const usd = UsageCurrency();
-      expect(await ledger.conversationCost('c1', usd), (
-        micros: 700,
-        partial: false,
-      ));
-      expect(await ledger.conversationCost('free', usd), (
-        micros: 0,
-        partial: false,
-      ));
-      expect((await ledger.conversationCost('empty', usd)).micros, isNull);
+      expect(await costOnly('c1', usd), (micros: 700, partial: false));
+      expect(await costOnly('free', usd), (micros: 0, partial: false));
+      expect((await costOnly('empty', usd)).micros, isNull);
       await ledger.insertAll([event(cost: null)]);
-      expect(await ledger.conversationCost('c1', usd), (
-        micros: 700,
-        partial: true,
-      ));
+      expect(await costOnly('c1', usd), (micros: 700, partial: true));
       expect(
-        (await ledger.conversationCost(
-          'c1',
-          const UsageCurrency(display: 'CNY'),
-        )).micros,
+        (await costOnly('c1', const UsageCurrency(display: 'CNY'))).micros,
         isNull,
       );
     },
@@ -214,7 +253,7 @@ void main() {
 
     final unconverted = await stats();
     expect(unconverted.conversations.single.costMicros, 500);
-    expect(await ledger.conversationCost('c1', const UsageCurrency()), (
+    expect(await costOnly('c1', const UsageCurrency()), (
       micros: 500,
       partial: true,
     ));
@@ -232,10 +271,7 @@ void main() {
     );
     expect(cny.conversations.single.costMicros, 4200);
     expect(
-      await ledger.conversationCost(
-        'c1',
-        const UsageCurrency(display: 'CNY', cnyPerUsd: 7),
-      ),
+      await costOnly('c1', const UsageCurrency(display: 'CNY', cnyPerUsd: 7)),
       (micros: 4200, partial: false),
     );
     // Day rows stay as charged; the page converts them.
@@ -335,6 +371,48 @@ void main() {
       expect(total.costMicros, 300000);
     },
   );
+
+  test('flat repricing respects scope, media charges and day totals', () async {
+    const price = UsagePrice.perRequest(micros: 500000, currency: 'CNY');
+    await ledger.insertAll([
+      event(input: 800000, cached: 500000),
+      event(input: 0, output: 0, cost: null),
+      event(model: 'm2', conversationId: 'other'),
+      UsageEvent(
+        timestamp: day,
+        purpose: UsagePurpose.media,
+        providerId: 'p1',
+        modelId: 'm1',
+        usage: const TokenUsage(),
+        mediaRequestId: 'image',
+        media: const MediaUsage(mode: MediaMode.image, count: 1),
+        costMicros: 900000,
+        currency: 'CNY',
+      ),
+    ]);
+    Future<void> update(bool missing) => ledger.reprice(
+      dayStart: usageLocalDay(day),
+      dayEnd: usageLocalDay(day),
+      onlyMissing: missing,
+      model: ('p1', 'm1'),
+      priceOf: (_, _) => price,
+    );
+    await update(true);
+    expect(
+      (await stats()).days.map((d) => d.costMicros),
+      unorderedEquals([500, 500000, 500, 900000]),
+    );
+    await update(false);
+    final days = (await stats()).days;
+    expect(
+      days.map((d) => d.costMicros),
+      unorderedEquals([1000000, 500, 900000]),
+    );
+    expect(await costOnly('c1', const UsageCurrency(display: 'CNY')), (
+      micros: 1000000,
+      partial: false,
+    ));
+  });
 
   test(
     'SQL repricing selects tiers per request just like live pricing',
@@ -490,6 +568,41 @@ void main() {
     },
   );
 
+  test(
+    'zero-token imports require a completed usage record to count',
+    () async {
+      const zero = TokenUsage(promptTokens: 0, completionTokens: 0);
+      await put(
+        [Conversation(id: 'c1', title: 'Relay')],
+        [
+          for (final n in [0, 1, 2])
+            ChatMessage(
+              id: 'm$n',
+              role: 'assistant',
+              conversationId: 'c1',
+              providerId: 'p1',
+              modelId: 'm1',
+              totalTokens: 0,
+              requestCount: n == 0 ? 1 : n,
+              finishUsage: n == 0 ? null : zero,
+              requestUsages: n == 2 ? const [zero, zero] : const [],
+            ),
+        ],
+      );
+      await ledger.backfillFromMessages();
+      await ledger.priceBackfillOnce(
+        (_, _) => const UsagePrice.perRequest(micros: 500000, currency: 'CNY'),
+      );
+      final rows = await ledger.queryRequests(dayStart: null, dayEnd: null);
+      expect(rows, hasLength(3));
+      expect(rows.map((r) => r.costMicros), everyElement(500000));
+      expect(
+        rows.where((r) => r.purpose == UsagePurpose.toolRound),
+        hasLength(1),
+      );
+    },
+  );
+
   test('imported tool rounds retain per-request pricing and totals', () async {
     const price = UsagePrice(
       input: 1,
@@ -562,7 +675,54 @@ void main() {
     final days = (await stats()).days;
     expect(days.fold<int>(0, (sum, row) => sum + row.cacheReadTokens), 40000);
     expect(days.fold<int>(0, (sum, row) => sum + row.cacheWriteTokens), 5000);
+    const fixed = UsagePrice.perRequest(micros: 500000, currency: 'USD');
+    await ledger.reprice(
+      dayStart: null,
+      dayEnd: null,
+      priceOf: (_, _) => fixed,
+    );
+    expect(await costOnly('c1', const UsageCurrency()), (
+      micros: 1500000,
+      partial: false,
+    ));
   });
+
+  test(
+    'imported subtask rounds count toward the parent conversation',
+    () async {
+      await put(
+        [
+          Conversation(id: 'root', title: 'Parent'),
+          Conversation(
+            id: 'child',
+            title: 'Subtask',
+            extras: const {
+              'subagent': {'parent': 'root'},
+            },
+          ),
+        ],
+        [
+          ChatMessage(
+            id: 'reply',
+            conversationId: 'child',
+            role: 'assistant',
+            promptTokens: 300,
+            completionTokens: 30,
+            requestUsages: const [
+              TokenUsage(promptTokens: 100, completionTokens: 10),
+              TokenUsage(promptTokens: 200, completionTokens: 20),
+            ],
+          ),
+        ],
+      );
+      await ledger.backfillFromMessages(['child']);
+      await ledger.backfillFromMessages(['child']);
+      final rows = await ledger.queryRequests(dayStart: null, dayEnd: null);
+      expect(rows, hasLength(2));
+      expect(rows.map((r) => r.purpose), everyElement(UsagePurpose.subagent));
+      expect(rows.map((r) => r.conversationTitle), everyElement('Parent'));
+    },
+  );
 
   test(
     'backfill estimates input for each total-only snapshot with explicit zeros',
@@ -650,6 +810,17 @@ void main() {
         {for (final row in rows) row.inputTokens: row.costMicros},
         {130000: 130000, 190000: 670000, 240000: null},
       );
+      const fixed = UsagePrice.perRequest(micros: 500000, currency: 'USD');
+      await ledger.reprice(
+        dayStart: null,
+        dayEnd: null,
+        priceOf: (_, _) => fixed,
+      );
+      final flat = await ledger.queryRequests(dayStart: null, dayEnd: null);
+      expect(
+        {for (final row in flat) row.inputTokens: row.costMicros},
+        {130000: 1000000, 190000: 1000000, 240000: null},
+      );
       await repository.deleteConversation('c1');
       await ledger.reprice(
         dayStart: null,
@@ -659,7 +830,7 @@ void main() {
       final orphaned = await ledger.queryRequests(dayStart: null, dayEnd: null);
       expect(
         orphaned.map((row) => row.costMicros),
-        rows.map((row) => row.costMicros),
+        flat.map((row) => row.costMicros),
       );
     },
   );

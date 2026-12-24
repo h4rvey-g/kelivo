@@ -363,7 +363,15 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String storageSpaceDeleteUploadsConfirmMessage(int count) {
-    return '$count öğe ve bunlarla ilişkili sohbet ek kopyaları silinsin mi? Bu ekler artık sohbet geçmişinde kullanılamayacak.';
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other:
+          'Seçili $count ek ve sohbet kopyaları silinsin mi? Etkilenen tüm sohbetler metinlerini koruyacak ve bu ekleri silinmiş olarak işaretleyecek. Diğer özelliklerin ihtiyaç duyduğu ekler korunacak.',
+      one:
+          'Seçili $count ek ve sohbet kopyaları silinsin mi? Etkilenen tüm sohbetler metinlerini koruyacak ve bu ekleri silinmiş olarak işaretleyecek. Diğer özelliklerin ihtiyaç duyduğu ekler korunacak.',
+    );
+    return '$_temp0';
   }
 
   @override
@@ -2716,6 +2724,12 @@ class AppLocalizationsTr extends AppLocalizations {
   String get messageMoreSheetRenderWebView => 'Web Görünümünde İşle';
 
   @override
+  String get messageMoreSheetRegenerateSpeech => 'Konuşmayı Yeniden Oluştur';
+
+  @override
+  String get ttsNoReadableText => 'Bu yanıtta sesli okunacak metin yok.';
+
+  @override
   String get messageMoreSheetNotImplemented => 'Henüz uygulanmadı';
 
   @override
@@ -4521,7 +4535,11 @@ class AppLocalizationsTr extends AppLocalizations {
   String get modelSpecFormMaxOutput => 'Maksimum çıktı';
 
   @override
-  String get modelSpecFormPricingSection => 'Fiyatlandırma / 1M';
+  String get modelSpecFormPricingSection => 'Fiyatlandırma';
+
+  @override
+  String get modelSpecFormPerRequestHint =>
+      'Her model isteği aynı ücrete tabidir. Araç kullanan bir yanıt birden fazla istek gerektirebilir.';
 
   @override
   String get modelSpecFormPricingInput => 'Girdi';
@@ -4803,6 +4821,10 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get providerSponsorSeanAiDescription =>
       '20 ücretsiz denemeyle hemen sohbet etmeye başlayın; kayıt veya API anahtarı gerekmez. Resmi web sitesindeki aylık planlar, kredi takibi olmadan sınırsız sohbet sunar. Kaydolun ve her gün giriş yaparak ücretsiz kredi kazanın. Rumeng (入梦), DeepSeek, Gemini ve Claude dahil popüler modeller; arkadaşlık, yaratıcı yazarlık ve günlük sohbet için kullanılabilir.';
+
+  @override
+  String get providerSponsorLaysoAiDescription =>
+      'Claude, GPT, Gemini, DeepSeek, Grok, Codex ve daha fazlası için tek bir API anahtarı kullanın. LAYSO AI, OpenAI API\'siyle tamamen uyumludur ve Kelivo ile diğer AI istemcilerine bağlanmak için akıllı yönlendirme kullanır. Abonelik olmadan kullandığınız kadar ödeyin. Seçili modeller resmi fiyatın %10\'undan daha ucuza gelir. Kaydolun ve 1🍪 kazanın. Bir arkadaşınız davetinizle kaydolduğunda her biriniz 1🍪 kazanır ve arkadaşınız her bakiye yüklediğinde komisyon kazanırsınız.';
 
   @override
   String get providerSponsorX6AiDescription =>
@@ -6252,6 +6274,13 @@ class AppLocalizationsTr extends AppLocalizations {
   String get displaySettingsPageChatFontSizeTitle => 'Sohbet Yazı Boyutu';
 
   @override
+  String get displaySettingsPageCodeFontSizeTitle => 'Kod Yazı Tipi Boyutu';
+
+  @override
+  String get displaySettingsPageCodeFontSizeFollow =>
+      'Sohbet boyutunu takip et';
+
+  @override
   String get displaySettingsPageAutoScrollEnableTitle =>
       'Otomatik olarak alta takip et';
 
@@ -6347,7 +6376,14 @@ class AppLocalizationsTr extends AppLocalizations {
   String get displaySettingsPageCodeFontTitle => 'Kod Yazı Tipi';
 
   @override
+  String get displaySettingsPageTerminalFontTitle => 'Terminal Yazı Tipi';
+
+  @override
   String get fontPickerChooseLocalFile => 'Yerel Dosya Seç';
+
+  @override
+  String get fontPickerImportFailed =>
+      'Bu yazı tipi uygulanamadı. Geçerli bir TTF veya OTF dosyası seçin.';
 
   @override
   String get desktopFontLoading => 'Yazı tipleri yükleniyor…';
@@ -6807,6 +6843,9 @@ class AppLocalizationsTr extends AppLocalizations {
   String get ttsServicesVolcengineApiKeyLabel => 'Doubao Konuşma API Anahtarı';
 
   @override
+  String get ttsServicesVolcengineApiKeyHint => 'Yalnızca X-Api-Key';
+
+  @override
   String ttsServicesVolcengineVoice(String voice) {
     String _temp0 = intl.Intl.selectLogic(voice, {
       'tuanzi': 'Tuanzi',
@@ -6956,6 +6995,14 @@ class AppLocalizationsTr extends AppLocalizations {
       'Oluşturulmuş ağ sesini TTS hizmetine yeniden istek göndermeden tekrar oynat.';
 
   @override
+  String get ttsSettingsRegenerateSpeechTitle =>
+      '“Konuşmayı Yeniden Oluştur”u Göster';
+
+  @override
+  String get ttsSettingsRegenerateSpeechDescription =>
+      'Bu eylemi asistan yanıtlarının menüsüne ekler. Konuşmayı yeniden oluşturmak TTS hizmetinden yeni ses ister ve ücretlere yol açabilir.';
+
+  @override
   String get ttsSettingsTextSelectionSection => 'Metin Seçimi';
 
   @override
@@ -7011,6 +7058,10 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get ttsFloatingReplayTooltip => 'Tekrar oynat';
+
+  @override
+  String get ttsFloatingInterrupted =>
+      'Sesli okuma durdu. Bu bölümden devam etmek için ‘Yeniden dene’ye dokunun.';
 
   @override
   String get ttsFloatingRewind15Tooltip => '15 saniye geri';
@@ -7583,6 +7634,48 @@ class AppLocalizationsTr extends AppLocalizations {
   @override
   String get assistantEditLocalToolCalendarCreateSubtitle =>
       'Onayınızla bu cihazda takvim etkinlikleri oluşturur, takvim izni gerektirir.';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateTitle => 'Etkinliği Düzenle';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateSubtitle =>
+      'Takvim erişimiyle tek seferlik etkinlikleri düzenleyin. Tam Erişim otomatik düzenlemelere izin verir.';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteTitle => 'Etkinliği Sil';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteSubtitle =>
+      'Takvim erişimiyle tek seferlik etkinlikleri silin. Her silmeyi siz onaylamalısınız.';
+
+  @override
+  String get calendarApprovalTitle => 'Başlık';
+
+  @override
+  String get calendarApprovalDescription => 'Notlar';
+
+  @override
+  String get calendarApprovalLocation => 'Konum';
+
+  @override
+  String get calendarApprovalStart => 'Başlangıç';
+
+  @override
+  String get calendarApprovalEnd => 'Bitiş';
+
+  @override
+  String get calendarApprovalAllDay => 'Tüm gün';
+
+  @override
+  String get calendarApprovalTimed => 'Belirli saatli';
+
+  @override
+  String get calendarApprovalReminders =>
+      'Hatırlatıcılar (başlangıçtan kaç dakika önce)';
+
+  @override
+  String get calendarApprovalEndExclusive => 'Bitiş tarihi hariç';
 
   @override
   String get assistantEditLocalToolLocationTitle => 'Mevcut Konum';
@@ -12838,6 +12931,13 @@ class AppLocalizationsTr extends AppLocalizations {
       'Mevcut görevleri tamamlamak için süre isteyin. Ek arka plan desteği için konumu veya sessiz sesi ayrıca etkinleştirin.';
 
   @override
+  String get backgroundContinuedProcessing => 'Arka planda devam eden işlem';
+
+  @override
+  String get backgroundContinuedProcessingDetail =>
+      'Uygulamadan ayrıldığınızda sohbetlerin ve araç çağrılarının çalışmaya devam etmesini iOS\'tan isteyin. Bunları sistem ilerleme kartından durdurabilirsiniz. Ne kadar süre çalışabileceklerine iOS karar verir.';
+
+  @override
   String get backgroundNotifications => 'Görev bildirimleri';
 
   @override
@@ -14297,6 +14397,24 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get markdownCodeLabel => 'Kod';
+
+  @override
+  String get markdownFullScreen => 'Tam ekran';
+
+  @override
+  String get markdownReaderRotate => 'Görünümü döndür';
+
+  @override
+  String get markdownReaderFitWidth => 'Genişliğe sığdır';
+
+  @override
+  String get markdownReaderZoomIn => 'Yakınlaştır';
+
+  @override
+  String get markdownReaderZoomOut => 'Uzaklaştır';
+
+  @override
+  String get markdownReaderActualSize => 'Gerçek boyut';
 
   @override
   String get markdownDetailsLabel => 'Ayrıntılar';
@@ -18217,18 +18335,28 @@ class AppLocalizationsTr extends AppLocalizations {
       'Bu görsel bu cihazdan silinsin mi? Aşağıda listelenen sohbetler mesajlarını koruyacak, ancak görsel artık görüntülenemeyecek veya gönderilemeyecek.';
 
   @override
-  String get storageAttachmentImageRetained =>
-      'Görsel korundu. Kullanımı değişti veya başka bir özellik tarafından hâlâ gerekli.';
+  String get storageAttachmentRetained =>
+      'Ek korundu. Kullanımı değişti veya başka bir özellik hâlâ ona ihtiyaç duyuyor.';
 
   @override
   String get storageAttachmentImageDeleted => 'Görsel silindi';
+
+  @override
+  String get storageAttachmentFileDeleted => 'Dosya silindi';
+
+  @override
+  String get storageAttachmentDeleting => 'Ekler siliniyor…';
+
+  @override
+  String get storageAttachmentFilesCleanupHint =>
+      'Silmek için dosyaları seçin, sohbet ekleri dahil. Kullanımdaki tüm dosyaları korumak için “Kullanılmayanları temizle”yi kullanın.';
 
   @override
   String get storageAttachmentImagesCleanupHint =>
       'Silmek için fotoğrafları seçin. Orijinal mesajı görüntülemek için fotoğrafın altındaki sohbet adına dokunun.';
 
   @override
-  String get storageImagesShowUsage => 'Kullanım ayrıntıları';
+  String get storageAttachmentShowUsage => 'Kullanım ayrıntıları';
 
   @override
   String storageImagesConfirmRemoval(int count, int chats) {
@@ -18249,19 +18377,39 @@ class AppLocalizationsTr extends AppLocalizations {
   }
 
   @override
-  String storageImagesKeptCount(int count) {
+  String storageFilesConfirmRemoval(int count, int chats) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: 'Seçili $count görsel korunacak.',
-      one: 'Seçili $count görsel korunacak.',
+      other: '$count yerel dosya silinsin mi?',
+      one: '$count yerel dosya silinsin mi?',
+    );
+    String _temp1 = intl.Intl.pluralLogic(
+      chats,
+      locale: localeName,
+      other:
+          '$chats sohbet dosya adlarını koruyacak ve “Dosya silindi” gösterecek.',
+      one:
+          '$chats sohbet dosya adlarını koruyacak ve “Dosya silindi” gösterecek.',
+      zero: 'Bu dosyaları hiçbir sohbet kullanmıyor.',
+    );
+    return '$_temp0 $_temp1';
+  }
+
+  @override
+  String storageAttachmentKeptCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: 'Seçili $count ek korunacak.',
+      one: 'Seçili $count ek korunacak.',
     );
     return '$_temp0';
   }
 
   @override
-  String get storageAttachmentImageCopiesPending =>
-      'Görsel silindi. Kelivo sohbet kopyalarını temizlemeyi yeniden deneyecek.';
+  String get storageAttachmentCopiesPending =>
+      'Ekler silindi. Kelivo sohbet kopyalarını temizlemeyi yeniden deneyecek.';
 
   @override
   String get storageAttachmentImageFrozen =>
@@ -19303,6 +19451,12 @@ class AppLocalizationsTr extends AppLocalizations {
   String get creationQuality => 'Kalite';
 
   @override
+  String get creationStandardQuality => 'Standart';
+
+  @override
+  String get creationHdQuality => 'HD';
+
+  @override
   String get creationLowQuality => 'Düşük';
 
   @override
@@ -19346,8 +19500,22 @@ class AppLocalizationsTr extends AppLocalizations {
       'Daha büyük gruplar birden çok isteğe bölünür ve tek bir grupta tutulur.';
 
   @override
+  String get creationSplitLayers => 'Katmanlara ayır';
+
+  @override
+  String get creationLayerCount => 'Hedef katman sayısı';
+
+  @override
+  String get creationLayerHelp =>
+      'Bir referans görseli ekleyin. Model tek bir istekte arka plan ve saydam PNG katmanları döndürür. Gerçek katman sayısı farklılık gösterebilir ve her katman ayrı ayrı ücretlendirilebilir.';
+
+  @override
+  String get creationLayerPrompt =>
+      'İsteğe bağlı: hangi öğelerin ayrılacağını açıklayın';
+
+  @override
   String get creationGeminiCountHelp =>
-      'Gemini, istenen sayıdan farklı sayıda görsel döndürebilir. Toplam sayıyı Oluşturma bölümünde seçin. Kelivo her seferinde bir görsel ister ve sonuçları gruplar.';
+      'Gemini bir seferde birden fazla görsel döndürebilir. Kelivo hepsini saklar ve seçilen toplam sayıya ulaştığında istek göndermeyi durdurur.';
 
   @override
   String get creationReferenceLimit => 'Referans görseller';
@@ -19827,6 +19995,10 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get creationLocalToolTitle => 'Görsel oluşturma';
+
+  @override
+  String get creationToolDefaultsHelp =>
+      'Bu varsayılanlar bu asistan ve görsel modeli için geçerlidir. Tek bir istek için farklı ayarlar istemek üzere sohbette belirtin.';
 
   @override
   String get creationLocalToolHelp =>
@@ -20417,6 +20589,9 @@ class AppLocalizationsTr extends AppLocalizations {
   String get appUpdateWhatsNew => 'Nelerin değiştiğini görün';
 
   @override
+  String get appUpdateNotesAction => 'Yenilikler';
+
+  @override
   String appUpdateNotes(String version) {
     return 'Kelivo $version sürümündeki yenilikler';
   }
@@ -20516,11 +20691,21 @@ class AppLocalizationsTr extends AppLocalizations {
   }
 
   @override
+  String get tokenUsageConversationTotals => 'Sohbet toplamları';
+
+  @override
   String get tokenUsageConversationCost => 'Sohbet toplamı';
 
   @override
   String get tokenUsagePricedConversationCost =>
       'Sohbet toplamı (yalnızca fiyatlandırılmış)';
+
+  @override
+  String get tokenUsagePricedCost => 'Maliyet (yalnızca fiyatlandırılmış)';
+
+  @override
+  String get tokenUsageShowConversationTokens =>
+      'Kullanım ayrıntılarında sohbet token\'larını göster';
 
   @override
   String get tokenUsageShowConversationCost =>
@@ -20914,7 +21099,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get appControlAskBody =>
-      'Silme, kimlik bilgilerini değiştirme, uç noktaları değiştirme, yerel MCP komutları, zamanlanmış görevler ve toplu düzenlemeler onay ister.';
+      'Silmeler, kimlik bilgilerini değiştirme, uç noktaları değiştirme, yerel MCP komutları, zamanlanmış görevler, daha yüksek alt görev limitleri ve toplu düzenlemeler onay ister.';
 
   @override
   String get appControlLimitsTitle => 'İzinlerinin dışında';
@@ -21021,6 +21206,14 @@ class AppLocalizationsTr extends AppLocalizations {
       'Değişiklik geri alındı, ancak sohbet güncellenen adımı kaydedemedi.';
 
   @override
+  String get toolApprovalFullAccessScope =>
+      'Takvim silmeleri hariç, ana sohbet ve alt görevlerindeki bekleyen istekleri onaylar.';
+
+  @override
+  String get appControlSubagentLimit =>
+      'Bu limiti yükseltmek tüm asistanları etkiler ve kullanım maliyetlerini artırabilir.';
+
+  @override
   String get subagentDelegation => 'Yetkilendirme';
 
   @override
@@ -21046,6 +21239,10 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get subagentRoster => 'Kullanılabilir alt asistanlar';
+
+  @override
+  String get subagentRosterEmpty =>
+      'Görev devretmek için en az bir alt asistan seçin.';
 
   @override
   String get subagentGeneral => 'Genel alt asistan';
@@ -21081,25 +21278,35 @@ class AppLocalizationsTr extends AppLocalizations {
   String get subagentConcurrency => 'Eşzamanlı alt görevler';
 
   @override
-  String get subagentRounds => 'Alt görev başına model isteği';
+  String get subagentRounds => 'Çalıştırma başına model isteği';
 
   @override
-  String get subagentModelChoices => 'Kullanılabilir modeller';
+  String get subagentRoundsHelp =>
+      'Çok turlu görevlerde son istek raporlamaya ayrılır. Sınıra ulaşıldığında ana asistan, görevi yeni bir istek bütçesiyle bir kez sürdürebilir.';
+
+  @override
+  String get subagentModelChoices => 'Model geçersiz kılmaları';
 
   @override
   String get subagentModelChoicesHelp =>
-      'Ana asistan, talebiniz üzerine favorileriniz arasından seçim yapabilir.';
+      'Ana asistan yalnızca burada seçtiğiniz modelleri belirtebilir. Burayı boş bırakırsanız, genel alt asistanlar geçerli sohbet modelini kullanır ve diğer asistanlar kendi varsayılanlarını kullanır.';
 
   @override
   String subagentModelChoicesCount(int count) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count favori',
-      one: '1 favori',
+      other: '$count seçili',
+      zero: 'Hiçbiri',
     );
     return '$_temp0';
   }
+
+  @override
+  String get modelSelectSheetClearSelection => 'Temizle';
+
+  @override
+  String get modelSelectSheetSelected => 'Seçili';
 
   @override
   String get subagentPlanning => 'Görev bölünüyor';
@@ -21154,7 +21361,7 @@ class AppLocalizationsTr extends AppLocalizations {
   String get subagentStop => 'Alt görevi durdur';
 
   @override
-  String get subagentContinue => 'Alt göreve devam et';
+  String get subagentContinue => 'Devam et ve ana asistana rapor ver';
 
   @override
   String get subagentFollowUp => 'Takip sorusu sor';
@@ -21197,7 +21404,7 @@ class AppLocalizationsTr extends AppLocalizations {
 
   @override
   String get subagentContinuePrompt =>
-      'Atanan görevi mevcut çalışmadan devam ettir ve sonucunu bildir.';
+      'Atanan göreve mevcut çalışmadan devam et ve sonucunu döndür.';
 
   @override
   String get subagentUsagePurpose => 'Alt görev';

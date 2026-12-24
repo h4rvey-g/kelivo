@@ -1894,6 +1894,7 @@ class _HomePageState extends State<HomePage>
         _controller.scrollCtrl.handleUserScrollIntent();
       },
       chatFontScale: settings.chatFontScale,
+      codeFontSize: settings.codeFontSize,
       collapseThinking: settings.autoCollapseThinking,
       collapseThinkingSteps: settings.collapseThinkingSteps,
       showThinkingCards: settings.showThinkingCards,
@@ -1962,7 +1963,7 @@ class _HomePageState extends State<HomePage>
         messageIndex: index,
         messageList: messages,
       ),
-      onSpeakMessage: (message) => _controller.speakMessage(message),
+      onSpeakMessage: _controller.speakMessage,
       onSuggestionTap: (suggestion) => _controller.sendSuggestion(suggestion),
       onRecoveredAskUserAnswer: (message, part, result) =>
           _controller.submitRecoveredAskUserAnswer(message, part, result),

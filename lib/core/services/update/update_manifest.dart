@@ -156,6 +156,9 @@ class UpdateManifest {
   final DateTime date;
   final Map<String, List<UpdateNoteSection>> notes;
 
+  List<UpdateNoteSection> notesFor(String languageCode) =>
+      notes[languageCode == 'zh' ? 'zh' : 'en']!;
+
   static final _versionPattern = RegExp(r'^\d{1,8}(?:\.\d{1,8}){0,2}$');
   static int compareVersions(String first, String second) {
     List<int> parts(String version) {
@@ -249,6 +252,11 @@ class UpdateManifest {
 
   Uri get releasePage =>
       Uri.https('github.com', '/$repository/releases/tag/$_tag');
+
+  // Without a cached manifest, the GitHub tag may be bare or v-prefixed.
+  static Uri findRelease(String version) =>
+      Uri.https('github.com', '/$repository/releases', {'q': version});
+
   List<Uri> packageUrls(UpdatePlatform platform) {
     final name = filename(platform);
     if (name == null) return const [];

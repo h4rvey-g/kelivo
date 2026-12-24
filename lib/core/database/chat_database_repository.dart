@@ -60,6 +60,7 @@ import '../../utils/kelivo_file_uri.dart';
 import '../models/memory_entry.dart';
 import '../models/user_profile_field.dart';
 import 'app_database.dart';
+import 'attachment_lookup_index.dart';
 import 'media_repository.dart';
 import 'usage_ledger_repository.dart';
 import 'empty_database_recovery_guard.dart';
@@ -486,6 +487,9 @@ class ChatDatabaseRepository {
       database.execute('PRAGMA foreign_keys = OFF;');
       database.execute('BEGIN IMMEDIATE;');
       try {
+        for (final sql in AttachmentLookupIndex.discardStatements) {
+          database.execute(sql);
+        }
         for (final sql in MessageTimelineIndex.discardStatements) {
           database.execute(sql);
         }
@@ -1047,6 +1051,9 @@ class ChatDatabaseRepository {
       }
       database.execute('BEGIN IMMEDIATE;');
       try {
+        for (final sql in AttachmentLookupIndex.discardStatements) {
+          database.execute(sql);
+        }
         for (final sql in MessageTimelineIndex.discardStatements) {
           database.execute(sql);
         }
@@ -6818,17 +6825,36 @@ WHERE g.conversation_id=? AND g.anchor_order>?
               WHERE id=?""",
               [parent, origin, origin, targetId],
             );
-            if (remapWholeConversation) {
+            if (remapWholeConversation || parent != sourceParent) {
               final row = await _db
                   .customSelect(
-                    r"SELECT json_extract(extras_json,'$.subagent.lastMessage') AS id FROM conversation_rows WHERE id=?",
+                    r"""SELECT json_extract(extras_json,'$.subagent.lastMessage') AS lastMessage,
+                      json_extract(extras_json,'$.subagent.originalReport.lastMessage') AS original,
+                      json_extract(extras_json,'$.subagent.resumeReport.lastMessage') AS resumed,
+                      json_extract(extras_json,'$.subagent.resume.message') AS anchor
+                    FROM conversation_rows WHERE id=?""",
                     variables: [Variable<String>(targetId)],
                   )
                   .getSingle();
-              if (messageIdMap[row.data['id']] case final String last) {
+              for (final (key, path) in const [
+                ('lastMessage', r'$.subagent.lastMessage'),
+                ('original', r'$.subagent.originalReport.lastMessage'),
+                ('resumed', r'$.subagent.resumeReport.lastMessage'),
+              ]) {
+                final last = messageIdMap[row.data[key]];
+                if (last == null || last == row.data[key]) continue;
                 await _db.customStatement(
-                  r"UPDATE conversation_rows SET extras_json=json_set(extras_json,'$.subagent.lastMessage',?) WHERE id=?",
-                  [last, targetId],
+                  'UPDATE conversation_rows SET extras_json=json_set(extras_json,?,?) WHERE id=?',
+                  [path, last, targetId],
+                );
+              }
+              if (mappedIds[row.data['anchor']] case final String anchor) {
+                await _db.customStatement(
+                  r"""UPDATE conversation_rows SET extras_json=json_set(extras_json,
+                    '$.subagent.resume.message',?,
+                    '$.subagent.resume.group',(SELECT COALESCE(group_id,id) FROM message_rows WHERE id=?))
+                    WHERE id=?""",
+                  [anchor, anchor, targetId],
                 );
               }
             }

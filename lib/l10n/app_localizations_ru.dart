@@ -367,7 +367,15 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String storageSpaceDeleteUploadsConfirmMessage(int count) {
-    return 'Удалить элементы ($count) и связанные с ними копии вложений бесед? Эти вложения станут недоступны в истории чатов.';
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count выбранных вложения',
+      many: '$count выбранных вложений',
+      few: '$count выбранных вложения',
+      one: '$count выбранное вложение',
+    );
+    return 'Удалить $_temp0 и их копии в чатах? Все затронутые чаты сохранят текст и отметят эти вложения как удалённые. Вложения, нужные другим функциям, будут сохранены.';
   }
 
   @override
@@ -2742,6 +2750,12 @@ class AppLocalizationsRu extends AppLocalizations {
   String get messageMoreSheetRenderWebView => 'Отобразить веб-представление';
 
   @override
+  String get messageMoreSheetRegenerateSpeech => 'Создать речь заново';
+
+  @override
+  String get ttsNoReadableText => 'В этом ответе нет текста для озвучивания.';
+
+  @override
   String get messageMoreSheetNotImplemented => 'Пока не реализовано';
 
   @override
@@ -4550,7 +4564,11 @@ class AppLocalizationsRu extends AppLocalizations {
   String get modelSpecFormMaxOutput => 'Макс. вывод';
 
   @override
-  String get modelSpecFormPricingSection => 'Цены / 1M';
+  String get modelSpecFormPricingSection => 'Цены';
+
+  @override
+  String get modelSpecFormPerRequestHint =>
+      'Каждый запрос к модели стоит одинаково. Ответ с использованием инструментов может потребовать нескольких запросов.';
 
   @override
   String get modelSpecFormPricingInput => 'Ввод';
@@ -4832,6 +4850,10 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get providerSponsorSeanAiDescription =>
       'Начните общаться сразу: 20 бесплатных попыток, без регистрации и API-ключа. Месячные тарифы на официальном сайте предлагают неограниченные чаты без учёта кредитов. Зарегистрируйтесь и отмечайтесь ежедневно, чтобы получать бесплатные кредиты. Доступны популярные модели, включая Rumeng (入梦), DeepSeek, Gemini и Claude, для общения, творческого письма и повседневных бесед.';
+
+  @override
+  String get providerSponsorLaysoAiDescription =>
+      'Один API-ключ для Claude, GPT, Gemini, DeepSeek, Grok, Codex и других. LAYSO AI полностью совместим с OpenAI API и использует умную маршрутизацию для подключения к Kelivo и другим AI-клиентам. Оплата по мере использования без подписки. Некоторые модели стоят менее 10% официальной цены. Зарегистрируйтесь и получите 1🍪. Когда друг регистрируется по вашей ссылке-приглашению, вы оба получаете по 1🍪, а вы получаете комиссию с каждого его пополнения.';
 
   @override
   String get providerSponsorX6AiDescription =>
@@ -6290,6 +6312,12 @@ class AppLocalizationsRu extends AppLocalizations {
   String get displaySettingsPageChatFontSizeTitle => 'Размер шрифта чата';
 
   @override
+  String get displaySettingsPageCodeFontSizeTitle => 'Размер шрифта кода';
+
+  @override
+  String get displaySettingsPageCodeFontSizeFollow => 'Как в чате';
+
+  @override
   String get displaySettingsPageAutoScrollEnableTitle => 'Автопрокрутка вниз';
 
   @override
@@ -6383,7 +6411,14 @@ class AppLocalizationsRu extends AppLocalizations {
   String get displaySettingsPageCodeFontTitle => 'Шрифт кода';
 
   @override
+  String get displaySettingsPageTerminalFontTitle => 'Шрифт терминала';
+
+  @override
   String get fontPickerChooseLocalFile => 'Выбрать локальный файл';
+
+  @override
+  String get fontPickerImportFailed =>
+      'Не удалось применить этот шрифт. Выберите допустимый файл TTF или OTF.';
 
   @override
   String get desktopFontLoading => 'Загрузка шрифтов…';
@@ -6848,6 +6883,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get ttsServicesVolcengineApiKeyLabel => 'API-ключ Doubao Speech';
 
   @override
+  String get ttsServicesVolcengineApiKeyHint => 'Только X-Api-Key';
+
+  @override
   String ttsServicesVolcengineVoice(String voice) {
     String _temp0 = intl.Intl.selectLogic(voice, {
       'tuanzi': 'Туаньцзы',
@@ -6998,6 +7036,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Повторно воспроизводить созданное сетевое аудио без нового запроса к сервису TTS.';
 
   @override
+  String get ttsSettingsRegenerateSpeechTitle =>
+      'Показывать «Создать речь заново»';
+
+  @override
+  String get ttsSettingsRegenerateSpeechDescription =>
+      'Добавляет это действие в меню ответов ассистента. При создании речи заново выполняется новый запрос к сервису TTS, что может повлечь расходы.';
+
+  @override
   String get ttsSettingsTextSelectionSection => 'Выбор текста';
 
   @override
@@ -7053,6 +7099,10 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get ttsFloatingReplayTooltip => 'Повторить';
+
+  @override
+  String get ttsFloatingInterrupted =>
+      'Чтение вслух остановлено. Нажмите «Повторить», чтобы продолжить с этого раздела.';
 
   @override
   String get ttsFloatingRewind15Tooltip => 'Назад на 15 секунд';
@@ -7631,6 +7681,47 @@ class AppLocalizationsRu extends AppLocalizations {
   @override
   String get assistantEditLocalToolCalendarCreateSubtitle =>
       'Создание событий календаря на этом устройстве после вашего подтверждения, требуется разрешение на календарь.';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateTitle => 'Изменить событие';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateSubtitle =>
+      'Изменение разовых событий при доступе к календарю. Полный доступ позволяет изменять автоматически.';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteTitle => 'Удалить событие';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteSubtitle =>
+      'Удаление разовых событий при доступе к календарю. Каждое удаление требует вашего подтверждения.';
+
+  @override
+  String get calendarApprovalTitle => 'Название';
+
+  @override
+  String get calendarApprovalDescription => 'Заметки';
+
+  @override
+  String get calendarApprovalLocation => 'Место';
+
+  @override
+  String get calendarApprovalStart => 'Начало';
+
+  @override
+  String get calendarApprovalEnd => 'Окончание';
+
+  @override
+  String get calendarApprovalAllDay => 'Весь день';
+
+  @override
+  String get calendarApprovalTimed => 'С указанием времени';
+
+  @override
+  String get calendarApprovalReminders => 'Напоминания (минут до начала)';
+
+  @override
+  String get calendarApprovalEndExclusive => 'Дата окончания не включается';
 
   @override
   String get assistantEditLocalToolLocationTitle => 'Текущее местоположение';
@@ -12943,6 +13034,13 @@ class AppLocalizationsRu extends AppLocalizations {
       'Запрашивать время для завершения текущих задач. Для дополнительной поддержки в фоне отдельно включите геолокацию или беззвучное аудио.';
 
   @override
+  String get backgroundContinuedProcessing => 'Продолжение обработки в фоне';
+
+  @override
+  String get backgroundContinuedProcessingDetail =>
+      'Разрешить iOS продолжать чаты и вызовы инструментов после выхода из приложения. Остановить их можно на системной карточке прогресса. Длительность работы определяет iOS.';
+
+  @override
   String get backgroundNotifications => 'Уведомления о задачах';
 
   @override
@@ -14418,6 +14516,24 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get markdownCodeLabel => 'Код';
+
+  @override
+  String get markdownFullScreen => 'На весь экран';
+
+  @override
+  String get markdownReaderRotate => 'Повернуть вид';
+
+  @override
+  String get markdownReaderFitWidth => 'По ширине';
+
+  @override
+  String get markdownReaderZoomIn => 'Увеличить';
+
+  @override
+  String get markdownReaderZoomOut => 'Уменьшить';
+
+  @override
+  String get markdownReaderActualSize => 'Фактический размер';
 
   @override
   String get markdownDetailsLabel => 'Подробности';
@@ -18433,18 +18549,28 @@ class AppLocalizationsRu extends AppLocalizations {
       'Удалить это изображение с данного устройства? В перечисленных ниже чатах сообщения сохранятся, но изображение больше нельзя будет просмотреть или отправить.';
 
   @override
-  String get storageAttachmentImageRetained =>
-      'Изображение сохранено. Его использование изменилось, или оно всё ещё нужно другой функции.';
+  String get storageAttachmentRetained =>
+      'Вложение сохранено. Его использование изменилось, или оно всё ещё нужно другой функции.';
 
   @override
   String get storageAttachmentImageDeleted => 'Изображение удалено';
+
+  @override
+  String get storageAttachmentFileDeleted => 'Файл удалён';
+
+  @override
+  String get storageAttachmentDeleting => 'Удаление вложений…';
+
+  @override
+  String get storageAttachmentFilesCleanupHint =>
+      'Выберите файлы для удаления, включая вложения из чатов. Нажмите «Очистить неиспользуемые», чтобы сохранить все используемые файлы.';
 
   @override
   String get storageAttachmentImagesCleanupHint =>
       'Выберите фото для удаления. Нажмите на название чата под фото, чтобы открыть исходное сообщение.';
 
   @override
-  String get storageImagesShowUsage => 'Сведения об использовании';
+  String get storageAttachmentShowUsage => 'Сведения об использовании';
 
   @override
   String storageImagesConfirmRemoval(int count, int chats) {
@@ -18473,21 +18599,43 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
-  String storageImagesKeptCount(int count) {
+  String storageFilesConfirmRemoval(int count, int chats) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count выбранного изображения будут сохранены.',
-      many: '$count выбранных изображений будут сохранены.',
-      few: '$count выбранных изображения будут сохранены.',
-      one: '$count выбранное изображение будет сохранено.',
+      other: '$count локальных файла',
+      many: '$count локальных файлов',
+      few: '$count локальных файла',
+      one: '$count локальный файл',
+    );
+    String _temp1 = intl.Intl.pluralLogic(
+      chats,
+      locale: localeName,
+      other: '$chats чата сохранят имена файлов и покажут «Файл удалён».',
+      many: '$chats чатов сохранят имена файлов и покажут «Файл удалён».',
+      few: '$chats чата сохранят имена файлов и покажут «Файл удалён».',
+      one: '$chats чат сохранит имена файлов и покажет «Файл удалён».',
+      zero: 'Эти файлы не используются в чатах.',
+    );
+    return 'Удалить $_temp0? $_temp1';
+  }
+
+  @override
+  String storageAttachmentKeptCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count выбранных вложения будут сохранены.',
+      many: '$count выбранных вложений будут сохранены.',
+      few: '$count выбранных вложения будут сохранены.',
+      one: '$count выбранное вложение будет сохранено.',
     );
     return '$_temp0';
   }
 
   @override
-  String get storageAttachmentImageCopiesPending =>
-      'Изображение удалено. Kelivo повторит попытку очистки его копий в чате.';
+  String get storageAttachmentCopiesPending =>
+      'Вложения удалены. Kelivo повторит попытку очистки их копий в чатах.';
 
   @override
   String get storageAttachmentImageFrozen =>
@@ -19561,6 +19709,12 @@ class AppLocalizationsRu extends AppLocalizations {
   String get creationQuality => 'Качество';
 
   @override
+  String get creationStandardQuality => 'Стандартное';
+
+  @override
+  String get creationHdQuality => 'HD';
+
+  @override
   String get creationLowQuality => 'Низкое';
 
   @override
@@ -19604,8 +19758,22 @@ class AppLocalizationsRu extends AppLocalizations {
       'Большие пакеты разбиваются на несколько запросов и объединяются в одну группу.';
 
   @override
+  String get creationSplitLayers => 'Разделить на слои';
+
+  @override
+  String get creationLayerCount => 'Целевое число слоёв';
+
+  @override
+  String get creationLayerHelp =>
+      'Добавьте одно референсное изображение. Модель вернёт фон и прозрачные PNG-слои за один запрос. Фактическое число слоёв может отличаться, и каждый слой может тарифицироваться отдельно.';
+
+  @override
+  String get creationLayerPrompt =>
+      'Необязательно: опишите, какие элементы нужно разделить';
+
+  @override
   String get creationGeminiCountHelp =>
-      'Gemini может вернуть не то количество изображений, которое было запрошено. Выберите общее количество в разделе «Создание». Kelivo запрашивает по одному изображению за раз и группирует результаты.';
+      'Gemini может вернуть несколько изображений сразу. Kelivo сохраняет их все и прекращает отправлять запросы, как только достигает выбранного общего количества.';
 
   @override
   String get creationReferenceLimit => 'Референсные изображения';
@@ -20093,6 +20261,10 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get creationLocalToolTitle => 'Генерация изображений';
+
+  @override
+  String get creationToolDefaultsHelp =>
+      'Эти значения по умолчанию применяются к этому ассистенту и модели изображений. Чтобы переопределить их для одного запроса, укажите другие настройки в чате.';
 
   @override
   String get creationLocalToolHelp =>
@@ -20698,6 +20870,9 @@ class AppLocalizationsRu extends AppLocalizations {
   String get appUpdateWhatsNew => 'Что изменилось';
 
   @override
+  String get appUpdateNotesAction => 'Что нового';
+
+  @override
   String appUpdateNotes(String version) {
     return 'Что нового в Kelivo $version';
   }
@@ -20797,11 +20972,21 @@ class AppLocalizationsRu extends AppLocalizations {
   }
 
   @override
+  String get tokenUsageConversationTotals => 'Итого по чату';
+
+  @override
   String get tokenUsageConversationCost => 'Итого по чату';
 
   @override
   String get tokenUsagePricedConversationCost =>
       'Итого по чату (только с ценой)';
+
+  @override
+  String get tokenUsagePricedCost => 'Стоимость (только с ценой)';
+
+  @override
+  String get tokenUsageShowConversationTokens =>
+      'Показывать токены чата в деталях использования';
 
   @override
   String get tokenUsageShowConversationCost =>
@@ -21210,7 +21395,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get appControlAskBody =>
-      'Удаление, замена учётных данных, смена адресов, локальные команды MCP, запланированные задачи и массовые изменения требуют подтверждения.';
+      'Удаление, замена учётных данных, изменение адресов, локальные команды MCP, запланированные задачи, повышение лимитов подзадач и массовые изменения требуют подтверждения.';
 
   @override
   String get appControlLimitsTitle => 'Вне его разрешений';
@@ -21322,6 +21507,14 @@ class AppLocalizationsRu extends AppLocalizations {
       'Изменение отменено, но чат не смог сохранить обновлённое состояние этого шага.';
 
   @override
+  String get toolApprovalFullAccessScope =>
+      'Одобряет ожидающие запросы в родительском чате и его подзадачах, кроме удаления событий календаря.';
+
+  @override
+  String get appControlSubagentLimit =>
+      'Повышение этого лимита влияет на всех ассистентов и может увеличить расходы на использование.';
+
+  @override
   String get subagentDelegation => 'Делегирование';
 
   @override
@@ -21347,6 +21540,10 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get subagentRoster => 'Доступные субагенты';
+
+  @override
+  String get subagentRosterEmpty =>
+      'Выберите хотя бы одного субагента для делегирования задач.';
 
   @override
   String get subagentGeneral => 'Универсальный субагент';
@@ -21384,27 +21581,38 @@ class AppLocalizationsRu extends AppLocalizations {
   String get subagentConcurrency => 'Одновременные подзадачи';
 
   @override
-  String get subagentRounds => 'Запросов к модели на подзадачу';
+  String get subagentRounds => 'Запросов модели за запуск';
 
   @override
-  String get subagentModelChoices => 'Доступные модели';
+  String get subagentRoundsHelp =>
+      'В многораундовых задачах последний запрос зарезервирован для отчёта. При достижении лимита главный ассистент может один раз продолжить задачу с новым лимитом запросов.';
+
+  @override
+  String get subagentModelChoices => 'Переопределения моделей';
 
   @override
   String get subagentModelChoicesHelp =>
-      'Основной ассистент может выбрать из ваших избранных по запросу.';
+      'Родительский ассистент может указывать только те модели, которые вы выбрали здесь. Если оставить поле пустым, общие субагенты используют текущую модель чата, а другие ассистенты — свои модели по умолчанию.';
 
   @override
   String subagentModelChoicesCount(int count) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count избранных',
-      many: '$count избранных',
-      few: '$count избранные',
-      one: '$count избранная',
+      other: '$count выбрано',
+      many: '$count выбрано',
+      few: '$count выбрано',
+      one: '$count выбрана',
+      zero: 'Не выбрано',
     );
     return '$_temp0';
   }
+
+  @override
+  String get modelSelectSheetClearSelection => 'Очистить';
+
+  @override
+  String get modelSelectSheetSelected => 'Выбрано';
 
   @override
   String get subagentPlanning => 'Разделение задачи';
@@ -21463,7 +21671,7 @@ class AppLocalizationsRu extends AppLocalizations {
   String get subagentStop => 'Остановить подзадачу';
 
   @override
-  String get subagentContinue => 'Продолжить подзадачу';
+  String get subagentContinue => 'Продолжить и отчитаться главному ассистенту';
 
   @override
   String get subagentFollowUp => 'Задать уточняющий вопрос';
@@ -21508,7 +21716,7 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get subagentContinuePrompt =>
-      'Продолжи поставленную задачу с учётом уже проделанной работы и верни свой вывод.';
+      'Продолжи назначенную задачу с текущего места и верни свой вывод.';
 
   @override
   String get subagentUsagePurpose => 'Подзадача';

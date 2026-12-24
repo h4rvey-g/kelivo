@@ -63,7 +63,9 @@ class _DisplaySettingsBody extends StatelessWidget {
                   _RowDivider(),
                   _AppLanguageRow(),
                   _RowDivider(),
-                  _ChatFontSizeRow(),
+                  _FontSizeRow(),
+                  _RowDivider(),
+                  _FontSizeRow(code: true),
                 ],
               ),
               const SizedBox(height: 16),
@@ -1794,19 +1796,23 @@ class _LanguageDropdownItemState extends State<_LanguageDropdownItem> {
   }
 }
 
-class _ChatFontSizeRow extends StatefulWidget {
-  const _ChatFontSizeRow();
+class _FontSizeRow extends StatefulWidget {
+  const _FontSizeRow({this.code = false});
+  final bool code;
+
   @override
-  State<_ChatFontSizeRow> createState() => _ChatFontSizeRowState();
+  State<_FontSizeRow> createState() => _FontSizeRowState();
 }
 
-class _ChatFontSizeRowState extends State<_ChatFontSizeRow> {
-  late final TextEditingController _controller;
-  @override
-  void initState() {
-    super.initState();
-    final scale = context.read<SettingsProvider>().chatFontScale;
-    _controller = TextEditingController(text: '${(scale * 100).round()}');
+class _FontSizeRowState extends State<_FontSizeRow> {
+  late final _controller = TextEditingController(
+    text: _value(context.read<SettingsProvider>()),
+  );
+
+  String _value(SettingsProvider settings) {
+    if (!widget.code) return formatFontSize(settings.chatFontScale * 100);
+    final size = settings.codeFontSize;
+    return size == null ? '' : formatFontSize(size);
   }
 
   @override
@@ -1816,27 +1822,40 @@ class _ChatFontSizeRowState extends State<_ChatFontSizeRow> {
   }
 
   void _commit(String text) {
-    final v = text.trim();
-    final n = double.tryParse(v);
-    if (n == null) return;
-    final clamped = (n / 100.0).clamp(0.5, 1.5);
-    context.read<SettingsProvider>().setChatFontScale(clamped);
-    _controller.text = '${(clamped * 100).round()}';
+    final settings = context.read<SettingsProvider>();
+    final n = parseFontSize(text);
+    if (widget.code && (n != null || text.isEmpty)) {
+      settings.setCodeFontSize(n);
+    } else if (!widget.code && n != null) {
+      settings.setChatFontScale(n / 100);
+    }
+    _controller.text = _value(settings);
   }
 
   @override
   Widget build(BuildContext context) {
     final l10n = AppLocalizations.of(context)!;
+    final follow = l10n.displaySettingsPageCodeFontSizeFollow;
+    final hasOverride =
+        widget.code &&
+        context.select<SettingsProvider, bool>((s) => s.codeFontSize != null);
     return _LabeledRow(
-      label: l10n.displaySettingsPageChatFontSizeTitle,
+      label: widget.code
+          ? l10n.displaySettingsPageCodeFontSizeTitle
+          : l10n.displaySettingsPageChatFontSizeTitle,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           IntrinsicWidth(
             child: ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 36, maxWidth: 72),
+              constraints: BoxConstraints(
+                minWidth: 64,
+                maxWidth: widget.code && !hasOverride ? 260 : 100,
+              ),
               child: _BorderInput(
                 controller: _controller,
+                decimal: true,
+                hintText: widget.code && !hasOverride ? follow : null,
                 onSubmitted: _commit,
                 onFocusLost: _commit,
               ),
@@ -1844,7 +1863,7 @@ class _ChatFontSizeRowState extends State<_ChatFontSizeRow> {
           ),
           const SizedBox(width: 8),
           Text(
-            '%',
+            widget.code ? 'px' : '%',
             style: TextStyle(
               color: Theme.of(
                 context,
@@ -1853,6 +1872,16 @@ class _ChatFontSizeRowState extends State<_ChatFontSizeRow> {
               decoration: TextDecoration.none,
             ),
           ),
+          if (hasOverride) ...[
+            const SizedBox(width: 8),
+            Tooltip(
+              message: follow,
+              child: _IconBtn(
+                icon: lucide.Lucide.RotateCcw,
+                onTap: () => _commit(''),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -1864,7 +1893,11 @@ class _BorderInput extends StatefulWidget {
     required this.controller,
     required this.onSubmitted,
     required this.onFocusLost,
+    this.decimal = false,
+    this.hintText,
   });
+  final bool decimal;
+  final String? hintText;
   final TextEditingController controller;
   final ValueChanged<String> onSubmitted;
   final ValueChanged<String> onFocusLost;
@@ -1921,9 +1954,14 @@ class _BorderInputState extends State<_BorderInput> {
         controller: widget.controller,
         focusNode: _focus,
         textAlign: TextAlign.center,
-        keyboardType: TextInputType.number,
-        inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+        keyboardType: TextInputType.numberWithOptions(decimal: widget.decimal),
+        inputFormatters: [
+          widget.decimal
+              ? fontSizeInputFormatter
+              : FilteringTextInputFormatter.digitsOnly,
+        ],
         decoration: InputDecoration(
+          hintText: widget.hintText,
           isDense: true,
           filled: true,
           fillColor: context.appColors.surfaceCard,
@@ -1985,7 +2023,10 @@ class _DesktopAppFontRow extends StatelessWidget {
             message: l10n.googleFontsTitle,
             child: _IconBtn(
               icon: lucide.Lucide.Download,
-              onTap: () => showGoogleFontsPicker(context, forCode: false),
+              onTap: () => showGoogleFontsPicker(
+                context,
+                applyFont: settingsProvider.setAppFontFromLocal,
+              ),
             ),
           ),
           const SizedBox(width: 8),
@@ -2042,7 +2083,10 @@ class _DesktopCodeFontRow extends StatelessWidget {
             message: l10n.googleFontsTitle,
             child: _IconBtn(
               icon: lucide.Lucide.Download,
-              onTap: () => showGoogleFontsPicker(context, forCode: true),
+              onTap: () => showGoogleFontsPicker(
+                context,
+                applyFont: settingsProvider.setCodeFontFromLocal,
+              ),
             ),
           ),
           const SizedBox(width: 8),

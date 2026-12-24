@@ -171,14 +171,14 @@
   "storageSpaceClearLegacyChatDataConfirmMessage": "Clear the retained old chat files? Your current SQLite chat records will remain available.",
   "storageSpaceViewLogsButton": "View Logs",
   "storageSpaceDeleteConfirmTitle": "Confirm deletion",
-  "storageSpaceDeleteUploadsConfirmMessage": "Delete {count} items and their associated conversation attachment copies? These attachments will no longer be available in chat history.",
+  "storageSpaceDeleteUploadsConfirmMessage": "Delete {count, plural, one{{count} selected attachment} other{{count} selected attachments}} and their chat copies? All affected chats will keep their text and mark these attachments as deleted. Attachments needed by other features will be kept.",
   "@storageSpaceDeleteUploadsConfirmMessage": {
+    "description": "Confirmation when usage details are off in Storage Space. count is the number selected, including protected items. Warn that deletion affects all conversations using these local images or files. Keep the number in all plural forms.",
     "placeholders": {
       "count": {
         "type": "int"
       }
-    },
-    "description": "Confirmation dialog body before deleting {count} selected uploads and their conversation attachment copies, warning they'll be unavailable in chat history."
+    }
   },
   "storageSpaceDeletedUploadsDone": "Deleted {count} items",
   "@storageSpaceDeletedUploadsDone": {
@@ -1337,6 +1337,8 @@
   "messageMoreSheetTitle": "More Actions",
   "messageMoreSheetSelectCopy": "Select & Copy",
   "messageMoreSheetRenderWebView": "Render Web View",
+  "messageMoreSheetRegenerateSpeech": "Regenerate Speech",
+  "ttsNoReadableText": "There’s no text to read aloud in this reply.",
   "messageMoreSheetNotImplemented": "Not yet implemented",
   "messageMoreSheetEdit": "Edit",
   "messageMoreSheetShare": "Share",
@@ -2290,7 +2292,11 @@
   "modelSpecFormLimitsPricingSection": "Limits & pricing",
   "modelSpecFormContextWindow": "Context window",
   "modelSpecFormMaxOutput": "Max output",
-  "modelSpecFormPricingSection": "Pricing / 1M",
+  "modelSpecFormPricingSection": "Pricing",
+  "modelSpecFormPerRequestHint": "Each model request costs the same. A reply that uses tools may require several requests.",
+  "@modelSpecFormPerRequestHint": {
+    "description": "Help below per-request pricing in the model editor. The fixed price applies to each call to the model, including follow-up requests after tool results."
+  },
   "modelSpecFormPricingInput": "Input",
   "modelSpecFormPricingOutput": "Output",
   "modelSpecFormPricingCacheRead": "Cache read",
@@ -2522,6 +2528,7 @@
   "providerDetailPageNameLabel": "Name",
   "providerDetailPageApiKeyHint": "Leave empty to use default",
   "providerSponsorSeanAiDescription": "Start chatting right away with 20 free trials, no signup or API key required. Monthly plans on the official website offer unlimited chats without tracking credits. Sign up and check in daily to earn free credits. Popular models including Rumeng (入梦), DeepSeek, Gemini, and Claude are available for companionship, creative writing, and everyday chat.",
+  "providerSponsorLaysoAiDescription": "Use one API key for Claude, GPT, Gemini, DeepSeek, Grok, Codex, and more. LAYSO AI is fully compatible with the OpenAI API and uses smart routing to connect to Kelivo and other AI clients. Pay as you go without a subscription. Select models cost less than 10% of the official price. Sign up to get 1🍪. When a friend signs up through your invite, you each get 1🍪, and you earn a commission every time they top up.",
   "providerSponsorX6AiDescription": "One API key for Claude, GPT, Gemini, DeepSeek, Grok and more, fully OpenAI-compatible. Plans start at just $5 a month, about 1 RMB a day. Clients for Windows, Mac, Android, iPhone, and HarmonyOS — zero setup, works out of the box, beginner-friendly. Sign up and get 20% off your first top-up.",
   "providerSponsorMumuApiDescription": "Mumu API offers direct, stable access to genuine GPT, Claude, Gemini, and other leading models, with transparent 1:1 credit conversion and no conversation storage.\nEnter kelivo to claim exclusive limited-time credits!",
   "providerSponsorXinyunDescription": "芯云 self-hosts models for AI emotional companionship. Its most empathetic model, deepseek v3.2-wj, outperforms Gemini at emotional companionship.",
@@ -3289,6 +3296,14 @@
   "desktopDisplaySettingsTopicPositionRight": "Right",
   "displaySettingsPageNewChatOnLaunchSubtitle": "Automatically create a new chat on launch",
   "displaySettingsPageChatFontSizeTitle": "Chat Font Size",
+  "displaySettingsPageCodeFontSizeTitle": "Code Font Size",
+  "@displaySettingsPageCodeFontSizeTitle": {
+    "description": "Display settings row and size editor for inline code and code blocks in chat messages. Users can set a size in logical pixels independently of the chat text scale."
+  },
+  "displaySettingsPageCodeFontSizeFollow": "Follow chat size",
+  "@displaySettingsPageCodeFontSizeFollow": {
+    "description": "Default value, reset action and switch in the code font size setting. Code scales with the chat text while retaining its own style's proportions."
+  },
   "displaySettingsPageAutoScrollEnableTitle": "Auto-follow bottom",
   "displaySettingsPageAutoScrollDisabledLabel": "Off",
   "displaySettingsPageChatFontSampleText": "This is a sample chat text",
@@ -3338,7 +3353,15 @@
   "desktopFontFilterHint": "Filter fonts...",
   "displaySettingsPageAppFontTitle": "App Font",
   "displaySettingsPageCodeFontTitle": "Code Font",
+  "displaySettingsPageTerminalFontTitle": "Terminal Font",
+  "@displaySettingsPageTerminalFontTitle": {
+    "description": "Display settings row and search result on Android and iOS for the font used in the built-in command-line terminal. It is independent of the app and code fonts."
+  },
   "fontPickerChooseLocalFile": "Choose Local File",
+  "fontPickerImportFailed": "Couldn’t apply this font. Choose a valid TTF or OTF file.",
+  "@fontPickerImportFailed": {
+    "description": "Error shown in mobile Display settings when a selected local file cannot be imported as the app, code or terminal font. Keep the TTF and OTF file formats unchanged."
+  },
   "desktopFontLoading": "Loading fonts…",
   "displaySettingsPageFontLocalFileLabel": "Local file",
   "displaySettingsPageFontResetLabel": "Reset font settings",
@@ -3502,6 +3525,7 @@
   "ttsServicesFieldVoiceLabel": "Voice",
   "ttsServicesDeepSeekVoice": "{voiceId, select, stella{Stella (female)} tide{Tide (male)} other{{voiceId}}}",
   "ttsServicesVolcengineApiKeyLabel": "Doubao Speech API Key",
+  "ttsServicesVolcengineApiKeyHint": "X-Api-Key only",
   "ttsServicesVolcengineVoice": "{voice, select, tuanzi{Tuanzi} xiaotian{Xiaotian} yunzhou{Yunzhou} marcus{Marcus} vivi{Vivi} xiaohe{Xiaohe} other{Custom}}",
   "ttsServicesBaseUrlInvalid": "Enter an HTTP or HTTPS base URL without credentials or a fragment.",
   "ttsServicesVoiceIdInvalid": "Enter a valid voice ID for the selected model.",
@@ -3555,6 +3579,8 @@
   "ttsSettingsAutoPlayDescription": "Start TTS automatically after an assistant reply finishes.",
   "ttsSettingsCacheReplayTitle": "Reuse Audio for Replay",
   "ttsSettingsCacheReplayDescription": "Replay generated network audio without requesting the TTS service again.",
+  "ttsSettingsRegenerateSpeechTitle": "Show “Regenerate Speech”",
+  "ttsSettingsRegenerateSpeechDescription": "Add this action to the menu on assistant replies. Regenerating speech requests new audio from the TTS service and may incur charges.",
   "ttsSettingsTextSelectionSection": "Text Selection",
   "ttsSettingsTextSelectionFallbackDescription": "If no matching text is found, the full reply is played.",
   "ttsSettingsTextSelectionFullTextTitle": "Full text",
@@ -3571,6 +3597,7 @@
   "ttsFloatingPauseTooltip": "Pause",
   "ttsFloatingResumeTooltip": "Resume",
   "ttsFloatingReplayTooltip": "Replay",
+  "ttsFloatingInterrupted": "Read-aloud stopped. Tap Retry to continue from this section.",
   "ttsFloatingRewind15Tooltip": "Back 15 seconds",
   "ttsFloatingForward15Tooltip": "Forward 15 seconds",
   "ttsFloatingSpeedTooltip": "Playback speed",
@@ -3803,6 +3830,58 @@
   "assistantEditLocalToolCalendarQuerySubtitle": "Read calendar events on this device, requires the calendar permission.",
   "assistantEditLocalToolCalendarCreateTitle": "Create Event",
   "assistantEditLocalToolCalendarCreateSubtitle": "Create calendar events on this device with your confirmation, requires the calendar permission.",
+  "assistantEditLocalToolCalendarUpdateTitle": "Edit Event",
+  "@assistantEditLocalToolCalendarUpdateTitle": {
+    "description": "Name of the assistant local tool for editing one calendar event, also shown in the chat approval card."
+  },
+  "assistantEditLocalToolCalendarUpdateSubtitle": "Edit one-time events with calendar access. Full Access allows automatic edits.",
+  "@assistantEditLocalToolCalendarUpdateSubtitle": {
+    "description": "Assistant local tools row explaining the calendar permission, non-recurring scope, and automatic edits under Full Access."
+  },
+  "assistantEditLocalToolCalendarDeleteTitle": "Delete Event",
+  "@assistantEditLocalToolCalendarDeleteTitle": {
+    "description": "Name of the assistant local tool for deleting one calendar event, also shown in the chat approval card."
+  },
+  "assistantEditLocalToolCalendarDeleteSubtitle": "Delete one-time events with calendar access. You must confirm each deletion.",
+  "@assistantEditLocalToolCalendarDeleteSubtitle": {
+    "description": "Assistant local tools row explaining that deleting a non-recurring calendar event always requires individual confirmation."
+  },
+  "calendarApprovalTitle": "Title",
+  "@calendarApprovalTitle": {
+    "description": "Chat approval for editing a calendar event. Label for the old and new event titles."
+  },
+  "calendarApprovalDescription": "Notes",
+  "@calendarApprovalDescription": {
+    "description": "Chat approval for editing a calendar event. Label for the event notes that will change."
+  },
+  "calendarApprovalLocation": "Location",
+  "@calendarApprovalLocation": {
+    "description": "Chat approval for editing a calendar event. Label for the old and new event locations."
+  },
+  "calendarApprovalStart": "Start",
+  "@calendarApprovalStart": {
+    "description": "Chat approval for editing a calendar event. Label for the start date or time."
+  },
+  "calendarApprovalEnd": "End",
+  "@calendarApprovalEnd": {
+    "description": "Chat approval for editing a calendar event. Label for the end date or time."
+  },
+  "calendarApprovalAllDay": "All day",
+  "@calendarApprovalAllDay": {
+    "description": "Chat calendar approval. A date range without specific times, as opposed to a timed event."
+  },
+  "calendarApprovalTimed": "Timed",
+  "@calendarApprovalTimed": {
+    "description": "Chat calendar approval. An event with specific times, as opposed to an all-day event."
+  },
+  "calendarApprovalReminders": "Reminders (minutes before start)",
+  "@calendarApprovalReminders": {
+    "description": "Chat approval for editing a calendar event. Labels a list of reminder offsets in minutes before the event. Zero means at the start."
+  },
+  "calendarApprovalEndExclusive": "End date excluded",
+  "@calendarApprovalEndExclusive": {
+    "description": "Chat approval for an all-day calendar event. The displayed end date is the first day outside the event."
+  },
   "assistantEditLocalToolLocationTitle": "Current Location",
   "assistantEditLocalToolLocationSubtitle": "Read a one-shot location from this device, requires the location permission.",
   "assistantEditLocalToolWeatherTitle": "Weather",
@@ -6635,6 +6714,8 @@
   "backgroundAndroidEnabledDetail": "Keep current tasks running when locked, in the background, or removed from recent apps. A system notification is required while tasks run.",
   "backgroundIosEnabled": "Enhanced background execution",
   "backgroundIosEnabledDetail": "Request time to finish current tasks. Enable location or silent audio separately for additional background support.",
+  "backgroundContinuedProcessing": "Continued background processing",
+  "backgroundContinuedProcessingDetail": "Ask iOS to keep chats and tool calls running when you leave the app. You can stop them from the system progress card. iOS decides how long they can run.",
   "backgroundNotifications": "Task notifications",
   "backgroundNotificationsDetail": "Notify when a task completes or fails outside the chat you are viewing. Does not control Android’s required ongoing notification.",
   "backgroundPrivacy": "Task status privacy",
@@ -7251,6 +7332,30 @@
   "markdownCopyCsvAction": "Copy CSV",
   "markdownCopyImageAction": "Copy image",
   "markdownCodeLabel": "Code",
+  "markdownFullScreen": "Full screen",
+  "@markdownFullScreen": {
+    "description": "Tooltip on the rightmost button of a mobile Markdown code block or table. Opens just this block for full-screen reading."
+  },
+  "markdownReaderRotate": "Rotate view",
+  "@markdownReaderRotate": {
+    "description": "Tooltip in the full-screen Markdown reader. Toggles the orientation of the reading area without changing the device orientation."
+  },
+  "markdownReaderFitWidth": "Fit to width",
+  "@markdownReaderFitWidth": {
+    "description": "Menu action in the full-screen code and table reader. Adjusts zoom to show the width of the content as far as legibility permits."
+  },
+  "markdownReaderZoomIn": "Zoom in",
+  "@markdownReaderZoomIn": {
+    "description": "Accessibility label for the plus button in the full-screen code and table reader's zoom controls."
+  },
+  "markdownReaderZoomOut": "Zoom out",
+  "@markdownReaderZoomOut": {
+    "description": "Accessibility label for the minus button in the full-screen code and table reader's zoom controls."
+  },
+  "markdownReaderActualSize": "Actual size",
+  "@markdownReaderActualSize": {
+    "description": "Tooltip on the zoom percentage in the full-screen code and table reader. Restores the original text size at 100% zoom."
+  },
   "markdownDetailsLabel": "Details",
   "markdownMoreRows": "Show {count} more rows",
   "@markdownMoreRows": {
@@ -11982,6 +12087,12 @@
   "@messageMoreSheetRenderWebView": {
     "description": "Menu item that renders the message content as a web view."
   },
+  "@messageMoreSheetRegenerateSpeech": {
+    "description": "Action in an assistant reply’s More menu on desktop and mobile. Generate new audio for this reply with the selected network TTS service, replacing its cached speech without changing the reply text."
+  },
+  "@ttsNoReadableText": {
+    "description": "Brief notice after choosing Regenerate Speech on an assistant reply with no speakable text after text selection and Markdown cleanup, such as a code-only reply. No TTS request was sent."
+  },
   "@messageMoreSheetNotImplemented": {
     "description": "Placeholder status text indicating a feature is not yet available."
   },
@@ -13402,7 +13513,7 @@
     "description": "Text field label for the model's maximum output token count in the limits section."
   },
   "@modelSpecFormPricingSection": {
-    "description": "Field header label 'Pricing / 1M' for the per-million-token pricing inputs."
+    "description": "Heading in the model editor above the choice between token pricing and a fixed price per request."
   },
   "@modelSpecFormPricingInput": {
     "description": "Text field label for the input token price in the pricing section."
@@ -13537,6 +13648,9 @@
   },
   "@providerSponsorSeanAiDescription": {
     "description": "Sean AI's sponsor description at the top of its provider details in Kelivo. The 20 free trials are chat requests. Keep the model brand 入梦 recognizable."
+  },
+  "@providerSponsorLaysoAiDescription": {
+    "description": "Sponsor copy on the LAYSO AI provider detail card. Describes its OpenAI-compatible API, pay-as-you-go pricing below 10% of the official price for select models, signup and referral rewards, and commissions on each referred top-up. Keep the 1🍪 credit amounts and brand names unchanged."
   },
   "@providerSponsorX6AiDescription": {
     "description": "Sponsor copy on the x6.ai provider detail card. Describes its OpenAI-compatible API, supported clients, monthly price in US dollars, approximate daily cost in Chinese yuan, and 20% discount on the first top-up after registration."
@@ -14652,7 +14766,7 @@
     "description": "Value shown when no custom font is set, meaning the system default font is used."
   },
   "@desktopFontFamilyMonospaceDefault": {
-    "description": "Shown as the current value when no code font is selected, indicating the system default monospace font is in use."
+    "description": "Current value in Display settings when the code or built-in terminal font uses its default monospace typeface."
   },
   "@desktopFontFilterHint": {
     "description": "Placeholder text in the font picker's search field, prompting the user to type to filter the font list."
@@ -14670,7 +14784,7 @@
     "description": "Status text shown while the desktop font list is still loading."
   },
   "@displaySettingsPageFontLocalFileLabel": {
-    "description": "Displayed as the current font value when a custom local font file has been chosen for app or code font."
+    "description": "Current value in Display settings when the app, code or terminal font comes from a local font file."
   },
   "@displaySettingsPageFontResetLabel": {
     "description": "Tooltip on the reset icon button that restores default font settings."
@@ -15079,6 +15193,9 @@
   "@ttsServicesVolcengineApiKeyLabel": {
     "description": "Label for the API key field in the mobile and desktop Volcengine text-to-speech editor. Doubao Speech is the specific speech service the key must authorize."
   },
+  "@ttsServicesVolcengineApiKeyHint": {
+    "description": "Short placeholder in the empty Doubao Speech API key field in the mobile and desktop Volcengine text-to-speech editor. Only the new API key is supported. Legacy access tokens cannot be used. Keep the HTTP header name X-Api-Key unchanged."
+  },
   "@ttsServicesVolcengineVoice": {
     "description": "Voice selector in the mobile and desktop Volcengine text-to-speech editor. The voice placeholder is the preset name key. Preserve all select keys, transliterate the Chinese voice names as appropriate, and use the other branch for entering a custom voice ID.",
     "placeholders": {
@@ -15207,6 +15324,12 @@
   "@ttsSettingsCacheReplayDescription": {
     "description": "Subtitle explaining that replaying uses already-generated audio instead of re-requesting the TTS service."
   },
+  "@ttsSettingsRegenerateSpeechTitle": {
+    "description": "Switch under Reuse Audio for Replay in TTS playback settings. It controls whether the message menu shows the action named by messageMoreSheetRegenerateSpeech. Use the same action label in quotes."
+  },
+  "@ttsSettingsRegenerateSpeechDescription": {
+    "description": "Subtitle for the Show Regenerate Speech switch in TTS settings. The switch adds an action to assistant reply menus. Only using the action requests fresh network speech and may cost money."
+  },
   "@ttsSettingsTextSelectionSection": {
     "description": "Section header for settings controlling which parts of a reply are spoken."
   },
@@ -15254,6 +15377,9 @@
   },
   "@ttsFloatingReplayTooltip": {
     "description": "Tooltip/label for the replay button that re-speaks a message from the start."
+  },
+  "@ttsFloatingInterrupted": {
+    "description": "Warning shown when network text-to-speech playback fails. The Retry button on the floating player restarts the interrupted section of the message. No placeholders."
   },
   "@ttsFloatingRewind15Tooltip": {
     "description": "Tooltip for the floating player's rewind button, seeking back 15 seconds."
@@ -19773,6 +19899,12 @@
   "@backgroundIosEnabledDetail": {
     "description": "Description of iOS enhanced background execution: requests time to finish tasks, with optional location or silent audio for extra support."
   },
+  "@backgroundContinuedProcessing": {
+    "description": "Label for the independent iOS 26+ switch and runtime status in Background Tasks settings. Lets user-initiated chat generation and tool calls continue after leaving the app."
+  },
+  "@backgroundContinuedProcessingDetail": {
+    "description": "Subtitle under the continued processing switch in iOS Background Tasks settings. The system shows progress and lets the user stop ongoing chats and tools. Background runtime is subject to iOS limits."
+  },
   "@backgroundNotifications": {
     "description": "Toggle title for task completion/failure notifications."
   },
@@ -23533,21 +23665,33 @@
   "@storageAttachmentDeleteLocalImageConfirm": {
     "description": "Confirmation for deleting a single local chat image. The affected chat names appear below this message."
   },
-  "storageAttachmentImageRetained": "The image was kept. Its usage changed or it is still needed by another feature.",
-  "@storageAttachmentImageRetained": {
-    "description": "Storage Space notice when a confirmed image cannot be removed, for example because a draft, appearance setting or active reply needs it."
+  "storageAttachmentRetained": "The attachment was kept. Its usage changed or another feature still needs it.",
+  "@storageAttachmentRetained": {
+    "description": "Storage Space notice when a selected image or file cannot be removed because its usage changed or it is protected."
   },
   "storageAttachmentImageDeleted": "Image deleted",
   "@storageAttachmentImageDeleted": {
     "description": "Placeholder shown in a chat at the position of a local image the user explicitly deleted in Storage Space."
   },
+  "storageAttachmentFileDeleted": "File deleted",
+  "@storageAttachmentFileDeleted": {
+    "description": "Label next to the original filename in chat and message exports after the user deleted the local file from Storage Space."
+  },
+  "storageAttachmentDeleting": "Deleting attachments…",
+  "@storageAttachmentDeleting": {
+    "description": "Progress message during confirmed removal of selected images or files in Storage Space."
+  },
+  "storageAttachmentFilesCleanupHint": "Select files to delete them, including chat attachments. Use “Clean unused” to keep all files in use.",
+  "@storageAttachmentFilesCleanupHint": {
+    "description": "Hint shown with usage details in the Storage Space file list. Explicit selection can delete chat attachments, while Clean unused protects them."
+  },
   "storageAttachmentImagesCleanupHint": "Select photos to delete. Tap a chat name below a photo to view its original message.",
   "@storageAttachmentImagesCleanupHint": {
     "description": "Hint when usage details are enabled in the Storage Space image gallery. Describes manual selection and the per-photo chat source action."
   },
-  "storageImagesShowUsage": "Usage details",
-  "@storageImagesShowUsage": {
-    "description": "Compact toggle button beside the selection actions in the Storage Space image gallery. Shows or hides chat reference details and cleanup of unused images. The image type filters are always available."
+  "storageAttachmentShowUsage": "Usage details",
+  "@storageAttachmentShowUsage": {
+    "description": "Toggle in Storage Space for both images and files. Shows or hides reference details and the Clean unused action."
   },
   "storageImagesConfirmRemoval": "Delete {count, plural, one{{count} local image} other{{count} local images}}? {chats, plural, =0{No chats use these images.} one{{chats} chat will show “Image deleted” in place of its pictures.} other{{chats} chats will show “Image deleted” in place of their pictures.}}",
   "@storageImagesConfirmRemoval": {
@@ -23561,18 +23705,30 @@
       }
     }
   },
-  "storageImagesKeptCount": "{count, plural, one{{count} selected image will be kept.} other{{count} selected images will be kept.}}",
-  "@storageImagesKeptCount": {
-    "description": "Additional line in the image deletion confirmation when some selected images are protected or no longer match the selected files. count is the number skipped. Keep its numeric placeholder even in the one form.",
+  "storageFilesConfirmRemoval": "Delete {count, plural, one{{count} local file} other{{count} local files}}? {chats, plural, =0{No chats use these files.} one{{chats} chat will keep the filenames and show “File deleted”.} other{{chats} chats will keep the filenames and show “File deleted”.}}",
+  "@storageFilesConfirmRemoval": {
+    "description": "Storage Space file removal confirmation when usage details are visible. count is the number eligible for removal, chats is the number of affected conversations including forks. Keep numbers in all plural forms except explicit zero.",
+    "placeholders": {
+      "count": {
+        "type": "int"
+      },
+      "chats": {
+        "type": "int"
+      }
+    }
+  },
+  "storageAttachmentKeptCount": "{count, plural, one{{count} selected attachment will be kept.} other{{count} selected attachments will be kept.}}",
+  "@storageAttachmentKeptCount": {
+    "description": "Confirmation in Storage Space for image or file deletion. count is the number of selected attachments that will be skipped. Keep the number in all plural forms.",
     "placeholders": {
       "count": {
         "type": "int"
       }
     }
   },
-  "storageAttachmentImageCopiesPending": "Image deleted. Kelivo will retry cleaning up its conversation copies.",
-  "@storageAttachmentImageCopiesPending": {
-    "description": "Storage Space notification after the original was removed but a conversation copy could not be cleaned. Cleanup is retried during attachment maintenance."
+  "storageAttachmentCopiesPending": "Attachments deleted. Kelivo will retry cleaning up their chat copies.",
+  "@storageAttachmentCopiesPending": {
+    "description": "Storage Space notification after originals were removed but one or more conversation copies need another cleanup attempt."
   },
   "storageAttachmentImageFrozen": "This image is protected because a compressed chat context may still send a saved copy.",
   "@storageAttachmentImageFrozen": {
@@ -24549,7 +24705,7 @@
   },
   "creationCountLabel": "Image count",
   "@creationCountLabel": {
-    "description": "Heading of the number of images picker."
+    "description": "Label for image count in the Creation picker and the model editor, where the model may decide how many images it returns per request."
   },
   "creationDuration": "Duration",
   "@creationDuration": {
@@ -24638,7 +24794,7 @@
   },
   "creationAuto": "Auto",
   "@creationAuto": {
-    "description": "Default aspect ratio that lets a media provider pick image dimensions."
+    "description": "Automatic setting in Creation and the model editor. The provider chooses the aspect ratio or the number of images returned in a single request."
   },
   "creationGenerate": "Generate",
   "@creationGenerate": {
@@ -24870,6 +25026,14 @@
   "@creationQuality": {
     "description": "Image rendering quality control in the creation generation options."
   },
+  "creationStandardQuality": "Standard",
+  "@creationStandardQuality": {
+    "description": "Standard output quality option in image generation controls for models with standard and HD tiers."
+  },
+  "creationHdQuality": "HD",
+  "@creationHdQuality": {
+    "description": "High-definition output quality option in image generation controls. This is the provider's HD tier."
+  },
   "creationLowQuality": "Low",
   "@creationLowQuality": {
     "description": "Choice for a low rendering quality in the creation composer."
@@ -24922,9 +25086,25 @@
   "@creationMaxPerRequestHelp": {
     "description": "Explains automatic batching in the media model options editor."
   },
-  "creationGeminiCountHelp": "Gemini may return a different number of images than requested. Choose the total in Creation. Kelivo requests one image at a time and groups the results.",
+  "creationSplitLayers": "Split into layers",
+  "@creationSplitLayers": {
+    "description": "Image creation mode and active mode label. Split a single reference image into aligned raster layers in one request."
+  },
+  "creationLayerCount": "Target layers",
+  "@creationLayerCount": {
+    "description": "Label above the suggested number of output layers including the background, or Auto for a model-selected count."
+  },
+  "creationLayerHelp": "Add one reference image. The model returns a background and transparent PNG layers in one request. The actual count may vary and each layer may be billed separately.",
+  "@creationLayerHelp": {
+    "description": "Help below the layer count picker in Creation. Explain the one-image input, possible variation in count, and billing per output."
+  },
+  "creationLayerPrompt": "Optional: describe which elements to separate",
+  "@creationLayerPrompt": {
+    "description": "Placeholder in the Creation prompt field when splitting an image into layers. An empty prompt lets the model choose the elements."
+  },
+  "creationGeminiCountHelp": "Gemini may return several images at once. Kelivo keeps them all and stops sending requests once it reaches the selected total.",
   "@creationGeminiCountHelp": {
-    "description": "Help below the fixed per-request image count in the model editor for Gemini generateContent. Creation is the app's image creation page, where users can still choose the total number of images."
+    "description": "Help in the Gemini generateContent model editor and the image count picker in Creation. The chosen count is a target for the batch. All images in the last response are kept even if they exceed that target."
   },
   "creationReferenceLimit": "Reference images",
   "@creationReferenceLimit": {
@@ -25560,6 +25740,10 @@
   "@creationLocalToolTitle": {
     "description": "Assistant local tool name and chat tools menu label for generate_image."
   },
+  "creationToolDefaultsHelp": "These defaults apply to this assistant and image model. Ask for different settings in chat to override them for one request.",
+  "@creationToolDefaultsHelp": {
+    "description": "Help above image options in the assistant local tool settings. Only these generation parameters are saved per assistant and model. The model selection is shared."
+  },
   "creationLocalToolHelp": "Let this assistant draw or edit images in chat using the default image generation model.",
   "@creationLocalToolHelp": {
     "description": "Help below the image generation toggle in the assistant local tools tab."
@@ -25624,7 +25808,7 @@
   },
   "creationChatRegenerate": "Generate again",
   "@creationChatRegenerate": {
-    "description": "Action that retries a cancelled chat image generation with its saved prompt."
+    "description": "Action to generate images again with the saved prompt after cancellation, interruption or a failed download in chat or Creation. Previously saved images are kept."
   },
   "creationChatImageUnavailable": "Image unavailable",
   "@creationChatImageUnavailable": {
@@ -26340,6 +26524,10 @@
   "@appUpdateWhatsNew": {
     "description": "Notification action opening notes for the installed version."
   },
+  "appUpdateNotesAction": "What’s new",
+  "@appUpdateNotesAction": {
+    "description": "Short text button beside the installed version in the About header. Opens release notes for this version. Keep it brief and omit the app name and version number."
+  },
   "appUpdateNotes": "What’s new in Kelivo {version}",
   "@appUpdateNotes": {
     "description": "Heading above release notes for the newly installed version.",
@@ -26479,6 +26667,10 @@
       }
     }
   },
+  "tokenUsageConversationTotals": "Conversation totals",
+  "@tokenUsageConversationTotals": {
+    "description": "Section heading in the token usage details popup for all recorded requests in the current conversation, across all turns. Includes token counts and optionally cost."
+  },
   "tokenUsageConversationCost": "Conversation total",
   "@tokenUsageConversationCost": {
     "description": "Row in the token usage details popup for a chat reply. Shows the cumulative estimated cost of all recorded requests for this conversation, including requests after this reply."
@@ -26486,6 +26678,14 @@
   "tokenUsagePricedConversationCost": "Conversation total (priced only)",
   "@tokenUsagePricedConversationCost": {
     "description": "Alternative row label in token usage details when the conversation cost is a subtotal. Some requests have no price or cannot be converted to the selected display currency."
+  },
+  "tokenUsagePricedCost": "Cost (priced only)",
+  "@tokenUsagePricedCost": {
+    "description": "Cost row under Conversation totals in the token usage popup when only some requests have a price convertible to the display currency. The token counts above still include all requests."
+  },
+  "tokenUsageShowConversationTokens": "Show conversation tokens in usage details",
+  "@tokenUsageShowConversationTokens": {
+    "description": "Independent opt-in switch in Token usage display settings on mobile and desktop. Shows cumulative token counts and cache hit rate for the entire conversation in the reply usage popup."
   },
   "tokenUsageShowConversationCost": "Show conversation cost in usage details",
   "@tokenUsageShowConversationCost": {
@@ -26574,11 +26774,11 @@
   },
   "mediaPricingRate": "Unit price",
   "@mediaPricingRate": {
-    "description": "Amount paid per selected billing unit in the image or video model editor."
+    "description": "Numeric field in the model editor for the price of one request or one selected media billing unit."
   },
   "mediaPricingRequest": "Per request",
   "@mediaPricingRequest": {
-    "description": "Media billing unit. One successful upstream generation request, including one that returns multiple outputs."
+    "description": "Billing unit in the model editor for one upstream model request, even when it generates multiple outputs. Keep the label short for a two-option selector."
   },
   "mediaPricingImage": "Per image",
   "@mediaPricingImage": {
@@ -26598,7 +26798,7 @@
   },
   "mediaPricingTokens": "Per 1M tokens",
   "@mediaPricingTokens": {
-    "description": "Media pricing unit for one million tokens. The image or video editor accepts separate input and output token rates."
+    "description": "Billing unit in the model editor for one million tokens, with separate input and output rates. Keep the label short for a two-option selector."
   },
   "mediaPricingRefresh": "Refresh reference price",
   "@mediaPricingRefresh": {
@@ -26963,9 +27163,9 @@
   "@appControlAskTitle": {
     "description": "Heading for actions that require approval under the default permission mode."
   },
-  "appControlAskBody": "Deletes, replacing credentials, changing endpoints, local MCP commands, scheduled tasks, and bulk edits ask for approval.",
+  "appControlAskBody": "Deletes, replacing credentials, changing endpoints, local MCP commands, scheduled tasks, higher subtask limits, and bulk edits ask for approval.",
   "@appControlAskBody": {
-    "description": "Explains sensitive actions in the app control introduction."
+    "description": "Lists actions that normally ask for approval, including increases to shared subtask limits, in the app control introduction."
   },
   "appControlLimitsTitle": "Outside its permissions",
   "@appControlLimitsTitle": {
@@ -27062,6 +27262,14 @@
   "@appControlUndoHistoryFailed": {
     "description": "Snackbar when app settings were successfully reverted but recording that undo in the conversation failed."
   },
+  "toolApprovalFullAccessScope": "Approves pending requests in the parent chat and its subtasks, except calendar deletions.",
+  "@toolApprovalFullAccessScope": {
+    "description": "Subtitle for full access in the tool approval and chat permissions menus. Switching also approves ordinary pending calls in the parent chat and its subtasks. Calendar deletions still need individual approval."
+  },
+  "appControlSubagentLimit": "Raising this limit affects all assistants and may increase usage costs.",
+  "@appControlSubagentLimit": {
+    "description": "Warning on the app control approval card when increasing the shared number of parallel subtasks or requests per subtask."
+  },
   "subagentDelegation": "Delegation",
   "@subagentDelegation": {
     "description": "Assistant settings tab for assigning independent tasks to subagents."
@@ -27094,6 +27302,10 @@
   "@subagentRoster": {
     "description": "Settings heading above one list containing the built-in subagent and eligible user-created assistants."
   },
+  "subagentRosterEmpty": "Select at least one subagent to delegate tasks.",
+  "@subagentRosterEmpty": {
+    "description": "Hint below the list in Assistant settings > Delegation when delegation is enabled but no selected subagent is available. The assistant cannot delegate until the user selects an available subagent."
+  },
   "subagentGeneral": "General subagent",
   "@subagentGeneral": {
     "description": "Built-in subagent name. It inherits the current chat model and tools."
@@ -27109,7 +27321,7 @@
   },
   "subagentRunSettings": "Run settings for all assistants",
   "@subagentRunSettings": {
-    "description": "Section heading above the shared concurrency, request limit and desktop notification settings on the delegation tab."
+    "description": "Section heading above the shared concurrency, request limit, model choices and desktop notification settings on the delegation tab."
   },
   "subagentGroupWorking": "{count, plural, =1{1 subtask} other{{count} subtasks}}",
   "@subagentGroupWorking": {
@@ -27127,22 +27339,34 @@
   "@subagentConcurrency": {
     "description": "Global limit on simultaneously executing subagent tasks in delegation settings."
   },
-  "subagentRounds": "Model requests per subtask",
+  "subagentRounds": "Model requests per run",
   "@subagentRounds": {
-    "description": "Global request budget per delegated task before returning partial results."
+    "description": "Global model request limit for each run of a delegated task, including a final text-only request on long tasks. A continuation starts a new run."
   },
-  "subagentModelChoices": "Available models",
+  "subagentRoundsHelp": "For multi-round tasks, the last request is reserved for reporting. At the limit, the main assistant can resume the task once with a fresh request budget.",
+  "@subagentRoundsHelp": {
+    "description": "Footer below the shared run settings in Assistant settings > Delegation. Explain when a subagent wraps up, and that the parent assistant may continue a limited task once with a new allowance. Explicit user continuations remain available."
+  },
+  "subagentModelChoices": "Model overrides",
   "@subagentModelChoices": {
-    "description": "Read-only row in assistant delegation settings for the models the parent assistant can explicitly choose for individual subtasks."
+    "description": "Row label in Assistant settings > Delegation and heading of its multi-select model picker. These models can be explicitly requested for individual subtasks. The list applies to all assistants."
   },
-  "subagentModelChoicesHelp": "The parent assistant can choose from your favorites on request.",
+  "subagentModelChoicesHelp": "The parent assistant can only specify models you select here. If you leave this empty, general subagents use the current chat model and other assistants use their own default.",
   "@subagentModelChoicesHelp": {
-    "description": "Subtitle below Available models in delegation settings. The parent assistant uses a favorite model when the user asks for one or requests a comparison."
+    "description": "Tooltip next to the title in the delegation model picker. Explain what the selection restricts and which defaults apply when no models are selected."
   },
-  "subagentModelChoicesCount": "{count, plural, =1{1 favorite} other{{count} favorites}}",
+  "subagentModelChoicesCount": "{count, plural, =0{None} other{{count} selected}}",
   "@subagentModelChoicesCount": {
-    "description": "Value on the read-only Available models row in delegation settings. {count} is the number of eligible favorite chat models offered to the parent assistant, from 0 to 12.",
+    "description": "Value on the model picker row in delegation settings. {count} is the number of selected, available chat models for explicit overrides. Zero means overrides are disabled.",
     "placeholders": {"count": {"type": "int"}}
+  },
+  "modelSelectSheetClearSelection": "Clear",
+  "@modelSelectSheetClearSelection": {
+    "description": "Button in the multi-select chat model picker to uncheck all selected models, including those hidden by search or filters. The change is saved only on Done."
+  },
+  "modelSelectSheetSelected": "Selected",
+  "@modelSelectSheetSelected": {
+    "description": "Filter in the multi-select chat model picker to show only the models currently checked. Followed by the selected count and limit."
   },
   "subagentPlanning": "Splitting the task",
   "@subagentPlanning": {
@@ -27198,9 +27422,9 @@
   "@subagentStop": {
     "description": "Tooltip for stopping one subagent while its siblings continue."
   },
-  "subagentContinue": "Continue subtask",
+  "subagentContinue": "Continue and report back to the main assistant",
   "@subagentContinue": {
-    "description": "Action to explicitly resume an interrupted subtask."
+    "description": "Tooltip on the play button in a delegation card and subtask details. Explicitly continue an interrupted or request-limited task and send the new result back to the parent assistant."
   },
   "subagentFollowUp": "Ask a follow-up",
   "@subagentFollowUp": {
@@ -27249,7 +27473,7 @@
   },
   "subagentContinuePrompt": "Continue the assigned task from the existing work and return your conclusion.",
   "@subagentContinuePrompt": {
-    "description": "Instruction sent when the user explicitly resumes an interrupted task."
+    "description": "Instruction sent to a subagent when the user resumes an interrupted or request-limited task with its existing conversation history."
   },
   "subagentUsagePurpose": "Subtask",
   "@subagentUsagePurpose": {

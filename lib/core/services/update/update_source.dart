@@ -81,7 +81,9 @@ class UpdateSource {
     return jsonDecode(text) as Map<String, dynamic>;
   }
 
-  Future<UpdateManifest?> check(String currentVersion) async {
+  Future<({UpdateManifest? available, UpdateManifest? current})> check(
+    String currentVersion,
+  ) async {
     const local = String.fromEnvironment('KELIVO_UPDATE_MANIFEST_FILE');
     final manifest = kDebugMode && local.isNotEmpty
         ? UpdateManifest.fromJson(
@@ -96,10 +98,14 @@ class UpdateSource {
               ),
             ),
           );
-    if (UpdateManifest.compareVersions(manifest.version, currentVersion) <= 0) {
-      return null;
-    }
-    return manifest;
+    final comparison = UpdateManifest.compareVersions(
+      manifest.version,
+      currentVersion,
+    );
+    return (
+      available: comparison > 0 ? manifest : null,
+      current: comparison == 0 ? manifest : null,
+    );
   }
 
   Future<int> packageSize(List<Uri> urls) async {

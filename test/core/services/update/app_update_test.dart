@@ -7,11 +7,15 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:Kelivo/core/database/business_migration_engine.dart';
+import 'package:Kelivo/core/database/business_startup_gate.dart';
 import 'package:Kelivo/core/providers/update_provider.dart';
 import 'package:Kelivo/core/services/update/update_manifest.dart';
 import 'package:Kelivo/core/services/update/update_downloader.dart';
 import 'package:Kelivo/core/services/update/update_installer.dart';
 import 'package:Kelivo/core/services/update/update_source.dart';
+
+import '../../../support/business_test_harness.dart';
 
 final manifestJson = {
   'version': '1.3.7',
@@ -88,6 +92,7 @@ class _LinuxInstaller extends UpdateInstaller {
   File? opened;
   Uri? link;
   bool canOpenPackage = true;
+  bool canOpenLink = true;
   ProcessException? launchError;
   @override
   Future<bool> openPackage(File package) async {
@@ -99,7 +104,7 @@ class _LinuxInstaller extends UpdateInstaller {
   @override
   Future<bool> openLink(Uri url) async {
     link = url;
-    return true;
+    return canOpenLink;
   }
 }
 
@@ -229,7 +234,7 @@ void main() {
         return body(jsonEncode(githubRelease));
       });
       final source = UpdateSource(_network(adapter));
-      final info = (await source.check('1.3.5'))!;
+      final info = (await source.check('1.3.5')).available!;
       expect(info.version, '1.3.7');
       expect(info.notes['en']!.single.items, ['Groups']);
       for (final bad in [
@@ -243,7 +248,9 @@ void main() {
         );
       }
       final count = adapter.requests.length;
-      expect(await source.check('1.3.7'), isNull);
+      final same = await source.check('1.3.7');
+      expect(same.available, isNull);
+      expect(same.current!.version, '1.3.7');
       expect(adapter.requests.length, count + 1);
     },
   );
@@ -506,7 +513,7 @@ void main() {
   test(
     'provider checks without downloading, restores offline, guards restart, and consumes successful update once',
     () async {
-      SharedPreferences.setMockInitialValues({});
+      final business = await createBusinessTestHarness();
       version('1.3.6');
       final a = _Adapter(
         (o) => o.uri.path == releasePath
@@ -530,7 +537,18 @@ void main() {
           quits++;
         },
       );
-      final first = provider();
+      Future<UpdateProvider> launch() async {
+        await BusinessStartupGate.migrateAndLoad(
+          repository: business.repository,
+          legacyPreferences:
+              await SharedPreferencesLegacyBusinessPreferences.open(),
+        );
+        final update = provider();
+        await update.initialize();
+        return update;
+      }
+
+      final first = await launch();
       await first.checkForUpdates();
       expect(first.phase, UpdatePhase.available);
       expect(a.requests.map((o) => o.method), ['GET', 'HEAD']);
@@ -543,8 +561,7 @@ void main() {
       expect(first.phase, UpdatePhase.ready);
       first.dispose();
       final count = a.requests.length;
-      final second = provider();
-      await second.initialize();
+      final second = await launch();
       expect(second.phase, UpdatePhase.ready);
       expect(a.requests.length, count);
       var replies = 1;
@@ -564,8 +581,7 @@ void main() {
       expect(installer.handedOff, true);
       second.dispose();
       version('1.3.7');
-      final updated = provider();
-      await updated.initialize();
+      final updated = await launch();
       expect(updated.installed!.version, '1.3.7');
       expect(updated.previousVersion, '1.3.6');
       expect(
@@ -574,11 +590,85 @@ void main() {
         )).exists(),
         false,
       );
-      final again = provider();
-      await again.initialize();
-      expect(again.installed, isNull);
+      updated.dispose();
+      final again = await launch();
+      expect(
+        again.installed!.toJson(),
+        UpdateManifest.fromGitHub(githubRelease).toJson(),
+      );
+      expect(again.previousVersion, isNull);
+      expect(again.visible, isFalse);
+      expect(a.requests.length, count);
+      again.dispose();
     },
   );
+  test(
+    'a matching check caches notes for a fresh install without announcing an upgrade',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      version('1.3.7');
+      final bareRelease = {...githubRelease, 'tag_name': '1.3.7'};
+      final expected = UpdateManifest.fromGitHub(bareRelease);
+      final adapter = _Adapter((_) => body(jsonEncode(bareRelease)));
+      final http = _network(adapter);
+      final installer = _LinuxInstaller()..canOpenLink = false;
+      final first = _portableUpdate(http, temp, installer: installer);
+      await first.initialize();
+      expect(await first.openInstalledRelease(), isFalse);
+      expect(first.openFailed, isFalse);
+      expect(
+        installer.link.toString(),
+        'https://github.com/h4rvey-g/kelivo/releases?q=1.3.7',
+      );
+      expect(adapter.requests, isEmpty);
+      await first.checkForUpdates(manual: true);
+      expect(first.check, UpdateCheck.current);
+      expect(first.openFailed, isFalse);
+      expect(first.release, isNull);
+      expect(first.installed!.toJson(), expected.toJson());
+      expect(first.previousVersion, isNull);
+      first.dispose();
+
+      final offline = _portableUpdate(http, temp, installer: installer);
+      await offline.initialize();
+      expect(offline.installed!.toJson(), expected.toJson());
+      installer.canOpenLink = true;
+      expect(await offline.openInstalledRelease(), isTrue);
+      expect(
+        installer.link.toString(),
+        'https://github.com/h4rvey-g/kelivo/releases/tag/1.3.7',
+      );
+      expect(offline.previousVersion, isNull);
+      expect(adapter.requests.single.uri.path, releasePath);
+      offline.dispose();
+
+      version('1.3.8');
+      final newer = _portableUpdate(http, temp);
+      await newer.initialize();
+      expect(newer.installed, isNull);
+      await newer.checkForUpdates();
+      expect(newer.installed, isNull);
+      expect(newer.previousVersion, isNull);
+      expect(newer.visible, isFalse);
+      newer.dispose();
+    },
+  );
+  test('corrupt cached notes do not hide a new release', () async {
+    SharedPreferences.setMockInitialValues({'kelivo_update_installed': '{'});
+    version('1.3.6');
+    final http = _network(_Adapter((_) => body(jsonEncode(githubRelease))));
+    final update = UpdateProvider(
+      source: UpdateSource(http),
+      detectPlatform: () async =>
+          const UpdatePlatform(UpdateTarget.releasePage),
+    );
+    addTearDown(update.dispose);
+    await update.checkForUpdates();
+    expect(update.installed, isNull);
+    expect(update.previousVersion, isNull);
+    expect(update.check, UpdateCheck.found);
+    expect(update.release!.version, '1.3.7');
+  });
   test(
     'cancelled transfer returns to available and can be retried; unwritable desktop opens manually',
     () async {

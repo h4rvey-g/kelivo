@@ -47,6 +47,7 @@ class UpdateProvider extends ChangeNotifier {
   }
 
   static const _snapshotKey = 'kelivo_update_release';
+  static const _installedKey = 'kelivo_update_installed';
   static const _skippedKey = 'kelivo_update_skipped';
   static const _invalidKey = 'kelivo_update_invalid_asset';
   static const _lastCheckKey = 'kelivo_update_last_check';
@@ -55,6 +56,7 @@ class UpdateProvider extends ChangeNotifier {
   String currentVersion = '';
   UpdateManifest? release;
   UpdateManifest? installed;
+  // Only populated on the first launch after an upgrade.
   String? previousVersion;
   int total = 0, received = 0;
   int? secondsLeft;
@@ -94,6 +96,7 @@ class UpdateProvider extends ChangeNotifier {
     _prefs = await SharedPreferences.getInstance();
     platform = await detectPlatform();
     currentVersion = (await PackageInfo.fromPlatform()).version;
+    await _restoreInstalled();
     _invalidName = _prefs.getString(_invalidKey);
     final last = _prefs.getInt(_lastCheckKey);
     if (last != null) lastCheck = DateTime.fromMillisecondsSinceEpoch(last);
@@ -119,9 +122,10 @@ class UpdateProvider extends ChangeNotifier {
       );
       final name = info.filename(platform);
       if (comparison <= 0) {
-        if (comparison == 0 && snapshot['from'] != currentVersion) {
-          installed = info;
-          previousVersion = snapshot['from'] as String?;
+        if (comparison == 0) {
+          final from = snapshot['from'] as String?;
+          if (from != currentVersion) previousVersion = from;
+          await _rememberInstalled(info);
         }
         await _prefs.remove(_snapshotKey);
       } else if (!_sparkle &&
@@ -149,6 +153,40 @@ class UpdateProvider extends ChangeNotifier {
       );
     }
     _notify();
+  }
+
+  Future<void> _restoreInstalled() async {
+    final saved = _prefs.get(_installedKey);
+    if (saved == null) return;
+    try {
+      final info = UpdateManifest.fromJson(
+        jsonDecode(saved as String) as Map<String, dynamic>,
+      );
+      if (UpdateManifest.compareVersions(info.version, currentVersion) == 0) {
+        installed = info;
+        return;
+      }
+    } catch (e) {
+      debugPrint('Invalid cached release notes: $e');
+    }
+    await _rememberInstalled(null);
+  }
+
+  Future<void> _rememberInstalled(UpdateManifest? info) async {
+    installed = info;
+    // A notes cache failure must not block restoring or clearing a pending update.
+    try {
+      if (info == null) {
+        await _prefs.remove(_installedKey);
+        return;
+      }
+      final data = jsonEncode(info.toJson());
+      if (_prefs.get(_installedKey) != data) {
+        await _prefs.setString(_installedKey, data);
+      }
+    } on Exception catch (e) {
+      debugPrint('Caching release notes: $e');
+    }
   }
 
   Future<void> _inspectDownload() async {
@@ -199,11 +237,15 @@ class UpdateProvider extends ChangeNotifier {
     check = UpdateCheck.checking;
     _notify();
     try {
-      final info = await source.check(currentVersion);
+      final result = await source.check(currentVersion);
       if (_disposed || revision != _actionRevision) return;
+      final info = result.available;
       if (info == null ||
           !manual && _prefs.getString(_skippedKey) == info.version) {
         _applyingCheck = true;
+        if (result.current case final current?) {
+          await _rememberInstalled(current);
+        }
         if (_file != null) await downloader.removePackage(_file!);
         await _prefs.remove(_snapshotKey);
         release = null;
@@ -394,14 +436,22 @@ class UpdateProvider extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> openRelease({UpdateManifest? info}) async {
-    final url = (info ?? release)?.releasePage;
-    if (url == null) return;
+  Future<bool> _openLink(Uri url) async {
     try {
-      openFailed = !await installer.openLink(url);
+      return await installer.openLink(url);
     } catch (_) {
-      openFailed = true;
+      return false;
     }
+  }
+
+  Future<bool> openInstalledRelease() => _openLink(
+    installed?.releasePage ?? UpdateManifest.findRelease(currentVersion),
+  );
+
+  Future<void> openRelease() async {
+    final url = release?.releasePage;
+    if (url == null) return;
+    openFailed = !await _openLink(url);
     _notify();
   }
 

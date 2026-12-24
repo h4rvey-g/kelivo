@@ -348,6 +348,7 @@ class DefaultModelPage extends StatelessWidget {
                       const SizedBox(height: 8),
                       TextField(
                         controller: controller,
+                        textCapitalization: TextCapitalization.sentences,
                         maxLines: 6,
                         decoration: InputDecoration(
                           hintText: l10n.defaultModelPageTitlePromptHint,
@@ -467,6 +468,7 @@ class DefaultModelPage extends StatelessWidget {
                   const SizedBox(height: 8),
                   TextField(
                     controller: controller,
+                    textCapitalization: TextCapitalization.sentences,
                     maxLines: 8,
                     decoration: InputDecoration(
                       hintText: l10n.defaultModelPageTranslatePromptHint,
@@ -585,6 +587,7 @@ class DefaultModelPage extends StatelessWidget {
                 const SizedBox(height: 8),
                 TextField(
                   controller: controller,
+                  textCapitalization: TextCapitalization.sentences,
                   maxLines: 8,
                   decoration: InputDecoration(
                     hintText: l10n.defaultModelPageSummaryPromptHint,
@@ -699,6 +702,7 @@ class DefaultModelPage extends StatelessWidget {
                 const SizedBox(height: 8),
                 TextField(
                   controller: controller,
+                  textCapitalization: TextCapitalization.sentences,
                   maxLines: 8,
                   decoration: InputDecoration(
                     hintText: l10n.defaultModelPageSuggestionPromptHint,

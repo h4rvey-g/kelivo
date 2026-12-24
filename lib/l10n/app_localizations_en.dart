@@ -361,7 +361,13 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String storageSpaceDeleteUploadsConfirmMessage(int count) {
-    return 'Delete $count items and their associated conversation attachment copies? These attachments will no longer be available in chat history.';
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count selected attachments',
+      one: '$count selected attachment',
+    );
+    return 'Delete $_temp0 and their chat copies? All affected chats will keep their text and mark these attachments as deleted. Attachments needed by other features will be kept.';
   }
 
   @override
@@ -2695,6 +2701,13 @@ class AppLocalizationsEn extends AppLocalizations {
   String get messageMoreSheetRenderWebView => 'Render Web View';
 
   @override
+  String get messageMoreSheetRegenerateSpeech => 'Regenerate Speech';
+
+  @override
+  String get ttsNoReadableText =>
+      'There’s no text to read aloud in this reply.';
+
+  @override
   String get messageMoreSheetNotImplemented => 'Not yet implemented';
 
   @override
@@ -4492,7 +4505,11 @@ class AppLocalizationsEn extends AppLocalizations {
   String get modelSpecFormMaxOutput => 'Max output';
 
   @override
-  String get modelSpecFormPricingSection => 'Pricing / 1M';
+  String get modelSpecFormPricingSection => 'Pricing';
+
+  @override
+  String get modelSpecFormPerRequestHint =>
+      'Each model request costs the same. A reply that uses tools may require several requests.';
 
   @override
   String get modelSpecFormPricingInput => 'Input';
@@ -4772,6 +4789,10 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get providerSponsorSeanAiDescription =>
       'Start chatting right away with 20 free trials, no signup or API key required. Monthly plans on the official website offer unlimited chats without tracking credits. Sign up and check in daily to earn free credits. Popular models including Rumeng (入梦), DeepSeek, Gemini, and Claude are available for companionship, creative writing, and everyday chat.';
+
+  @override
+  String get providerSponsorLaysoAiDescription =>
+      'Use one API key for Claude, GPT, Gemini, DeepSeek, Grok, Codex, and more. LAYSO AI is fully compatible with the OpenAI API and uses smart routing to connect to Kelivo and other AI clients. Pay as you go without a subscription. Select models cost less than 10% of the official price. Sign up to get 1🍪. When a friend signs up through your invite, you each get 1🍪, and you earn a commission every time they top up.';
 
   @override
   String get providerSponsorX6AiDescription =>
@@ -6198,6 +6219,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get displaySettingsPageChatFontSizeTitle => 'Chat Font Size';
 
   @override
+  String get displaySettingsPageCodeFontSizeTitle => 'Code Font Size';
+
+  @override
+  String get displaySettingsPageCodeFontSizeFollow => 'Follow chat size';
+
+  @override
   String get displaySettingsPageAutoScrollEnableTitle => 'Auto-follow bottom';
 
   @override
@@ -6292,7 +6319,14 @@ class AppLocalizationsEn extends AppLocalizations {
   String get displaySettingsPageCodeFontTitle => 'Code Font';
 
   @override
+  String get displaySettingsPageTerminalFontTitle => 'Terminal Font';
+
+  @override
   String get fontPickerChooseLocalFile => 'Choose Local File';
+
+  @override
+  String get fontPickerImportFailed =>
+      'Couldn’t apply this font. Choose a valid TTF or OTF file.';
 
   @override
   String get desktopFontLoading => 'Loading fonts…';
@@ -6747,6 +6781,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get ttsServicesVolcengineApiKeyLabel => 'Doubao Speech API Key';
 
   @override
+  String get ttsServicesVolcengineApiKeyHint => 'X-Api-Key only';
+
+  @override
   String ttsServicesVolcengineVoice(String voice) {
     String _temp0 = intl.Intl.selectLogic(voice, {
       'tuanzi': 'Tuanzi',
@@ -6896,6 +6933,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Replay generated network audio without requesting the TTS service again.';
 
   @override
+  String get ttsSettingsRegenerateSpeechTitle => 'Show “Regenerate Speech”';
+
+  @override
+  String get ttsSettingsRegenerateSpeechDescription =>
+      'Add this action to the menu on assistant replies. Regenerating speech requests new audio from the TTS service and may incur charges.';
+
+  @override
   String get ttsSettingsTextSelectionSection => 'Text Selection';
 
   @override
@@ -6949,6 +6993,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get ttsFloatingReplayTooltip => 'Replay';
+
+  @override
+  String get ttsFloatingInterrupted =>
+      'Read-aloud stopped. Tap Retry to continue from this section.';
 
   @override
   String get ttsFloatingRewind15Tooltip => 'Back 15 seconds';
@@ -7519,6 +7567,47 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get assistantEditLocalToolCalendarCreateSubtitle =>
       'Create calendar events on this device with your confirmation, requires the calendar permission.';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateTitle => 'Edit Event';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateSubtitle =>
+      'Edit one-time events with calendar access. Full Access allows automatic edits.';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteTitle => 'Delete Event';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteSubtitle =>
+      'Delete one-time events with calendar access. You must confirm each deletion.';
+
+  @override
+  String get calendarApprovalTitle => 'Title';
+
+  @override
+  String get calendarApprovalDescription => 'Notes';
+
+  @override
+  String get calendarApprovalLocation => 'Location';
+
+  @override
+  String get calendarApprovalStart => 'Start';
+
+  @override
+  String get calendarApprovalEnd => 'End';
+
+  @override
+  String get calendarApprovalAllDay => 'All day';
+
+  @override
+  String get calendarApprovalTimed => 'Timed';
+
+  @override
+  String get calendarApprovalReminders => 'Reminders (minutes before start)';
+
+  @override
+  String get calendarApprovalEndExclusive => 'End date excluded';
 
   @override
   String get assistantEditLocalToolLocationTitle => 'Current Location';
@@ -12757,6 +12846,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'Request time to finish current tasks. Enable location or silent audio separately for additional background support.';
 
   @override
+  String get backgroundContinuedProcessing => 'Continued background processing';
+
+  @override
+  String get backgroundContinuedProcessingDetail =>
+      'Ask iOS to keep chats and tool calls running when you leave the app. You can stop them from the system progress card. iOS decides how long they can run.';
+
+  @override
   String get backgroundNotifications => 'Task notifications';
 
   @override
@@ -14210,6 +14306,24 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get markdownCodeLabel => 'Code';
+
+  @override
+  String get markdownFullScreen => 'Full screen';
+
+  @override
+  String get markdownReaderRotate => 'Rotate view';
+
+  @override
+  String get markdownReaderFitWidth => 'Fit to width';
+
+  @override
+  String get markdownReaderZoomIn => 'Zoom in';
+
+  @override
+  String get markdownReaderZoomOut => 'Zoom out';
+
+  @override
+  String get markdownReaderActualSize => 'Actual size';
 
   @override
   String get markdownDetailsLabel => 'Details';
@@ -18111,18 +18225,28 @@ class AppLocalizationsEn extends AppLocalizations {
       'Delete this image from this device? The chats listed below will keep their messages, but the image will no longer be available to view or send.';
 
   @override
-  String get storageAttachmentImageRetained =>
-      'The image was kept. Its usage changed or it is still needed by another feature.';
+  String get storageAttachmentRetained =>
+      'The attachment was kept. Its usage changed or another feature still needs it.';
 
   @override
   String get storageAttachmentImageDeleted => 'Image deleted';
+
+  @override
+  String get storageAttachmentFileDeleted => 'File deleted';
+
+  @override
+  String get storageAttachmentDeleting => 'Deleting attachments…';
+
+  @override
+  String get storageAttachmentFilesCleanupHint =>
+      'Select files to delete them, including chat attachments. Use “Clean unused” to keep all files in use.';
 
   @override
   String get storageAttachmentImagesCleanupHint =>
       'Select photos to delete. Tap a chat name below a photo to view its original message.';
 
   @override
-  String get storageImagesShowUsage => 'Usage details';
+  String get storageAttachmentShowUsage => 'Usage details';
 
   @override
   String storageImagesConfirmRemoval(int count, int chats) {
@@ -18144,19 +18268,37 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String storageImagesKeptCount(int count) {
+  String storageFilesConfirmRemoval(int count, int chats) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count selected images will be kept.',
-      one: '$count selected image will be kept.',
+      other: '$count local files',
+      one: '$count local file',
+    );
+    String _temp1 = intl.Intl.pluralLogic(
+      chats,
+      locale: localeName,
+      other: '$chats chats will keep the filenames and show “File deleted”.',
+      one: '$chats chat will keep the filenames and show “File deleted”.',
+      zero: 'No chats use these files.',
+    );
+    return 'Delete $_temp0? $_temp1';
+  }
+
+  @override
+  String storageAttachmentKeptCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count selected attachments will be kept.',
+      one: '$count selected attachment will be kept.',
     );
     return '$_temp0';
   }
 
   @override
-  String get storageAttachmentImageCopiesPending =>
-      'Image deleted. Kelivo will retry cleaning up its conversation copies.';
+  String get storageAttachmentCopiesPending =>
+      'Attachments deleted. Kelivo will retry cleaning up their chat copies.';
 
   @override
   String get storageAttachmentImageFrozen =>
@@ -19198,6 +19340,12 @@ class AppLocalizationsEn extends AppLocalizations {
   String get creationQuality => 'Quality';
 
   @override
+  String get creationStandardQuality => 'Standard';
+
+  @override
+  String get creationHdQuality => 'HD';
+
+  @override
   String get creationLowQuality => 'Low';
 
   @override
@@ -19241,8 +19389,22 @@ class AppLocalizationsEn extends AppLocalizations {
       'Larger batches are split into multiple requests and kept in one group.';
 
   @override
+  String get creationSplitLayers => 'Split into layers';
+
+  @override
+  String get creationLayerCount => 'Target layers';
+
+  @override
+  String get creationLayerHelp =>
+      'Add one reference image. The model returns a background and transparent PNG layers in one request. The actual count may vary and each layer may be billed separately.';
+
+  @override
+  String get creationLayerPrompt =>
+      'Optional: describe which elements to separate';
+
+  @override
   String get creationGeminiCountHelp =>
-      'Gemini may return a different number of images than requested. Choose the total in Creation. Kelivo requests one image at a time and groups the results.';
+      'Gemini may return several images at once. Kelivo keeps them all and stops sending requests once it reaches the selected total.';
 
   @override
   String get creationReferenceLimit => 'Reference images';
@@ -19719,6 +19881,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get creationLocalToolTitle => 'Image generation';
+
+  @override
+  String get creationToolDefaultsHelp =>
+      'These defaults apply to this assistant and image model. Ask for different settings in chat to override them for one request.';
 
   @override
   String get creationLocalToolHelp =>
@@ -20307,6 +20473,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get appUpdateWhatsNew => 'See what changed';
 
   @override
+  String get appUpdateNotesAction => 'What’s new';
+
+  @override
   String appUpdateNotes(String version) {
     return 'What’s new in Kelivo $version';
   }
@@ -20406,11 +20575,21 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
+  String get tokenUsageConversationTotals => 'Conversation totals';
+
+  @override
   String get tokenUsageConversationCost => 'Conversation total';
 
   @override
   String get tokenUsagePricedConversationCost =>
       'Conversation total (priced only)';
+
+  @override
+  String get tokenUsagePricedCost => 'Cost (priced only)';
+
+  @override
+  String get tokenUsageShowConversationTokens =>
+      'Show conversation tokens in usage details';
 
   @override
   String get tokenUsageShowConversationCost =>
@@ -20803,7 +20982,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get appControlAskBody =>
-      'Deletes, replacing credentials, changing endpoints, local MCP commands, scheduled tasks, and bulk edits ask for approval.';
+      'Deletes, replacing credentials, changing endpoints, local MCP commands, scheduled tasks, higher subtask limits, and bulk edits ask for approval.';
 
   @override
   String get appControlLimitsTitle => 'Outside its permissions';
@@ -20911,6 +21090,14 @@ class AppLocalizationsEn extends AppLocalizations {
       'The change was undone, but the chat could not save the updated step.';
 
   @override
+  String get toolApprovalFullAccessScope =>
+      'Approves pending requests in the parent chat and its subtasks, except calendar deletions.';
+
+  @override
+  String get appControlSubagentLimit =>
+      'Raising this limit affects all assistants and may increase usage costs.';
+
+  @override
   String get subagentDelegation => 'Delegation';
 
   @override
@@ -20936,6 +21123,10 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get subagentRoster => 'Available subagents';
+
+  @override
+  String get subagentRosterEmpty =>
+      'Select at least one subagent to delegate tasks.';
 
   @override
   String get subagentGeneral => 'General subagent';
@@ -20971,25 +21162,35 @@ class AppLocalizationsEn extends AppLocalizations {
   String get subagentConcurrency => 'Concurrent subtasks';
 
   @override
-  String get subagentRounds => 'Model requests per subtask';
+  String get subagentRounds => 'Model requests per run';
 
   @override
-  String get subagentModelChoices => 'Available models';
+  String get subagentRoundsHelp =>
+      'For multi-round tasks, the last request is reserved for reporting. At the limit, the main assistant can resume the task once with a fresh request budget.';
+
+  @override
+  String get subagentModelChoices => 'Model overrides';
 
   @override
   String get subagentModelChoicesHelp =>
-      'The parent assistant can choose from your favorites on request.';
+      'The parent assistant can only specify models you select here. If you leave this empty, general subagents use the current chat model and other assistants use their own default.';
 
   @override
   String subagentModelChoicesCount(int count) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '$count favorites',
-      one: '1 favorite',
+      other: '$count selected',
+      zero: 'None',
     );
     return '$_temp0';
   }
+
+  @override
+  String get modelSelectSheetClearSelection => 'Clear';
+
+  @override
+  String get modelSelectSheetSelected => 'Selected';
 
   @override
   String get subagentPlanning => 'Splitting the task';
@@ -21044,7 +21245,8 @@ class AppLocalizationsEn extends AppLocalizations {
   String get subagentStop => 'Stop subtask';
 
   @override
-  String get subagentContinue => 'Continue subtask';
+  String get subagentContinue =>
+      'Continue and report back to the main assistant';
 
   @override
   String get subagentFollowUp => 'Ask a follow-up';

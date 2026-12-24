@@ -349,7 +349,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String storageSpaceDeleteUploadsConfirmMessage(int count) {
-    return '$count개 항목과 연결된 대화 첨부 파일 사본을 삭제할까요? 삭제 후에는 채팅 기록에서 해당 첨부 파일을 사용할 수 없습니다.';
+    return '선택한 첨부 파일 $count개와 대화 사본을 삭제할까요? 영향을 받는 모든 대화는 텍스트를 유지하고 해당 첨부 파일을 삭제됨으로 표시합니다. 다른 기능에 필요한 첨부 파일은 유지됩니다.';
   }
 
   @override
@@ -2637,6 +2637,12 @@ class AppLocalizationsKo extends AppLocalizations {
   String get messageMoreSheetRenderWebView => '웹 뷰로 렌더링';
 
   @override
+  String get messageMoreSheetRegenerateSpeech => '음성 다시 생성';
+
+  @override
+  String get ttsNoReadableText => '이 답변에는 소리 내어 읽을 텍스트가 없습니다.';
+
+  @override
   String get messageMoreSheetNotImplemented => '아직 구현되지 않음';
 
   @override
@@ -4380,7 +4386,11 @@ class AppLocalizationsKo extends AppLocalizations {
   String get modelSpecFormMaxOutput => '최대 출력';
 
   @override
-  String get modelSpecFormPricingSection => '가격 / 1M';
+  String get modelSpecFormPricingSection => '가격 책정';
+
+  @override
+  String get modelSpecFormPerRequestHint =>
+      '모델 요청마다 동일한 비용이 부과됩니다. 도구를 사용하는 응답은 여러 번의 요청이 필요할 수 있습니다.';
 
   @override
   String get modelSpecFormPricingInput => '입력';
@@ -4651,6 +4661,10 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get providerSponsorSeanAiDescription =>
       '가입이나 API 키 없이 20회 무료 체험으로 바로 채팅을 시작하세요. 공식 웹사이트의 월간 요금제는 크레딧을 따지지 않고 무제한 채팅을 제공합니다. 가입하고 매일 출석하면 무료 크레딧을 받을 수 있습니다. 입몽(入梦), DeepSeek, Gemini, Claude 등 인기 모델을 통해 대화 동반, 창작 글쓰기, 일상 채팅을 즐길 수 있습니다.';
+
+  @override
+  String get providerSponsorLaysoAiDescription =>
+      'Claude, GPT, Gemini, DeepSeek, Grok, Codex 등 다양한 모델을 하나의 API 키로 사용하세요. LAYSO AI는 OpenAI API와 완전히 호환되며 스마트 라우팅으로 Kelivo 및 기타 AI 클라이언트에 연결됩니다. 구독 없이 사용한 만큼만 지불하세요. 일부 모델은 공식 가격의 10% 미만입니다. 가입하면 1🍪를 받습니다. 친구가 초대 링크로 가입하면 두 사람 모두 1🍪를 받고, 친구가 충전할 때마다 커미션을 받습니다.';
 
   @override
   String get providerSponsorX6AiDescription =>
@@ -6026,6 +6040,12 @@ class AppLocalizationsKo extends AppLocalizations {
   String get displaySettingsPageChatFontSizeTitle => '채팅 글꼴 크기';
 
   @override
+  String get displaySettingsPageCodeFontSizeTitle => '코드 글꼴 크기';
+
+  @override
+  String get displaySettingsPageCodeFontSizeFollow => '채팅 크기 따르기';
+
+  @override
   String get displaySettingsPageAutoScrollEnableTitle => '하단 자동 따라가기';
 
   @override
@@ -6114,7 +6134,14 @@ class AppLocalizationsKo extends AppLocalizations {
   String get displaySettingsPageCodeFontTitle => '코드 글꼴';
 
   @override
+  String get displaySettingsPageTerminalFontTitle => '터미널 글꼴';
+
+  @override
   String get fontPickerChooseLocalFile => '로컬 파일 선택';
+
+  @override
+  String get fontPickerImportFailed =>
+      '이 글꼴을 적용할 수 없습니다. 유효한 TTF 또는 OTF 파일을 선택하세요.';
 
   @override
   String get desktopFontLoading => '글꼴 불러오는 중...';
@@ -6555,6 +6582,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get ttsServicesVolcengineApiKeyLabel => 'Doubao 음성 API 키';
 
   @override
+  String get ttsServicesVolcengineApiKeyHint => 'X-Api-Key만 지원';
+
+  @override
   String ttsServicesVolcengineVoice(String voice) {
     String _temp0 = intl.Intl.selectLogic(voice, {
       'tuanzi': '투안쯔',
@@ -6698,6 +6728,13 @@ class AppLocalizationsKo extends AppLocalizations {
       '생성된 네트워크 오디오를 다시 요청하지 않고 재생합니다.';
 
   @override
+  String get ttsSettingsRegenerateSpeechTitle => '“음성 다시 생성” 표시';
+
+  @override
+  String get ttsSettingsRegenerateSpeechDescription =>
+      '어시스턴트 답변 메뉴에 이 작업을 추가합니다. 음성을 다시 생성하면 TTS 서비스에 새 오디오를 요청하며 요금이 발생할 수 있습니다.';
+
+  @override
   String get ttsSettingsTextSelectionSection => '텍스트 선택';
 
   @override
@@ -6750,6 +6787,10 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get ttsFloatingReplayTooltip => '다시 재생';
+
+  @override
+  String get ttsFloatingInterrupted =>
+      '낭독이 중단되었습니다. 이 부분부터 계속하려면 ‘다시 시도’를 탭하세요.';
 
   @override
   String get ttsFloatingRewind15Tooltip => '15초 뒤로';
@@ -7314,6 +7355,47 @@ class AppLocalizationsKo extends AppLocalizations {
   @override
   String get assistantEditLocalToolCalendarCreateSubtitle =>
       '확인 후 이 기기에 캘린더 일정을 만들며, 캘린더 권한이 필요합니다.';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateTitle => '일정 수정';
+
+  @override
+  String get assistantEditLocalToolCalendarUpdateSubtitle =>
+      '캘린더 접근 권한으로 일회성 일정을 수정합니다. 전체 접근을 켜면 자동으로 수정됩니다.';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteTitle => '일정 삭제';
+
+  @override
+  String get assistantEditLocalToolCalendarDeleteSubtitle =>
+      '캘린더 접근 권한으로 일회성 일정을 삭제합니다. 삭제할 때마다 확인해야 합니다.';
+
+  @override
+  String get calendarApprovalTitle => '제목';
+
+  @override
+  String get calendarApprovalDescription => '메모';
+
+  @override
+  String get calendarApprovalLocation => '위치';
+
+  @override
+  String get calendarApprovalStart => '시작';
+
+  @override
+  String get calendarApprovalEnd => '종료';
+
+  @override
+  String get calendarApprovalAllDay => '종일';
+
+  @override
+  String get calendarApprovalTimed => '시간 지정';
+
+  @override
+  String get calendarApprovalReminders => '알림(시작 전 분)';
+
+  @override
+  String get calendarApprovalEndExclusive => '종료일 제외';
 
   @override
   String get assistantEditLocalToolLocationTitle => '현재 위치';
@@ -12381,6 +12463,13 @@ class AppLocalizationsKo extends AppLocalizations {
       '현재 작업을 완료할 시간을 요청합니다. 추가 백그라운드 지원을 위해 위치 또는 무음 오디오를 별도로 활성화하세요.';
 
   @override
+  String get backgroundContinuedProcessing => '백그라운드 처리 계속';
+
+  @override
+  String get backgroundContinuedProcessingDetail =>
+      '앱을 떠나도 대화와 도구 호출이 계속 실행되도록 iOS에 요청합니다. 시스템 진행 카드에서 중지할 수 있으며, 실행 시간은 iOS가 결정합니다.';
+
+  @override
   String get backgroundNotifications => '작업 알림';
 
   @override
@@ -13773,6 +13862,24 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get markdownCodeLabel => '코드';
+
+  @override
+  String get markdownFullScreen => '전체 화면';
+
+  @override
+  String get markdownReaderRotate => '보기 회전';
+
+  @override
+  String get markdownReaderFitWidth => '너비에 맞추기';
+
+  @override
+  String get markdownReaderZoomIn => '확대';
+
+  @override
+  String get markdownReaderZoomOut => '축소';
+
+  @override
+  String get markdownReaderActualSize => '원래 크기';
 
   @override
   String get markdownDetailsLabel => '세부 정보';
@@ -17557,18 +17664,28 @@ class AppLocalizationsKo extends AppLocalizations {
       '이 기기에서 이 이미지를 삭제할까요? 아래에 나열된 대화는 메시지를 유지하지만, 이미지는 더 이상 보거나 보낼 수 없습니다.';
 
   @override
-  String get storageAttachmentImageRetained =>
-      '이미지가 유지되었습니다. 사용 상태가 변경되었거나 다른 기능에서 여전히 필요로 합니다.';
+  String get storageAttachmentRetained =>
+      '첨부 파일이 유지되었습니다. 사용 현황이 변경되었거나 다른 기능에서 여전히 필요로 합니다.';
 
   @override
   String get storageAttachmentImageDeleted => '이미지가 삭제됨';
+
+  @override
+  String get storageAttachmentFileDeleted => '파일 삭제됨';
+
+  @override
+  String get storageAttachmentDeleting => '첨부 파일 삭제 중…';
+
+  @override
+  String get storageAttachmentFilesCleanupHint =>
+      '파일을 선택하여 대화 첨부 파일을 포함해 삭제하세요. 사용 중인 파일을 모두 유지하려면 \"사용하지 않는 항목 정리\"를 사용하세요.';
 
   @override
   String get storageAttachmentImagesCleanupHint =>
       '삭제할 사진을 선택하세요. 사진 아래의 대화 이름을 탭하면 원본 메시지를 볼 수 있습니다.';
 
   @override
-  String get storageImagesShowUsage => '사용 내역';
+  String get storageAttachmentShowUsage => '사용 현황';
 
   @override
   String storageImagesConfirmRemoval(int count, int chats) {
@@ -17587,18 +17704,24 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
-  String storageImagesKeptCount(int count) {
+  String storageFilesConfirmRemoval(int count, int chats) {
     String _temp0 = intl.Intl.pluralLogic(
-      count,
+      chats,
       locale: localeName,
-      other: '$count개',
+      other: '$chats개의 대화가 파일 이름을 유지하고 \"파일 삭제됨\"을 표시합니다.',
+      zero: '이 파일을 사용하는 대화가 없습니다.',
     );
-    return '선택한 이미지 $_temp0는 유지됩니다.';
+    return '로컬 파일 $count개를 삭제할까요? $_temp0';
   }
 
   @override
-  String get storageAttachmentImageCopiesPending =>
-      '이미지가 삭제되었습니다. Kelivo가 대화 사본 정리를 다시 시도합니다.';
+  String storageAttachmentKeptCount(int count) {
+    return '선택한 첨부 파일 $count개가 유지됩니다.';
+  }
+
+  @override
+  String get storageAttachmentCopiesPending =>
+      '첨부 파일이 삭제되었습니다. Kelivo가 대화 사본 정리를 다시 시도합니다.';
 
   @override
   String get storageAttachmentImageFrozen =>
@@ -18607,6 +18730,12 @@ class AppLocalizationsKo extends AppLocalizations {
   String get creationQuality => '품질';
 
   @override
+  String get creationStandardQuality => '표준';
+
+  @override
+  String get creationHdQuality => 'HD';
+
+  @override
   String get creationLowQuality => '낮음';
 
   @override
@@ -18650,8 +18779,21 @@ class AppLocalizationsKo extends AppLocalizations {
       '이 수를 초과하면 여러 요청으로 나뉘며 결과는 같은 그룹에 표시됩니다.';
 
   @override
+  String get creationSplitLayers => '레이어로 분할';
+
+  @override
+  String get creationLayerCount => '대상 레이어 수';
+
+  @override
+  String get creationLayerHelp =>
+      '참조 이미지를 한 장 추가하세요. 모델이 한 번의 요청으로 배경과 투명 PNG 레이어를 반환합니다. 실제 레이어 수는 달라질 수 있으며 각 레이어는 별도로 과금될 수 있습니다.';
+
+  @override
+  String get creationLayerPrompt => '선택 사항: 분리할 요소를 설명하세요';
+
+  @override
   String get creationGeminiCountHelp =>
-      'Gemini는 요청한 수와 다른 수의 이미지를 반환할 수 있습니다. 생성에서 총 개수를 선택하세요. Kelivo는 한 번에 하나의 이미지를 요청하고 결과를 그룹화합니다.';
+      'Gemini는 한 번에 여러 이미지를 반환할 수 있습니다. Kelivo는 모든 이미지를 보관하며, 선택한 총 개수에 도달하면 요청 전송을 중지합니다.';
 
   @override
   String get creationReferenceLimit => '참조 이미지';
@@ -19111,6 +19253,10 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get creationLocalToolTitle => '이미지 생성';
+
+  @override
+  String get creationToolDefaultsHelp =>
+      '이 기본값은 이 어시스턴트와 이미지 모델에 적용됩니다. 채팅에서 다른 설정을 요청하면 해당 요청에 한해 재정의됩니다.';
 
   @override
   String get creationLocalToolHelp =>
@@ -19684,6 +19830,9 @@ class AppLocalizationsKo extends AppLocalizations {
   String get appUpdateWhatsNew => '변경 사항 보기';
 
   @override
+  String get appUpdateNotesAction => '새로운 기능';
+
+  @override
   String appUpdateNotes(String version) {
     return 'Kelivo $version의 새로운 기능';
   }
@@ -19782,10 +19931,19 @@ class AppLocalizationsKo extends AppLocalizations {
   }
 
   @override
+  String get tokenUsageConversationTotals => '대화 누적';
+
+  @override
   String get tokenUsageConversationCost => '대화 누적 비용';
 
   @override
   String get tokenUsagePricedConversationCost => '대화 누적 비용(가격 산정된 항목만)';
+
+  @override
+  String get tokenUsagePricedCost => '비용(가격 책정된 항목만)';
+
+  @override
+  String get tokenUsageShowConversationTokens => '사용량 세부 정보에 대화 토큰 표시';
 
   @override
   String get tokenUsageShowConversationCost => '사용량 세부 정보에 대화 누적 비용 표시';
@@ -19871,7 +20029,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get mediaPricingMegapixel => '메가픽셀당';
 
   @override
-  String get mediaPricingTokens => '1M 토큰당';
+  String get mediaPricingTokens => '100만 토큰당';
 
   @override
   String get mediaPricingRefresh => '참조 가격 새로고침';
@@ -20156,7 +20314,7 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get appControlAskBody =>
-      '삭제, 자격 증명 교체, 엔드포인트 변경, 로컬 MCP 명령, 예약 작업 및 일괄 편집은 승인을 요청합니다.';
+      '삭제, 자격 증명 교체, 엔드포인트 변경, 로컬 MCP 명령, 예약 작업, 더 높은 하위 작업 한도, 일괄 편집은 승인을 요청합니다.';
 
   @override
   String get appControlLimitsTitle => '권한 범위 밖';
@@ -20260,6 +20418,14 @@ class AppLocalizationsKo extends AppLocalizations {
       '변경 사항은 실행 취소되었지만, 채팅에서 업데이트된 단계를 저장하지 못했습니다.';
 
   @override
+  String get toolApprovalFullAccessScope =>
+      '일정 삭제를 제외하고 상위 대화와 모든 하위 작업의 대기 중인 요청이 승인됩니다.';
+
+  @override
+  String get appControlSubagentLimit =>
+      '이 한도를 높이면 모든 어시스턴트에 영향을 미치며 사용 비용이 증가할 수 있습니다.';
+
+  @override
   String get subagentDelegation => '위임';
 
   @override
@@ -20282,6 +20448,9 @@ class AppLocalizationsKo extends AppLocalizations {
 
   @override
   String get subagentRoster => '사용 가능한 하위 에이전트';
+
+  @override
+  String get subagentRosterEmpty => '작업을 위임하려면 하위 에이전트를 하나 이상 선택하세요.';
 
   @override
   String get subagentGeneral => '범용 하위 에이전트';
@@ -20315,23 +20484,35 @@ class AppLocalizationsKo extends AppLocalizations {
   String get subagentConcurrency => '동시 하위 작업';
 
   @override
-  String get subagentRounds => '하위 작업당 모델 요청 수';
+  String get subagentRounds => '실행당 모델 요청 수';
 
   @override
-  String get subagentModelChoices => '사용 가능한 모델';
+  String get subagentRoundsHelp =>
+      '다중 라운드 작업에서는 마지막 요청을 결과 보고용으로 예약합니다. 한도에 도달하면 메인 어시스턴트가 새 요청 예산으로 해당 작업을 한 번 계속할 수 있습니다.';
 
   @override
-  String get subagentModelChoicesHelp => '상위 어시스턴트가 요청 시 즐겨찾기에서 선택할 수 있습니다.';
+  String get subagentModelChoices => '모델 재정의';
+
+  @override
+  String get subagentModelChoicesHelp =>
+      '상위 어시스턴트는 여기서 선택한 모델만 지정할 수 있습니다. 비워 두면 일반 하위 에이전트는 현재 대화 모델을 사용하고 다른 어시스턴트는 각자의 기본 모델을 사용합니다.';
 
   @override
   String subagentModelChoicesCount(int count) {
     String _temp0 = intl.Intl.pluralLogic(
       count,
       locale: localeName,
-      other: '즐겨찾기 $count개',
+      other: '$count개 선택됨',
+      zero: '없음',
     );
     return '$_temp0';
   }
+
+  @override
+  String get modelSelectSheetClearSelection => '지우기';
+
+  @override
+  String get modelSelectSheetSelected => '선택됨';
 
   @override
   String get subagentPlanning => '작업 분할 중';
@@ -20385,7 +20566,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get subagentStop => '하위 작업 중지';
 
   @override
-  String get subagentContinue => '하위 작업 계속';
+  String get subagentContinue => '계속하고 메인 어시스턴트에게 보고';
 
   @override
   String get subagentFollowUp => '추가 질문하기';
@@ -20427,7 +20608,7 @@ class AppLocalizationsKo extends AppLocalizations {
   String get subagentGone => '이 하위 작업은 더 이상 사용할 수 없습니다.';
 
   @override
-  String get subagentContinuePrompt => '기존 진행 상황에서 맡은 작업을 계속 수행하고 결론을 반환하세요.';
+  String get subagentContinuePrompt => '기존 작업에서 할당된 작업을 계속 진행하고 결론을 반환하세요.';
 
   @override
   String get subagentUsagePurpose => '하위 작업';
